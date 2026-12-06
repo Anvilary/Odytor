@@ -34,14 +34,14 @@ DOCUMENTED_LIMITATIONS = [
 
 
 def github_slug(heading_text: str) -> str:
-    """Approximate GitHub heading anchor slugification."""
+    """Approximate GitHub heading anchor slugification (preserves snake_case underscores)."""
     # Strip inline code backticks and simple markdown links [text](url) -> text
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading_text)
-    cleaned = cleaned.replace("`", "").replace("*", "").replace("_", "")
+    cleaned = cleaned.replace("`", "").replace("*", "")
     cleaned = cleaned.strip().lower()
     out = []
     for ch in cleaned:
-        if ch.isalnum() or ch in {" ", "-"}:
+        if ch.isalnum() or ch in {" ", "-", "_"}:
             out.append("-" if ch == " " else ch)
     return "".join(out)
 

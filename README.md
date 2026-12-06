@@ -1,36 +1,60 @@
-![OdyTor, an Anvilary Tools product](docs/media/odytor-readme-banner-1920x640.png)
+![Anvilary Tools, practical software forged with care](https://raw.githubusercontent.com/Anvilary/.github/main/profile/assets/anvilary-readme-banner-1920x640.png)
 
-# OdyTor
+# RemoteGear
 
-**GitHub pull request operations, isolated validation, and guarded maintenance for AI agents.** Inspect large pull requests within bounded context windows, diagnose CI failures, explore and test changes in disposable Git-object workspaces, run headless browser checks in network-isolated containers, and prepare revision-pinned fixes with explicit human authorization gates.
+**Remote engineering infrastructure for AI agents.**
 
-An open-source project from [Anvilary Tools](https://anvilary.tools).
+Develop, debug, build, test, and validate software in isolated remote environments, independently of where your agent runs. RemoteGear enables both web-based MCP agents (such as ChatGPT and Perplexity) and local coding agents (such as Codex, Claude Code, and Antigravity) to perform complete software engineering workflows without executing untrusted repository code, dependencies, builds, or test suites on the agent's host machine.
+
+An open-source project from [Anvilary Tools](https://anvilary.tools/remotegear).
 
 <p>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11+-3776AB.svg?style=flat&logo=python&logoColor=white" alt="Python 3.11+" /></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-compatible-4B5563.svg?style=flat" alt="MCP Compatible" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg?style=flat" alt="License: AGPL-3.0-or-later" /></a>
-  <a href="https://anvilary.tools"><img src="https://img.shields.io/badge/Anvilary-Tools-000000.svg?style=flat" alt="Anvilary Tools" /></a>
+  <a href="https://anvilary.tools/remotegear"><img src="https://img.shields.io/badge/Anvilary-RemoteGear-000000.svg?style=flat" alt="Anvilary RemoteGear" /></a>
 </p>
 
 ---
 
-## Why OdyTor?
+## Why RemoteGear?
 
-AI coding assistants and maintainer agents often run into sharp operational limits when working directly with GitHub APIs and local developer checkouts: large pull request diffs overflow context budgets, multi-megabyte CI logs drown out root causes, concurrent pushes create silent race conditions, and running untrusted contributor code locally puts developer workstations and credentials at risk.
+AI coding assistants often hit sharp operational and security walls when working directly against GitHub APIs or local developer checkouts: web agents have no runtime environment at all, local agents risk exposing host credentials when running untrusted repositories, large PR diffs overflow context budgets, broad log redaction corrupts source files during edits, and concurrent branch updates cause silent race conditions.
 
-OdyTor is designed for repository maintainers, code-review agents, and automated engineering workflows that need repeatable, bounded, and auditable GitHub operations:
+RemoteGear consolidates these concerns into a cohesive, security-first engineering platform:
 
-- **Bounded Pull Request Evidence**: Inspect large pull requests (`pr_evidence`) with paginated file lists, windowed diffs, review context, status checks, and explicit `*_complete` / `truncated_fields` signals.
-- **Correlated CI Diagnosis**: Group failed workflow runs, job logs, step annotations, and code-scanning alerts (`ci_diagnose`) against pinned commit revisions.
-- **Strict Revision Pinning & Branch Leases**: Require `expected_head` and `expected_base` SHAs across conflict checks, rebases, test runs, and mutations, refusing concurrent drift and enforcing `--force-with-lease` on fork pushes.
-- **Checkout-Free Disposable Workspaces**: Explore, search, edit, diff, checkpoint, and test repositories in isolated Git object stores (`workspace_*`) without checking out working trees on the control plane.
-- **Network-Isolated Runner Execution**: Execute tests (`test_run`, `workspace_run`), headless Chromium browser checks (`browser_run`), and multi-step validation campaigns (`validation_campaign`) inside rootless Podman containers with `--network=none`, `--cap-drop=ALL`, read-only root filesystems, and no GitHub credentials.
-- **Four-State Capability Discovery**: Distinguish `installed`, `configured`, `operational` (observed via live runner probe), and `authorized` capabilities through `odytor_capabilities`.
-- **Two-Phase Guarded Publication**: Prepare immutable plans (`publish_plan`, `pr_body_plan`) that require `user_authorized=true` and an exact confirmation phrase before applying (`publish_apply`, `pr_body_apply`), with both apply operations disabled by default (`ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=off`). Direct PR maintenance mutations (`quick_fix`, `pr_rebase`, `ci_control`) are governed separately by repository allowlists, revision pinning, branch leases, and per-call confirmation flags.
+- **Exact-Revision Disposable Workspaces**: Open checkout-free Git object workspaces (`workspace_create`) pinned to exact commit SHAs, inspect files with lossless integrity metadata (`workspace_read`), query bounded repository history (`workspace_history`), apply atomic multi-file heterogeneous edits (`workspace_edit(operation="batch")`), export recoverable patch artifacts, and reconcile against newer upstream commits (`workspace_manage`).
+- **Source Content Integrity**: Separates evidence log sanitization from source editing. Workspace file reads preserve Markdown badges, benign URL query parameters, placeholders, and Unicode while reporting `blob_sha`, `content_sha256`, `representation_sha256`, `complete`, `truncated`, `redacted`, and `lossless`, and refusing blind round-trip overwrites that introduce `[REDACTED]` markers.
+- **Isolated Remote Execution**: Run 17 execution profiles including syntax checks (`python-syntax`, `node-syntax`), deterministic Markdown validation (`docs-validate`), unit tests, linters, typecheckers, builds, maintainer-defined repository tasks (`repo-task`), policy-gated reproducer commands (`sandbox-exec`), locked Python and Node (`npm`/`pnpm`) dependency preparation, and headless Chromium browser checks (`browser_run`) inside rootless, network-isolated containers.
+- **Bounded Maintenance and Batch Triage**: Triage high-volume PR queues in one bounded call (`pr_triage` with explicit `live_base_verified=false` disclosure), inspect large PRs in windowed snapshots (`pr_evidence`), diagnose CI failures (`ci_diagnose`), and verify exact live-base merge conflicts (`pr_conflicts`).
+- **Six-State Capability Discovery**: `remotegear_capabilities` returns a compact summary by default (48.7% smaller than `detailed=true`) and distinguishes `implemented`, `configured`, `installed`, `operational`, `authorized`, and `qualified` states by probing real executables on the runner rather than inferring tool presence from language runtimes.
+- **Guarded Plan-Then-Apply Publication**: Prepare immutable publication plans (`publish_plan`, `pr_body_plan`) bound to exact workspace tree and patch digests for either PR heads or brand-new branches with optional draft pull requests. Apply operations (`publish_apply`, `pr_body_apply`) are disabled by default (`REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=off`), require explicit confirmation plus `user_authorized=true`, and reconcile partial multi-step failures deterministically without duplicating branches, commits, or PRs.
 
 > [!NOTE]
-> OdyTor complements the [official GitHub MCP server](https://github.com/github/github-mcp-server) rather than replacing it. The official server provides broad repository, issue, and search APIs; OdyTor focuses on agent-bounded PR evidence, CI log diagnosis, isolated validation, and lease-guarded Git operations.
+> RemoteGear is the official consolidation and successor to OdyTor (formerly Git Plus). Existing `ODYTOR_*` and `GIT_PLUS_*` environment variables, CLI aliases (`odytor`, `odytor-runner`, `git-plus`, `git-plus-runner`), and state directories remain supported during the transition. See [docs/migration-from-odytor.md](docs/migration-from-odytor.md).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Agent["Web or Local AI Agent (MCP Client)"]
+    CP["RemoteGear MCP Server (Control Plane)"]
+    GH["GitHub REST & GraphQL API"]
+    WS["Git-Object Workspaces & Plan Store"]
+    SSH["Forced-Command SSH"]
+    Runner["remotegear-runner (Rootless Podman / --network=none)"]
+
+    Agent -->|"Streamable HTTP (OAuth/Bearer) or stdio"| CP
+    CP -->|"Scoped Tokens / Revision-Pinned API"| GH
+    CP -->|"Zero Host Checkouts / Optimistic Locking"| WS
+    CP -->|"Framed Source Archive (No Credentials)"| SSH
+    SSH --> Runner
+```
+
+> [!IMPORTANT]
+> The MCP control plane never executes untrusted repository code, tests, builds, or Git hooks. All repository execution happens inside rootless containers on `remotegear-runner` with `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, unprivileged UID `65534`, and zero GitHub credentials.
 
 ---
 
@@ -40,275 +64,181 @@ OdyTor is designed for repository maintainers, code-review agents, and automated
 
 - **Python**: 3.11 or newer
 - **Git**: 2.38 or newer (required for `git merge-tree` and object-store operations)
-- **GitHub Credentials**: GitHub CLI (`gh`) authenticated with `repo` and `workflow` scopes, or a Personal Access Token via `GITHUB_TOKEN`
+- **GitHub Credentials**: GitHub CLI (`gh`) authenticated with `repo` and `workflow` scopes, or `GITHUB_TOKEN` / `GH_TOKEN`
 
 ### 1. Install and Verify Locally
 
 ```bash
-git clone https://github.com/Anvilary/Odytor.git
-cd Odytor
+git clone https://github.com/Anvilary/RemoteGear.git
+cd RemoteGear
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 
 # Verify CLI and offline unit test suite
-.venv/bin/odytor --version
+.venv/bin/remotegear --version
 .venv/bin/pytest -q
 ```
 
-### 2. Run Over Local Stdio
+### 2. Local Stdio Setup (Codex, Claude Code, Antigravity)
 
 **Direct stdio launch:**
 
 ```bash
 export GITHUB_TOKEN="ghp_your_personal_access_token"
-export ODYTOR_ALLOWED_REPOSITORIES="owner/repo,owner/another-repo"
-.venv/bin/odytor --transport stdio
+export REMOTEGEAR_ALLOWED_REPOSITORIES="owner/repo,owner/another-repo"
+.venv/bin/remotegear --transport stdio
 ```
 
-**Shared stdio launcher (`deploy/local/odytor-mcp`):**
+**Local launcher (`deploy/local/anvi-remotegear-mcp`):**
 
-OdyTor includes a stdio launcher script in [deploy/local/odytor-mcp](deploy/local/odytor-mcp) that resolves your active `gh` CLI token in memory without writing secrets to disk. Customize `ALLOWED_REPOSITORIES` in your installed copy; `publish_apply` and `pr_body_apply` stay off by default unless you explicitly export `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=on`:
+RemoteGear includes a hardened local stdio launcher in [deploy/local/anvi-remotegear-mcp](deploy/local/anvi-remotegear-mcp) that resolves your active `gh` CLI token in memory without writing credentials to disk and enforces a fixed repository allowlist:
 
 ```bash
-cp deploy/local/odytor-mcp ~/.local/bin/anvi-odytor-mcp
-chmod +x ~/.local/bin/anvi-odytor-mcp
+cp deploy/local/anvi-remotegear-mcp ~/.local/bin/anvi-remotegear-mcp
+chmod +x ~/.local/bin/anvi-remotegear-mcp
 ```
 
-Example MCP client registration (`~/.claude.json`):
+<details>
+<summary>Client configuration examples (Claude Code, Codex, Antigravity, Web MCP)</summary>
+
+**Claude Code / Antigravity (`mcpServers` JSON):**
 
 ```json
 {
   "mcpServers": {
-    "anvi-odytor": {
-      "command": "/path/to/your/.local/bin/anvi-odytor-mcp"
+    "remotegear": {
+      "command": "/path/to/your/.local/bin/anvi-remotegear-mcp"
     }
   }
 }
 ```
 
+**Codex (`~/.codex/config.toml`):**
+
+```toml
+[mcp_servers.remotegear]
+command = "/path/to/your/.local/bin/anvi-remotegear-mcp"
+```
+
+**Remote Web MCP Clients (ChatGPT, Perplexity, Streamable HTTP):**
+
+Connect to your HTTPS endpoint (`https://remotegear.example.com/mcp`) using GitHub OAuth or a static bearer token configured via `REMOTEGEAR_AUTH_TOKEN`. See [docs/deployment.md](docs/deployment.md) and [docs/client-compatibility.md](docs/client-compatibility.md).
+
+</details>
+
 > [!TIP]
-> In local stdio mode, leaving `ODYTOR_ALLOWED_REPOSITORIES` unset permits every repository visible to your GitHub credential and prints a notice to `stderr`. Always set an explicit allowlist in shared, automated, or hosted environments.
+> In local stdio mode, leaving `REMOTEGEAR_ALLOWED_REPOSITORIES` unset permits every repository visible to your GitHub credential and prints a warning to `stderr`. Always set an explicit allowlist in shared, automated, or hosted deployments.
 
-For remote Streamable HTTP hosting, GitHub OAuth, server-held PAT configuration, and reverse-proxy setup, see the [Deployment and Integration Guide](docs/deployment.md).
+### 3. Remote HTTP Server and Isolated Runner Provisioning
 
----
+For web agents or remote workload offloading, deploy the Streamable HTTP control plane (`deploy/app/`) and a dedicated isolated runner VM (`deploy/runner/`) connected over forced-command SSH:
 
-## Key Capabilities & Tool Catalog
-
-OdyTor registers 31 MCP tools consistently across all deployment modes so client tool discovery stays predictable. Execution-backed tools return explicit setup instructions when no runner host is configured, and guarded write tools respect server configuration gates.
-
-### Pull Request Evidence, Conflicts & Rebase
-
-| Tool | Mode | Description |
-| --- | --- | --- |
-| [`pr_evidence`](docs/tools.md#pr_evidence) | Read-only | Collect PR metadata, windowed diffs, paginated file lists, reviews, and status checks with completeness flags. |
-| [`ci_diagnose`](docs/tools.md#ci_diagnose) | Read-only | Correlate failed workflow runs, bounded job logs, annotations, and code scanning alerts against pinned revisions. |
-| [`pr_conflicts`](docs/tools.md#pr_conflicts) | Read-only | Inspect merge conflicts via `git merge-tree` against the recorded base or live target-branch tip (`merge_target="live_tip"`). |
-| [`pr_rebase_preview`](docs/tools.md#pr_rebase) | Read-only | Preview a linear rebase onto the live target branch tip without mutating branch refs. |
-| [`pr_rebase`](docs/tools.md#pr_rebase) | Mutating | Preview or apply a linear rebase with `apply=true` and `allow_history_rewrite=true` confirmation guards. |
-| [`quick_fix`](docs/tools.md#quick_fix) | Mutating | Validate an exact unified diff on regular non-executable UTF-8 files and append one commit with a lease. |
-| [`ci_control`](docs/tools.md#ci_control) | Mutating | Trigger workflow reruns, failed-job reruns, dispatches, and fork workflow approvals with explicit authorization flags. |
-
-### Disposable Engineering Workspaces
-
-| Tool | Mode | Description |
-| --- | --- | --- |
-| [`workspace_create`](docs/workspaces.md) | Local state | Open a checkout-free Git-object workspace at `pr_head`, `prospective_merge`, or `branch` with an explicit operation scope. |
-| [`workspace_read`](docs/workspaces.md) | Read-only | Inspect directory trees, bounded file line ranges, or Python/JS/TS symbol outlines. |
-| [`workspace_search`](docs/workspaces.md) | Read-only | Search the exact workspace tree with `git grep` (literal by default, optional extended regex). |
-| [`workspace_edit`](docs/workspaces.md) | Scratch only | Apply version-pinned (`expected_version`) `write`, `replace`, `delete`, `rename`, `patch`, `checkpoint`, and `reset` edits. |
-| [`workspace_diff`](docs/workspaces.md) | Read-only | Return changed-file summaries, pageable patch windows, and the whole-patch SHA-256 digest. |
-| [`workspace_list`](docs/workspaces.md) | Read-only | List active workspaces owned by the calling principal. |
-| [`workspace_status`](docs/workspaces.md) | Read-only | Inspect current version, tree SHA, limits, expiry, and attached runs for a workspace. |
-| [`workspace_manage`](docs/workspaces.md) | Local state | List, inspect, extend TTL, or close a disposable workspace. |
-
-### Isolated Test Execution, Browser Evidence & Campaigns
-
-| Tool | Mode | Description |
-| --- | --- | --- |
-| [`test_run`](docs/tools.md#test_run) | Execution | Queue an isolated test run against an exact PR head or prospective merge tree, with optional reviewer test overlays. |
-| [`test_result`](docs/tools.md#test_result) | Read-only | Poll run progress, bounded live event streams, per-test structured outcomes, and currency checks. |
-| [`test_run_list`](docs/tools.md#test_run_list) | Read-only | Recover previously submitted run IDs for a pinned PR head without starting a new run. |
-| [`test_cancel`](docs/test-runner.md#cancellation) | Control | Cancel a queued or running job and tear down its runner container and workspace. |
-| [`workspace_run`](docs/workspaces.md) | Execution | Execute an approved profile (`python-pytest`, `node-test`, etc.) against an immutable export of the workspace tree. |
-| [`browser_run`](docs/browser.md) | Execution | Drive headless Chromium inside the isolated sandbox with typed steps, assertions, network evidence, and screenshots. |
-| [`browser_close`](docs/browser.md) | Control | Close a replay-based browser session explicitly. |
-| [`artifact_get`](docs/artifacts.md) | Read-only | Retrieve owner-bound screenshots (native MCP image content), logs, traces, and videos with SHA-256 provenance. |
-| [`validation_campaign`](docs/tools.md#validation_campaign) | Execution | Run a bounded multi-profile and optional browser validation campaign on a PR head or prospective merge. |
-| [`campaign_status`](docs/tools.md#validation_campaign) | Read-only | Poll status and child run summaries for an active or completed validation campaign. |
-| [`campaign_cancel`](docs/tools.md#validation_campaign) | Control | Cancel a running validation campaign and its child runs. |
-
-### Guarded Plan-Then-Apply Publication & Capability Discovery
-
-| Tool | Mode | Description |
-| --- | --- | --- |
-| [`publish_plan`](docs/publishing.md) | Local state | Prepare an immutable publication plan binding workspace tree, patch digest, expected head, validation evidence, and confirmation phrase. |
-| [`publish_apply`](docs/publishing.md) | Mutating | Apply an approved `publish_plan` as one additive commit on the PR head (disabled unless `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=on`). |
-| [`pr_body_plan`](docs/publishing.md#draft-pr-body-updates-pr_body_plan--pr_body_apply) | Local state | Prepare a body replacement plan for an open draft pull request, binding `expected_head` and body digests. |
-| [`pr_body_apply`](docs/publishing.md#draft-pr-body-updates-pr_body_plan--pr_body_apply) | Mutating | Apply an approved `pr_body_plan` to a draft PR and verify invariants via read-back (disabled unless `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=on`). |
-| `odytor_capabilities` | Read-only | Report version, build revision, limits, execution profiles, and per-capability `installed` / `configured` / `operational` / `authorized` state. |
-
-### Registered Execution Profiles
-
-Execution profiles are defined in trusted server/runner code (`odytor/profile.py`) and must be enabled per repository in the maintainer TOML policy (`ODYTOR_TEST_POLICIES`):
-
-- **Primary verified profiles**: `python-pytest` (pinned maintainer requirements), `node-test` (`node --test --test-reporter=tap`), `browser-playwright` (headless Chromium against `127.0.0.1`), and `playwright-spec` (repository Playwright specs against an in-sandbox app).
-- **Additional defined profiles**: `python-lint`, `python-typecheck`, `python-build`, `node-lint`, `node-typecheck`, `node-build`, `cmake-build`, `make-build`, and `c-test` (only operational when both enabled in repository policy and present in the pinned runner container image).
+- **Control plane setup**: [docs/deployment.md](docs/deployment.md) (`deploy/app/docker-compose.yml`, `deploy/app/.env.example`)
+- **Runner VM installation**: [docs/test-runner.md](docs/test-runner.md) (`deploy/runner/install.sh`, `deploy/runner/Containerfile`, `deploy/runner/remotegear-runner.conf.example`)
+- **Self-validation policy example**: [deploy/policies/remotegear-self.toml](deploy/policies/remotegear-self.toml)
 
 ---
 
-## Capability States & Operational Modes
+## Tool Surface (33 MCP Tools)
 
-OdyTor separates capability reporting into four explicit flags via `odytor_capabilities` so agents never confuse installed code with a live, authorized runtime:
+RemoteGear organizes its 33 MCP tools into four explicit behavioral categories, reflected in `remotegear_capabilities(detailed=true)` and strict MCP tool annotations:
 
-| Flag | Meaning |
-| --- | --- |
-| `installed` | Code for the capability is present in this OdyTor build. |
-| `configured` | Required operator settings (such as `ODYTOR_TEST_RUNNER_COMMAND`, `ODYTOR_TEST_POLICIES`, or `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY`) are set. |
-| `operational` | Observed live via `odytor_capabilities(probe_runner=true)` (`true`, `false`, or `null` when not probed). |
-| `authorized` | Permitted for the calling principal and repository policy. |
+| Category | Tools | Safety Boundary |
+| --- | --- | --- |
+| **Observation (Read-Only)** | `remotegear_capabilities`, `pr_evidence`, `pr_triage`, `ci_diagnose`, `pr_conflicts`, `pr_rebase_preview`, `test_result`, `test_run_list`, `workspace_read`, `workspace_search`, `workspace_diff`, `workspace_history`, `workspace_list`, `workspace_status`, `campaign_status`, `artifact_get` | No GitHub writes, no container execution, bounded responses |
+| **Workspace-Local Preparation** | `workspace_create`, `workspace_edit`, `workspace_manage`, `publish_plan`, `pr_body_plan` | Disposable owner-bound Git object store; optimistic `expected_version` locking; zero GitHub writes |
+| **Isolated Execution** | `test_run`, `test_cancel`, `workspace_run`, `browser_run`, `browser_close`, `validation_campaign`, `campaign_cancel` | Rootless network-isolated containers on `remotegear-runner`; policy-gated profiles and resource ceilings |
+| **External Mutation** | `quick_fix`, `pr_rebase`, `ci_control`, `publish_apply`, `pr_body_apply` | Allowlist, exact revision pinning, branch leases, explicit confirmation gates (`publish_apply` and `pr_body_apply` off by default) |
 
-| Deployment Mode | PR & CI Tools (`pr_*`, `ci_*`, `quick_fix`) | Workspaces & Plan Tools (`workspace_*`, `*_plan`) | Runner Execution (`test_run`, `workspace_run`, `browser_run`, `validation_campaign`) |
+See [docs/tools.md](docs/tools.md) for full parameter contracts, [docs/workspaces.md](docs/workspaces.md) for workspace workflows, and [docs/publishing.md](docs/publishing.md) for guarded publication.
+
+---
+
+## Execution Profiles
+
+RemoteGear defines 17 execution profiles in [remotegear/profile.py](remotegear/profile.py). Profile availability is verified against actual executables installed in the runner image (never assumed from the presence of Python or Node alone) and governed per repository by maintainer policies (`REMOTEGEAR_TEST_POLICIES`):
+
+<details>
+<summary>View all 17 execution profiles and resource tiers</summary>
+
+| Profile | Kind | Resource Tier | Description |
 | --- | --- | --- | --- |
-| **Local stdio (no runner)** | Operational | Operational (unless `ODYTOR_WORKSPACES=off`) | Registered; returns runner configuration instructions |
-| **Local stdio (with runner)** | Operational | Operational | Operational for policy-enabled profiles on the runner |
-| **Hosted Streamable HTTP (with runner)** | Operational | Operational | Operational for policy-enabled profiles on the runner |
+| `python-syntax` | Syntax check | Lightweight | `py_compile` / AST syntax check across Python files (no third-party deps) |
+| `node-syntax` | Syntax check | Lightweight | `node --check` syntax check across JS/MJS/CJS files |
+| `docs-validate` | Docs check | Lightweight | Deterministic stdlib Markdown validator (fences, links, assets, anchors, alerts, `<details>`) |
+| `python-pytest` | Test | Standard | Isolated `pytest` execution with optional approved locked Python dependency cache |
+| `python-lint` | Lint | Standard | `ruff` lint diagnostics (requires `ruff` executable) |
+| `python-typecheck` | Typecheck | Standard | `mypy` type checking (requires `mypy` executable) |
+| `python-build` | Build | Heavy | PEP 517 build (`python -m build --no-isolation`) |
+| `node-test` | Test | Standard | Node test runner with optional locked `npm`/`pnpm` dependency cache |
+| `node-lint` | Lint | Standard | ESLint diagnostics (requires `eslint` executable) |
+| `node-typecheck` | Typecheck | Standard | TypeScript compiler check (`tsc --noEmit`, requires `tsc` executable) |
+| `node-build` | Build | Heavy | Node project build |
+| `c-build` | Build | Heavy | C/C++ build (`make` / `cmake`) |
+| `c-test` | Test | Standard | CTest / compiled test execution |
+| `browser-playwright` | Browser | Heavy | Headless Chromium verification with screenshot and trace artifacts |
+| `prep-node` | Dependency prep | Heavy | Locked `npm ci` / `pnpm install --frozen-lockfile` (`--ignore-scripts` by default) |
+| `repo-task` | Repo task | Standard | Maintainer-defined typed argv tasks under `[repos."...".tasks.<name>]` |
+| `sandbox-exec` | Policy exec | Standard | Explicitly enabled (`enabled = true`) bounded reproducer execution with executable allowlist |
+
+</details>
 
 ---
 
-## Architecture & Security Model
+## Health, Capabilities, and Diagnostics
 
-OdyTor isolates MCP protocol handling, GitHub credentials, ephemeral Git workspaces, and untrusted repository code across distinct trust boundaries:
+Call `remotegear_capabilities` (optionally with `repo="owner/repo"` and `detailed=true`) to inspect deployment readiness before planning work:
 
-```mermaid
-flowchart TD
-    Client["MCP Client\n(Claude Code, Codex, Antigravity, ChatGPT)"]
-    Server["Odytor MCP Control Plane\n(FastMCP / Python 3.11+)"]
-    GitHub["GitHub API & Repositories\n(REST, GraphQL, Git over HTTPS)"]
-    Runner["Isolated Runner Host\n(Dedicated VM / Rootless Podman)"]
-
-    Client -->|"MCP Protocol\n(stdio / Streamable HTTP)"| Server
-    Server -->|"Revision-pinned operations\n(Tokens in memory only)"| GitHub
-    Server -.->|"Framed jobs via SSH\n(No credentials forwarded)"| Runner
-
-    classDef default fill:#f9fafb,stroke:#d1d5db,stroke-width:1px;
-    classDef highlight fill:#eef2ff,stroke:#6366f1,stroke-width:2px;
-    class Server highlight;
-```
-
-- **No In-Process Code Execution**: Repository code, test suites, build scripts, and Git hooks (`core.hooksPath=/dev/null`) are never executed in the MCP server process.
-- **Credential Isolation**: GitHub tokens stay in memory and are passed to Git subprocesses via host-scoped authorization headers; the isolated runner never receives GitHub tokens or server secrets.
-- **Rootless Sandbox Enforcement**: `odytor-runner` executes jobs inside rootless Podman containers with `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, unprivileged UID `65534`, and bounded memory/PID/tmpfs limits.
-- **Fail-Closed Concurrency & Uncertainty Handling**: Stale SHAs or workspace versions fail closed; network ambiguities during mutations return `outcome: "unknown"` rather than retrying blindly, and `publish_apply` reconciles against the remote before retrying.
-
-See [Security Model](docs/security.md) and [Pre-Release Security Review](docs/security-review.md) for detailed threat boundaries and test verification status.
+- **Compact default**: Reports server identity, version, license (`AGPL-3.0-or-later`), active transport, 6-state capability summaries (`implemented`, `configured`, `installed`, `operational`, `authorized`, `qualified`), concise profile readiness, active limits, and queue depth.
+- **Detailed mode (`detailed=true`)**: Adds full profile metadata, 4-category tool breakdown, artifact format contracts, and the explicit authorization model (`agent_flag_is_independent_human_proof: false`).
 
 ---
 
-## Configuration Overview
+## Security Model and Honest Limitations
 
-All settings use the `ODYTOR_` prefix and are parsed by `odytor/config.py`.
+> [!WARNING]
+> Agent-supplied confirmation flags (`user_authorized=true`, `confirm`, `apply=true`) are server-enforced workflow gates, not independently verifiable cryptographic proof of human consent. Clients and operators must rely on MCP client confirmation prompts, `REMOTEGEAR_ALLOWED_REPOSITORIES`, `REMOTEGEAR_ALLOWED_GITHUB_USERS`, and `REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=off` (default) for hard authorization boundaries.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `ODYTOR_ALLOWED_REPOSITORIES` | `""` | Comma-separated allowlist (`owner/repo` or `owner/*`). |
-| `ODYTOR_MAX_RESPONSE_BYTES` | `262144` (256 KiB) | Response budget before field truncation (16 KiB to 4 MiB). |
-| `ODYTOR_GITHUB_TIMEOUT` | `120` | GitHub API read timeout in seconds (10 to 600). |
-| `ODYTOR_WORKSPACES` | `on` | Set to `off` to disable disposable workspace tools. |
-| `ODYTOR_WORKSPACE_DIR` | `$XDG_STATE_HOME/odytor/workspaces` | Persistent directory for workspace Git objects, sessions, and plans. |
-| `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY` | `off` | Must be `on`/`true` to allow `publish_apply` and `pr_body_apply` writes. |
-| `ODYTOR_ARTIFACTS` | `on` | Set to `off` to disable artifact storage. |
-| `ODYTOR_ARTIFACT_DIR` | `$XDG_STATE_HOME/odytor/artifacts` | Storage directory for owner-bound screenshots, logs, and traces. |
-| `ODYTOR_TEST_RUNNER_COMMAND` | `""` | JSON argv array for invoking `odytor-runner` over forced-command SSH. |
-| `ODYTOR_TEST_POLICIES` | `""` | Path to maintainer TOML policy file enabling repositories and profiles. |
-| `ODYTOR_TEST_DATA_DIR` | `$XDG_STATE_HOME/odytor/tests` | Spool directory for retained test run records. |
-| `ODYTOR_PUBLIC_URL` | `""` | Canonical external HTTPS URL for OAuth metadata and callbacks. |
-| `ODYTOR_ALLOWED_GITHUB_USERS` | `""` | Comma-separated GitHub logins permitted in OAuth mode. |
-| `ODYTOR_AUTH_TOKEN` | `""` | Static bearer secret for non-OAuth Streamable HTTP deployments. |
-| `ODYTOR_BUILD_REVISION` | unset | 7-to-40 hex commit SHA stamped into images for `odytor_capabilities`. |
+Key security invariants are detailed in [SECURITY.md](SECURITY.md), [docs/security.md](docs/security.md), and [docs/security-review.md](docs/security-review.md).
 
-For the complete configuration reference, limits, and environment variables, see [Deployment and Integration Guide](docs/deployment.md), [Workspaces](docs/workspaces.md), [Artifacts](docs/artifacts.md), and [Test Runner Architecture](docs/test-runner.md).
+**Current v0.1.0 limitations:**
+
+- **No PR merge or branch deletion**: RemoteGear intentionally omits PR merge, review approval, issue commenting, and branch deletion tools.
+- **Isolated execution requires a runner**: Running code, tests, builds, or browser checks requires `REMOTEGEAR_TEST_RUNNER_COMMAND` and a maintainer policy file (`REMOTEGEAR_TEST_POLICIES`).
+- **Offline docs validation boundaries**: `docs-validate` performs deterministic structural checks only; it counts external URLs and Mermaid blocks without making network requests or rendering diagrams.
+- **Batch PR triage mergeability**: `pr_triage` reports GitHub's cached mergeability state with `live_base_verified=false`; use `pr_conflicts(merge_target="live_tip")` for exact live-base merge verification.
+- **Runner image parity**: Installing new tools (such as `ruff`, `mypy`, `eslint`, `tsc`, or `pnpm`) requires rebuilding the runner container image; older runner images report `unobserved_tools` accurately instead of guessing.
 
 ---
 
-## Verification & Validation Tiers
+## Upgrading from OdyTor or Git Plus
 
-OdyTor divides validation into three tiers:
+RemoteGear preserves backward compatibility with existing OdyTor (`ODYTOR_*`) and Git Plus (`GIT_PLUS_*`) deployments:
 
-1. **Tier 1 (Offline Unit & Git Fixture Suite)**: Runs without external runner images or network access; verifies tool schemas, allowlists, revision pinning, workspace locks, overlays, publication guards, and Git fixture workflows.
-   ```bash
-   .venv/bin/python -m compileall -q odytor
-   .venv/bin/pytest -q -rs
-   ```
-2. **Tier 2 (Isolated Container & SSH Runner Integration)**: Exercises real rootless Podman containers (`ODYTOR_TEST_RUNNER_IMAGE`), real headless Chromium (`ODYTOR_TEST_BROWSER_IMAGE`), and provisioned KVM/SSH runner hosts (`ODYTOR_TEST_SSH_RUNNER_DIR`). Tests whose host prerequisites are absent skip explicitly with `-rs`.
-3. **Tier 3 (Packaging & Transport Verification)**: Verifies clean wheel installation, CLI entry points (`odytor`, `odytor-runner`), and Streamable HTTP / OAuth metadata checks.
+- **Precedence**: `REMOTEGEAR_*` -> `ODYTOR_*` -> `GIT_PLUS_*`. Conflicting values between tiers fail closed at startup with an explicit `EnvConflictError`.
+- **State preservation**: Existing `~/.local/share/odytor` or `~/.local/share/git-plus` state directories are discovered automatically when `REMOTEGEAR_DATA_DIR` is not explicitly overridden.
+- **CLI aliases**: `odytor`, `odytor-runner`, `git-plus`, and `git-plus-runner` remain installed as compatibility entry points in `v0.1.0`.
+
+Follow the full migration, cutover, and rollback checklist in [docs/migration-from-odytor.md](docs/migration-from-odytor.md).
 
 ---
 
-## Documentation Directory
+## Documentation Map
 
-- **[Tool Reference](docs/tools.md)**: Detailed schemas, windowing rules, and parameter guides for the core tools and additive catalog.
-- **[Disposable Workspaces](docs/workspaces.md)**: Checkout-free Git object stores, versioned editing, confinement, and scope controls.
-- **[Browser Execution](docs/browser.md)**: Typed Playwright steps, network isolation, replay sessions, and evidence rules.
-- **[Artifacts](docs/artifacts.md)**: Owner-bound evidence storage, media sniffing, quotas, and native MCP image delivery.
-- **[Guarded Publication](docs/publishing.md)**: Plan-then-apply invariants for workspace commits and draft PR bodies.
-- **[Test Runner Architecture](docs/test-runner.md)**: Framed SSH protocol, container isolation, dependency cache, and provisioning.
-- **[Security Model](docs/security.md)**: Core security invariants, revision guards, leases, and credential handling.
-- **[Security Review](docs/security-review.md)**: Line-by-line pre-release assessment distinguishing verified tests, code reviews, and unverified areas.
-- **[Capability Matrix](docs/capability-matrix.md)**: Feature status and test evidence across baseline and workspace expansion.
-- **[Client Compatibility](docs/client-compatibility.md)**: Verified fastMCP behaviors, approval prompt layers, and untested product UIs.
-- **[Deployment and Integration Guide](docs/deployment.md)**: Local stdio setup, Streamable HTTP, GitHub OAuth, and full settings reference.
-- **[Migration from Git Plus](docs/migration-from-git-plus.md)**: Legacy `git-plus` / `GIT_PLUS_*` compatibility aliases retained in `0.1.0` and upgrade steps.
-- **[Security Policy](SECURITY.md)**: Vulnerability reporting instructions and supported version scope.
-- **[Changelog](CHANGELOG.md)**: Release notes and boundaries for v1 (`0.1.0`).
-
----
-
-## Known Boundaries & Intentional Limitations
-
-- **No Pull Request Merge or Branch Deletion**: OdyTor does not provide tools to merge pull requests or delete remote branches.
-- **No Thread Reading or Comment/Review Publishing**: Tools for reading conversation threads (`thread_read`) or publishing PR comments, review verdicts, replies, or issue/PR closures (`text_plan`, `text_apply`, `text_recover`) are excluded or deferred from `0.1.0`.
-- **Two-Phase Workspace & Draft-Body Apply Disabled by Default**: `publish_apply` and `pr_body_apply` refuse writes unless `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=on` is explicitly configured by the server operator (`publish_plan` and `pr_body_plan` remain available for planning). Default workspace scopes exclude `publish`. Direct PR maintenance mutations (`quick_fix`, `pr_rebase`, `ci_control`) are not gated by `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY`; they require repository allowlists, pinned `expected_head` / `expected_base` SHAs, branch leases, and per-call confirmation flags where applicable.
-- **Draft-Only PR Body Updates**: `pr_body_plan` and `pr_body_apply` only accept open draft pull requests (`draft=true`) and refuse ready-for-review pull requests.
-- **Legacy Compatibility Aliases Retained in 0.1.0**: Console entry points (`git-plus`, `git-plus-runner`) and `GIT_PLUS_*` configuration fallbacks remain active in `0.1.0` for existing deployments; see [Migration from Git Plus](docs/migration-from-git-plus.md).
-- **External Runner Required for Execution**: `test_run`, `workspace_run`, `browser_run`, and `validation_campaign` require an external runner host (`ODYTOR_TEST_RUNNER_COMMAND`) and repository entries in `ODYTOR_TEST_POLICIES`.
-- **Maintainer-Pinned Dependencies**: Only `python-pytest` (and `playwright-spec` with approved Python requirements) builds a dependency environment from maintainer-pinned requirements; repository manifests are never trusted to install Node or Python packages dynamically.
-- **Sandboxed Browser Scope**: `browser_run` drives headless Chromium against `127.0.0.1` inside the container only. Unrestricted JavaScript evaluation, external network access, file uploads/downloads, and Firefox/WebKit are intentionally unavailable.
-- **Verification Scope**: Tier 1 offline unit/Git-fixture tests pass in CI and local development. Full SSH runner VM tests (`tests/test_ssh_runner.py`), real GitHub writes, CPU cgroup enforcement on hosts without CPU controller delegation, and external product UI rendering (ChatGPT, Perplexity, Claude Code UI) require target environment verification outside offline CI.
-
----
-
-## Contributing
-
-Contributions must be focused and accompanied by relevant test coverage. Before submitting changes, run the compilation and test checks:
-
-```bash
-.venv/bin/python -m compileall -q odytor
-.venv/bin/pytest -q -rs
-```
-
-Guidelines:
-- Preserve backward compatibility for existing MCP tool names and schemas.
-- Adhere strictly to the security invariants in [docs/security.md](docs/security.md).
-- Avoid em dashes in documentation and code comments.
-- Never add AI attribution or `Co-Authored-By` trailers to commits or pull requests.
+- [docs/tools.md](docs/tools.md): Complete MCP tool reference
+- [docs/workspaces.md](docs/workspaces.md): Checkout-free workspaces, atomic batch edits, history, and reconciliation
+- [docs/test-runner.md](docs/test-runner.md): Isolated runner architecture, profiles, dependency caching, and repo tasks
+- [docs/publishing.md](docs/publishing.md): Guarded plan-then-apply publication (PR head, new branch, draft PR)
+- [docs/browser.md](docs/browser.md): Sandboxed headless Chromium runs and sessions
+- [docs/artifacts.md](docs/artifacts.md): Owner-bound screenshots, traces, videos, and patch exports
+- [docs/capability-matrix.md](docs/capability-matrix.md): Six-state capability model and profile readiness
+- [docs/client-compatibility.md](docs/client-compatibility.md): Transport and MCP client compatibility matrix
+- [docs/deployment.md](docs/deployment.md): Hosted Streamable HTTP and runner deployment guide
+- [docs/migration-from-odytor.md](docs/migration-from-odytor.md): Migration from OdyTor and Git Plus
+- [docs/security.md](docs/security.md) & [SECURITY.md](SECURITY.md): Threat model and security boundaries
 
 ---
 
 ## License
 
-OdyTor is distributed under the **[GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE)**.
-
-Commercial and noncommercial use are permitted under the license terms. Distribution and remote network interaction with modified versions are subject to the applicable AGPL source-code obligations. Previously published revisions retain the licenses under which they were received.
-
-Copyright (c) 2026 Alexandre Teixeira and Anvilary Tools contributors.
-
----
-
-## Organization and Status
-
-OdyTor is maintained by Alexandre Teixeira as part of [Anvilary Tools](https://anvilary.tools).
-
-- **Distribution**: `odytor`
-- **MCP Server Identifier**: `anvi-odytor` (`Odytor`)
-- **Current Version**: `0.1.0`
+RemoteGear is licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE) and [NOTICE](NOTICE).

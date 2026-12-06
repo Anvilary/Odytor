@@ -15,18 +15,18 @@ recomputes size and hash.
 
 | Class | Delivery |
 |---|---|
-| PNG, JPEG, WebP | **Native MCP image content** next to the structured result, never base64 inside JSON text. Above `ODYTOR_ARTIFACT_MAX_IMAGE_BYTES` (2 MiB) the image is described and offered in chunks. |
+| PNG, JPEG, WebP | **Native MCP image content** next to the structured result, never base64 inside JSON text. Above `REMOTEGEAR_ARTIFACT_MAX_IMAGE_BYTES` (2 MiB) the image is described and offered in chunks. |
 | Plain text, logs | Windows of up to 64 KiB (`offset`, `length`). |
 | HTML, SVG, scripts | Stored, but returned only as **inert, labelled-untrusted text**; never as an image or a document. |
 | Zip (traces) and binary | Bounded base64 chunks (48 KiB per call) with the whole-file SHA-256, for clients that cannot display images or for traces. |
 
-The bounded base64 path is also the fallback for clients that do not render MCP image content. Odytor does not create
+The bounded base64 path is also the fallback for clients that do not render MCP image content. RemoteGear does not create
 URLs for private repository artifacts.
 
 ## Limits and lifetime
 
 Per artifact 16 MiB; per run 24 artifacts and 32 MiB; per caller 512 MiB; overall 4 GiB; 24 hours retention by default
-(`ODYTOR_ARTIFACT_*`, `ODYTOR_ARTIFACTS=off` disables the store). Quotas apply per caller. Expired artifacts are
+(`REMOTEGEAR_ARTIFACT_*`, `REMOTEGEAR_ARTIFACTS=off` disables the store). Quotas apply per caller. Expired artifacts are
 removed lazily and on access.
 
 ## Ownership and confinement

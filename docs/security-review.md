@@ -7,11 +7,11 @@ what is **not verified**.
 ## Trust boundaries
 
 ```text
-MCP client ──(authenticated)──▶ Odytor control plane (holds the GitHub credential; never executes repository code)
+MCP client ──(authenticated)──▶ RemoteGear control plane (holds the GitHub credential; never executes repository code)
                                    │  workspace store (git objects), artifact store, plan/session/run records
                                    │  credential-free tar + validated job description, over a forced-command SSH channel
                                    ▼
-                              Runner host (no GitHub credentials, no Odytor data, no route to production)
+                              Runner host (no GitHub credentials, no RemoteGear data, no route to production)
                                    │  one rootless container per job: no network, read-only root, no capabilities,
                                    │  user 65534, pinned image, CPU/memory/PID/tmpfs limits
                                    ▼
@@ -26,7 +26,7 @@ MCP client ──(authenticated)──▶ Odytor control plane (holds the GitHub
 | Workspace path confinement | Verified: traversal, absolute, backslash, NUL, `.git`, glob and symlink-parent attacks are rejected for every operation; no checkout exists on the control plane (a test asserts the repository directory contains only `.git`). |
 | Git subprocess arguments | Verified/reviewed: paths follow `--`, pathspecs are literal (`GIT_LITERAL_PATHSPECS`), selectors cannot start with `-` or contain glob metacharacters, no shell is used, hooks/filters/config/credentials are not inherited, auto-gc is off. |
 | Arbitrary code execution boundary | Control plane executes none: it parses Python with `ast` (never imports or runs it) under a 256 KiB bound. All execution is in the runner. |
-| Runner isolation | Verified on this host with a real rootless Podman: unprivileged user, no capabilities, no network, read-only root, and Chromium launches under exactly those restrictions. Memory and PID limits observed enforced; **the CPU controller is not delegated on this development host, so CPU limiting is NOT verified here**. `odytor-runner check` and the capability probe report this honestly. |
+| Runner isolation | Verified on this host with a real rootless Podman: unprivileged user, no capabilities, no network, read-only root, and Chromium launches under exactly those restrictions. Memory and PID limits observed enforced; **the CPU controller is not delegated on this development host, so CPU limiting is NOT verified here**. `remotegear-runner check` and the capability probe report this honestly. |
 | Container privilege configuration | Reviewed: unchanged flag set for test containers; the browser job adds no mounts, no capabilities, no devices. `--no-sandbox` is Chromium's in-container default; the container is the boundary. |
 | Host and internal network isolation | Verified: a page that fetches the cloud metadata address, an external host, another local port and an external WebSocket is blocked and reported; the container has no network route at all. **Not verified:** the production runner VM's firewall and routing (outside this checkout). |
 | Dependency installation | Unchanged and still network-bearing only for the `python-pytest` preparation container, from maintainer-approved pinned requirements. The new profiles install nothing. Node/npm dependency installation is **not implemented**. |
@@ -57,12 +57,12 @@ MCP client ──(authenticated)──▶ Odytor control plane (holds the GitHub
 * Evidence produced inside the sandbox can be forged by the code under test; results are consistency-checked, not proven.
 * The application under test shares a container, a PID namespace and a UID with the driver and Chromium.
 * Replay-based sessions assume the application is deterministic; divergence is detected, not prevented.
-* CPU limiting is unverified on this host; production must pass `odytor-runner check`.
+* CPU limiting is unverified on this host; production must pass `remotegear-runner check`.
 * Not implemented: unrestricted JS evaluation (intentionally), npm dependency installation, lint/typecheck/build
   profiles, database migration tests, container-build validation, video.
 
 ## Release posture
 
 Suitable for **private testing**. Before a public alpha: run the new image on the real runner VM and pass
-`odytor-runner check`, test at least one real remote MCP client end to end (images, approvals, authentication), review
+`remotegear-runner check`, test at least one real remote MCP client end to end (images, approvals, authentication), review
 the production deployment's endpoint protection, and complete the unverified items above.

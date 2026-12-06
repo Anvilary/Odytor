@@ -1,23 +1,23 @@
 # Revision-pinned test runs (`test_run`, `test_result`)
 
-Odytor can run a repository's pytest suite against an exact PR revision, optionally with a
+RemoteGear can run a repository's pytest suite against an exact PR revision, optionally with a
 reviewer-written test overlay, and return structured evidence. Nothing is committed, pushed or posted.
 
 ## Architecture and trust boundary
 
 ```text
-MCP caller -> Odytor (trusted, holds GitHub credentials)
+MCP caller -> RemoteGear (trusted, holds GitHub credentials)
                  validate caller, repo, PR, exact head/base, selectors, overlay
                  fetch, optional merge-tree, apply overlay to an index, export tree.tar (no credentials)
-                 bounded queue (1 worker) ---stdin: header + tree.tar---> odytor-runner (separate host)
+                 bounded queue (1 worker) ---stdin: header + tree.tar---> remotegear-runner (separate host)
                                                                           validates the job again
                                                                           reuses/builds read-only dependency env
                                                                           rootless container: no network, no credentials
                  <---stdout: bounded JSON evidence---------------------- deletes workspace
 ```
 
-* **Odytor never executes repository code.** Execution happens only in `odytor-runner`, which must run
-  on a dedicated runner host or VM with no GitHub tokens, no Odytor data and no route to production services.
+* **RemoteGear never executes repository code.** Execution happens only in `remotegear-runner`, which must run
+  on a dedicated runner host or VM with no GitHub tokens, no RemoteGear data and no route to production services.
 * The runner accepts one thing: a framed job (profile `python-pytest`, validated selectors, approved
   requirements, a tar artifact). It has no shell, no command endpoint and no network listener. In production
   it is reached over SSH with a key restricted to a forced command, from a root-owned `authorized_keys` the
@@ -25,10 +25,10 @@ MCP caller -> Odytor (trusted, holds GitHub credentials)
 * **Connection lifetime is the job lifetime.** The client keeps the runner's stdin open until it has read the
   answer. EOF on stdin therefore means the client is gone (killed process, lost SSH session, cancellation): the
   runner stops the container, removes the workspace and exits. The runner keeps no results; a dropped
-  connection is reported by Odytor as `setup_error` (stage `runner`) and the run can be resubmitted. A frame
-  that does not arrive within `ODYTOR_RUNNER_FRAME_TIMEOUT` (600 s) is abandoned, and a second submission
+  connection is reported by RemoteGear as `setup_error` (stage `runner`) and the run can be resubmitted. A frame
+  that does not arrive within `REMOTEGEAR_RUNNER_FRAME_TIMEOUT` (600 s) is abandoned, and a second submission
   of a job id that is still running is refused (`duplicate`) without touching the first.
-* `odytor-runner` is the only code that starts containers. Test containers run with `--network=none`,
+* `remotegear-runner` is the only code that starts containers. Test containers run with `--network=none`,
   `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, user `65534`, pinned image, `--cpus`, `--memory` (no
   swap), `--pids-limit`, size-limited tmpfs for `/tmp` and `/work`, a read-only `/in` and a read-only
   `/opt/env`. No host path is writable and the Docker/Podman socket is never mounted.
@@ -64,16 +64,16 @@ MCP caller -> Odytor (trusted, holds GitHub credentials)
 
 ## Configuration
 
-Odytor (test execution is **disabled** unless both are set):
+RemoteGear (test execution is **disabled** unless both are set):
 
 | Variable | Meaning |
 | --- | --- |
-| `ODYTOR_TEST_RUNNER_COMMAND` | JSON argv that starts the runner and speaks the frame on stdin/stdout (see the SSH command below) |
-| `ODYTOR_TEST_POLICIES` | Maintainer TOML policy (below) |
-| `ODYTOR_TEST_DATA_DIR` | Results and spool (default `~/.local/state/odytor/tests`; an existing `~/.local/state/git-plus/tests` keeps being used) |
-| `ODYTOR_TEST_MAX_QUEUED` `..DEFAULT_TIMEOUT` `..MAX_TIMEOUT` | 5, 300 s, 600 s |
-| `ODYTOR_TEST_RETENTION_HOURS` `..CLOSED_GRACE_HOURS` | 48, 6 |
-| `ODYTOR_TEST_MAX_SOURCE_MIB` `..MAX_OVERLAY_BYTES` `..MIN_FREE_MIB` | 256, 65536, 1024 |
+| `REMOTEGEAR_TEST_RUNNER_COMMAND` | JSON argv that starts the runner and speaks the frame on stdin/stdout (see the SSH command below) |
+| `REMOTEGEAR_TEST_POLICIES` | Maintainer TOML policy (below) |
+| `REMOTEGEAR_TEST_DATA_DIR` | Results and spool (default `~/.local/state/odytor/tests`; an existing `~/.local/state/git-plus/tests` keeps being used) |
+| `REMOTEGEAR_TEST_MAX_QUEUED` `..DEFAULT_TIMEOUT` `..MAX_TIMEOUT` | 5, 300 s, 600 s |
+| `REMOTEGEAR_TEST_RETENTION_HOURS` `..CLOSED_GRACE_HOURS` | 48, 6 |
+| `REMOTEGEAR_TEST_MAX_SOURCE_MIB` `..MAX_OVERLAY_BYTES` `..MIN_FREE_MIB` | 256, 65536, 1024 |
 
 Recommended SSH command (no secrets on the command line: the key is a file, the host key is pinned in a file the
 runner command names, nothing is forwarded, a half-open connection is dropped within about 45 s):
@@ -89,7 +89,7 @@ runner command names, nothing is forwarded, a half-open connection is dropped wi
 `known_hosts` makes a changed or unknown host key a hard failure before any job data is sent.
 
 The runner subprocess started locally inherits only `PATH HOME LANG XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` and
-`ODYTOR_RUNNER_*`; GitHub, OAuth and service credentials are never forwarded.
+`REMOTEGEAR_RUNNER_*`; GitHub, OAuth and service credentials are never forwarded.
 
 Policy file (repositories not listed cannot be tested; the requirements file must sit beside it):
 
@@ -106,17 +106,17 @@ index options and unpinned requirements are rejected. Contributor manifests are 
 transitive closure (with hashes, if desired) so rebuilds are reproducible. Packages install with
 `pip --only-binary=:all:`, so no sdist build code runs.
 
-Runner (`odytor-runner`, environment of the runner account):
+Runner (`remotegear-runner`, environment of the runner account):
 
 | Variable | Default |
 | --- | --- |
-| `ODYTOR_RUNNER_IMAGE` | required, `name@sha256:...` or an image ID; must be pre-loaded (`--pull=never`) |
-| `ODYTOR_RUNNER_ROOT` | `~/.local/state/odytor-runner` (`envs/`, `jobs/`, `stats.json`); an existing `~/.local/state/git-plus-runner` keeps being used, so a renamed runner keeps its dependency cache |
+| `REMOTEGEAR_RUNNER_IMAGE` | required, `name@sha256:...` or an image ID; must be pre-loaded (`--pull=never`) |
+| `REMOTEGEAR_RUNNER_ROOT` | `~/.local/state/remotegear-runner` (`envs/`, `jobs/`, `stats.json`); an existing `~/.local/state/git-plus-runner` keeps being used, so a renamed runner keeps its dependency cache |
 | `..CPUS` `..MEMORY_MIB` `..PIDS` | 2, 4096, 512 |
 | `..WORK_MIB` `..TMP_MIB` | 1024, 512 (tmpfs; counted against memory) |
 | `..MAX_TIMEOUT` `..PREP_TIMEOUT` `..MAX_SOURCE_MIB` `..FRAME_TIMEOUT` | 600 s, 900 s, 256, 600 s |
-| `ODYTOR_RUNNER_MAX_QUEUED` `..QUEUE_WAIT` | 5, 900 s: host-wide admission (below) |
-| `ODYTOR_RUNNER_CONFIG` | optional file of `ODYTOR_RUNNER_*=value` lines; must be root-owned and not group/world writable (the provisioning script uses `/etc/git-plus-runner/runner.env`) |
+| `REMOTEGEAR_RUNNER_MAX_QUEUED` `..QUEUE_WAIT` | 5, 900 s: host-wide admission (below) |
+| `REMOTEGEAR_RUNNER_CONFIG` | optional file of `REMOTEGEAR_RUNNER_*=value` lines; must be root-owned and not group/world writable (the provisioning script uses `/etc/git-plus-runner/runner.env`) |
 | `..ENV_TTL_DAYS` `..ENV_BUDGET_MIB` `..MIN_FREE_MIB` | 7, 10240, 2048 |
 | `..PIP_INDEX_URL` | optional private index/mirror |
 
@@ -138,7 +138,7 @@ size and cumulative hit/miss counters.
 ## Cleanup and storage
 
 * Every job's workspace is deleted before the runner replies, and again on SIGTERM/SIGHUP/failure; the
-  response states `job_workspace_removed`. Odytor deletes the spooled artifact after every outcome and on
+  response states `job_workspace_removed`. RemoteGear deletes the spooled artifact after every outcome and on
   restart. Containers are removed by name and have a hard `--timeout`.
 * Before each job the runner evicts environments past TTL, then least recently used ones while over budget or
   under the free-space floor, skipping any held by a running job (shared lock) and the one the job needs. If the
@@ -148,13 +148,13 @@ size and cumulative hit/miss counters.
   named container and the workspace. If the runner process itself is SIGKILLed nothing can clean up, and the
   container keeps running until its hard `--timeout` (job timeout + 60 s) because Podman's conmon outlives its
   client. Every container is labelled with its runner root and workspace; before each job and in the 6-hourly
-  `odytor-runner gc` timer, containers whose workspace lock is no longer held are removed and the dead
+  `remotegear-runner gc` timer, containers whose workspace lock is no longer held are removed and the dead
   workspace is deleted. A running job always holds its lock, so housekeeping never touches it. After a host
   reboot there are no containers; leftover workspaces are swept the same way and the dependency cache is intact.
 * Results are JSON files retained 48 h. When `test_result` observes a closed or merged PR, that PR's results
   expire after the grace period. Approval does not shorten retention. There are no webhooks; cleanup is lazy.
 * The result store is in-process state plus files. Several local agents (stdio processes) may share one
-  `ODYTOR_TEST_DATA_DIR`: each process holds a liveness lock for its lifetime, results are readable by every
+  `REMOTEGEAR_TEST_DATA_DIR`: each process holds a liveness lock for its lifetime, results are readable by every
   process of the same principal, and a starting process closes (`setup_error`, `service_restarted`) only the
   runs of instances that are really gone, never those of a live sibling. Queue capacity is 5 per process; the
   runner serializes dependency preparation per cache key, so concurrent agents never build the same
@@ -162,15 +162,15 @@ size and cumulative hit/miss counters.
 
 ## Runner host setup (production)
 
-The runner must be a dedicated VM (or host) that holds no GitHub tokens, no Odytor data and has no route to
-production services. Do not run `odytor-runner` on the Odytor host. `deploy/runner/provision.sh` builds the
+The runner must be a dedicated VM (or host) that holds no GitHub tokens, no RemoteGear data and has no route to
+production services. Do not run `remotegear-runner` on the RemoteGear host. `deploy/runner/provision.sh` builds the
 whole host on Debian 13 and is idempotent; it was developed against and re-run on a real KVM VM.
 
 ```text
 sudo env GP_RUNNER_IMAGE=docker.io/library/python@sha256:<digest> \
          GP_AUTHORIZED_KEY_FILE=/root/git-plus-runner.pub \
          GP_WHEEL=/root/odytor-0.1.0-py3-none-any.whl \
-         GP_ALLOW_FROM=<address of the Odytor host> \
+         GP_ALLOW_FROM=<address of the RemoteGear host> \
          bash deploy/runner/provision.sh
 ```
 
@@ -184,30 +184,30 @@ What it installs and why:
 | SSH | A `Match User gp-runner` block: key-only, `ForceCommand`, no TTY, no TCP/stream-local/agent/X11 forwarding, no tunnels, no rc files, `ClientAliveInterval 15` x 3 so a vanished client is noticed. `AuthorizedKeysFile` is `/etc/ssh/git-plus-runner.authorized_keys` (root-owned) with `restrict,command="...",from="<GP_ALLOW_FROM>"`. |
 | Firewall | nftables: input drop except SSH from `GP_ALLOW_FROM`; the account's egress (dependency preparation only) allows DNS and the public internet but drops private, link-local, loopback and carrier-grade NAT ranges. Test containers have no network at all. |
 | Image | Pulled by digest as `gp-runner`; the runner refuses to start a job if the local image does not match the pinned digest or ID. |
-| Housekeeping | `git-plus-runner-gc.timer` (boot + 6 hourly) runs `odytor-runner gc`: orphan containers, dead workspaces, TTL/budget eviction. |
-| Validation | `odytor-runner check` is run at the end: rootless, cgroup limits delegated, free space, image, and an isolated container (user 65534, no network) actually runs. |
+| Housekeeping | `git-plus-runner-gc.timer` (boot + 6 hourly) runs `remotegear-runner gc`: orphan containers, dead workspaces, TTL/budget eviction. |
+| Validation | `remotegear-runner check` is run at the end: rootless, cgroup limits delegated, free space, image, and an isolated container (user 65534, no network) actually runs. |
 
 The forced command ignores whatever the client asks to run (it is only visible to the script as
-`SSH_ORIGINAL_COMMAND`, which is never read). `odytor-runner check|gc` are reachable only from a local
+`SSH_ORIGINAL_COMMAND`, which is never read). `remotegear-runner check|gc` are reachable only from a local
 administrator shell or the timer.
 
-On the Odytor host (not the runner): create a dedicated key (`ssh-keygen -t ed25519 -f runner_key`), give the
+On the RemoteGear host (not the runner): create a dedicated key (`ssh-keygen -t ed25519 -f runner_key`), give the
 `.pub` to the provisioning script, put the runner's host public key in a `known_hosts` file, set
-`ODYTOR_TEST_RUNNER_COMMAND` as above, `ODYTOR_TEST_POLICIES` and `ODYTOR_TEST_DATA_DIR`, and review every
+`REMOTEGEAR_TEST_RUNNER_COMMAND` as above, `REMOTEGEAR_TEST_POLICIES` and `REMOTEGEAR_TEST_DATA_DIR`, and review every
 policy requirements file. Do not put the SSH key material in the command line or logs; the command names files.
 
 Dependency preparation (the only step with network) runs `pip --only-binary=:all:` for pins from the maintainer
 policy, never from a contributor branch. It runs as container root, which is the unprivileged `gp-runner` user
 through the user namespace, so the environment files belong to the runner account and are mounted read-only
-into test jobs. Prefer hash-pinned requirements and a package mirror (`ODYTOR_RUNNER_PIP_INDEX_URL`) in production.
+into test jobs. Prefer hash-pinned requirements and a package mirror (`REMOTEGEAR_RUNNER_PIP_INDEX_URL`) in production.
 
 ### Host-wide admission
 
-One job executes at a time on a runner, however many Odytor processes or hosts connect. Each job takes a
+One job executes at a time on a runner, however many RemoteGear processes or hosts connect. Each job takes a
 ticket (a file it holds a lock on while alive) and runs only when its ticket is the oldest live one, so jobs are
 served in arrival order and a crashed or disconnected job releases its place by itself. At most
-`ODYTOR_RUNNER_MAX_QUEUED` jobs wait; beyond that a submission is refused immediately with `setup_error` stage
-`busy` and nothing runs. A job that waits longer than `ODYTOR_RUNNER_QUEUE_WAIT` is also refused as `busy`.
+`REMOTEGEAR_RUNNER_MAX_QUEUED` jobs wait; beyond that a submission is refused immediately with `setup_error` stage
+`busy` and nothing runs. A job that waits longer than `REMOTEGEAR_RUNNER_QUEUE_WAIT` is also refused as `busy`.
 The time spent waiting is reported as `execution.runner_queue_wait_seconds`. Per-job CPU, memory and pid limits
 still apply inside the single slot.
 
@@ -221,14 +221,14 @@ runner (no running jobs) before re-provisioning an in-use host.
 
 Container isolation does not protect against kernel or container-runtime vulnerabilities. The VM boundary is the
 real control: keep the runner single-purpose, patched and without credentials, keep SSH reachable only from the
-Odytor host, and rebuild it from `provision.sh` if it is ever suspected. Test code can read everything inside
+RemoteGear host, and rebuild it from `provision.sh` if it is ever suspected. Test code can read everything inside
 its container (the source and the dependencies), and can forge pytest output, which the classifier cross-checks
 but cannot prove (see Result integrity). A SIGKILLed runner leaves its container running for at most the job
 timeout + 60 s.
 
 ## Rollback
 
-* Test feature only: unset `ODYTOR_TEST_RUNNER_COMMAND` and restart. Execution-backed tools then answer that test
+* Test feature only: unset `REMOTEGEAR_TEST_RUNNER_COMMAND` and restart. Execution-backed tools then answer that test
   execution is not configured; nothing else changes (OAuth storage, the classic PAT, and the non-runner tools are
   untouched). All 31 tools remain registered unconditionally, so no separate un-registration is needed.
 * Application image: redeploy a previous release image. Persistent OAuth
@@ -236,7 +236,7 @@ timeout + 60 s.
 * Runner configuration: restore the previous `/etc/git-plus-runner/runner.env` and re-run `provision.sh` with the
   previous image digest. To disable the runner without deleting it, remove `/etc/ssh/git-plus-runner.authorized_keys`
   (sshd then refuses the account) or stop sshd.
-* Runner removal: delete the VM. To clear state only, delete `ODYTOR_TEST_DATA_DIR` on the Odytor host and
+* Runner removal: delete the VM. To clear state only, delete `REMOTEGEAR_TEST_DATA_DIR` on the RemoteGear host and
   `~gp-runner/.local/state/git-plus-runner` on the runner.
 
 ## Validation status
@@ -245,14 +245,14 @@ Real, not mocked (see `tests/test_sandbox_integration.py` and `tests/test_ssh_ru
 Podman with the real classifier; a real OpenSSH client against a real sshd in a KVM VM provisioned by
 `deploy/runner/provision.sh`, covering the forced command, protocol abuse, oversized and interrupted frames,
 disconnects, duplicates, SIGKILL, host-key mismatch, hostile servers, resource limits, cache reuse, invalidation,
-corruption, concurrency and disk pressure. The SSH tests are skipped unless `ODYTOR_TEST_SSH_RUNNER_DIR` names
+corruption, concurrency and disk pressure. The SSH tests are skipped unless `REMOTEGEAR_TEST_SSH_RUNNER_DIR` names
 a provisioned runner. Unit and Git-fixture tests cover validation, revisions, overlays, classification, queueing
 and cache logic. Not exercised: Docker as the engine, a production runner VM, the production OAuth flow, and
 sandbox-escape resistance beyond the boundary assertions in those tests.
 
 ## Execution profiles, discovery and artifacts (remote engineering workspace)
 
-The runner serves more than pytest. Profiles are defined in trusted code (`odytor/profile.py`, shared by Odytor and the
+The runner serves more than pytest. Profiles are defined in trusted code (`odytor/profile.py`, shared by RemoteGear and the
 runner) and enabled per repository by the maintainer policy; **repository files cannot add or widen a profile**.
 
 | Profile | Runtime | Evidence rule |
@@ -269,7 +269,7 @@ versions, selectors, scenarios or serve settings are `validation` setup errors.
 
 * **Probe frame.** A frame whose header is `{"schema":1,"op":"probe"}` and whose artifact length is 0 makes the runner
   report observed facts (engine, rootless, cgroup controllers, image id and tools, per-profile `installed`, limits,
-  storage) without starting a job container. `odytor_capabilities(probe_runner=true)` uses it. An older runner rejects it
+  storage) without starting a job container. `remotegear_capabilities(probe_runner=true)` uses it. An older runner rejects it
   as a validation error, which is reported as `probe_unsupported`.
 * **Artifacts.** Profiles that produce them return base64 items in their report; the report ceiling for such jobs is
   40 MiB (4 MiB otherwise). The control plane re-derives type, size and hash and applies quotas ([artifacts](artifacts.md)).
@@ -279,12 +279,22 @@ versions, selectors, scenarios or serve settings are `validation` setup errors.
 ### Runner image
 
 `deploy/runner/image/Containerfile` builds a Python + Node 22 + Chromium (Playwright 1.63) image from digest-pinned
-bases. Build it, load it on the runner host and pin the result by digest in `ODYTOR_RUNNER_IMAGE`. The existing
+bases. Build it, load it on the runner host and pin the result by digest in `REMOTEGEAR_RUNNER_IMAGE`. The existing
 Python-only image keeps working for `python-pytest`; `node-test` and `browser-playwright` are then reported
 `installed: false`. Refresh the pinned bases deliberately and re-run the integration tests.
 
 ### Cancellation
 
-`test_cancel` marks a run canceled. Odytor drops the runner connection; the runner sees EOF on stdin, stops the
+`test_cancel` marks a run canceled. RemoteGear drops the runner connection; the runner sees EOF on stdin, stops the
 container (and with it every descendant, including Chromium) and removes its job workspace. Verified with real
 containers for both pytest and browser runs.
+
+
+## RemoteGear 0.1.0 Execution Profiles and Controls (`RG-03`)
+
+- **Lightweight validation profiles**: `python-syntax`, `node-syntax`, and `docs-validate` run without third-party dependency installation and use lightweight container ceilings (`512 MiB` RAM, `1.0 CPU`, `128 PIDs`, capped by runner host ceilings).
+- **Repository-defined tasks (`repo-task`)**: Maintainers can declare typed argv tasks under `[repos."...".tasks.<name>]` in `REMOTEGEAR_TEST_POLICIES` with optional `cwd`, bounded `extra_args`, and runner-side re-validation.
+- **Policy-gated `sandbox-exec`**: Disabled by default; requires explicit `[repos."...".sandbox-exec] enabled = true` and `allowed_executables` in maintainer policy. Runs inside the same rootless `--network=none` container and classifies exit 0 as `completed` (never falsely `passed`).
+- **Node dependency preparation (`prep-node`)**: Supports locked `npm ci` and `pnpm install --frozen-lockfile` (`--ignore-scripts` by default unless `allow_lifecycle_scripts = true`), keyed by repo/ecosystem/manager/lockfile hash and mounted read-only at `/opt/env/node_modules`.
+- **Submission completion waiting and idempotency**: `test_run` and `workspace_run` support `wait_seconds` (0 to 45s), `wait_mode="completion" | "progress"`, and scoped `idempotency_key` with request-digest replay and conflict rejection.
+- **Runner probe v2**: Probes actual executables (`ruff`, `mypy`, `python-build`, `npm`, `pnpm`, `eslint`, `tsc`, `ctest`, etc.) rather than inferring tool presence from Python or Node runtimes alone.

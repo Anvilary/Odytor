@@ -25,7 +25,7 @@ symlinks, submodules and binaries are refused. A plan expires after an hour.
 
 ## Apply (`publish_apply`) - the only workspace commit write
 
-Requires the server flag `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=on` (disabled by default; `publish_plan` remains usable for review when apply is disabled). That flag gates `publish_apply` and `pr_body_apply` only; direct PR maintenance tools (`quick_fix`, `pr_rebase`, `ci_control`) have their own allowlist, revision-pinning, and confirmation guards. `publish_apply` refuses unless **all** of these hold, each re-checked against live state:
+Requires the server flag `REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=on` (disabled by default; `publish_plan` remains usable for review when apply is disabled). That flag gates `publish_apply` and `pr_body_apply` only; direct PR maintenance tools (`quick_fix`, `pr_rebase`, `ci_control`) have their own allowlist, revision-pinning, and confirmation guards. `publish_apply` refuses unless **all** of these hold, each re-checked against live state:
 
 1. `user_authorized` is exactly `true` and `confirm` equals the plan's text. This is the server's contract: the user's
    approval is the caller's to obtain, and the confirmation ties it to the immutable inputs they approved.
@@ -57,13 +57,29 @@ A definitive rejection from GitHub leaves the plan pending.
 
 ## Draft PR body updates (`pr_body_plan` / `pr_body_apply`)
 
-OdyTor also provides a two-phase flow for updating the description of an **open draft pull request** (`draft=true`):
+RemoteGear also provides a two-phase flow for updating the description of an **open draft pull request** (`draft=true`):
 
 * `pr_body_plan(repo, number, expected_head, body)` (local plan only, no GitHub writes): verifies that the PR is open and still a draft at `expected_head`, records `current_body_digest` and `replacement_body_digest`, and returns a `pb-*` plan and confirmation phrase.
-* `pr_body_apply(plan_id, confirm, user_authorized=false)` (mutating): requires `ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=on`, `user_authorized=true`, and the exact confirmation text. Before writing, it re-verifies that the PR is open, still a draft, at `expected_head`, and unchanged from `current_body_digest`. Immediately after the `PATCH`, it re-reads the PR to confirm that title, base ref, base SHA, head SHA, draft status, and body all match invariants.
+* `pr_body_apply(plan_id, confirm, user_authorized=false)` (mutating): requires `REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=on`, `user_authorized=true`, and the exact confirmation text. Before writing, it re-verifies that the PR is open, still a draft, at `expected_head`, and unchanged from `current_body_digest`. Immediately after the `PATCH`, it re-reads the PR to confirm that title, base ref, base SHA, head SHA, draft status, and body all match invariants.
 
 ## Not covered
 
 * Branch workspaces and prospective-merge workspaces cannot be published (a merged tree would add merge content to the PR head; a branch has no review gate). There is no signing of fork-pushed commits.
 * `pr_body_plan` and `pr_body_apply` refuse non-draft (ready-for-review) pull requests.
-* OdyTor v1 does not include PR merge tools, thread reading (`thread_read`), or generalized comment, review verdict, reply, or issue/PR closure tools (`text_plan`, `text_apply`, `text_recover`).
+* RemoteGear v1 does not include PR merge tools, thread reading (`thread_read`), or generalized comment, review verdict, reply, or issue/PR closure tools (`text_plan`, `text_apply`, `text_recover`).
+
+
+## New-Branch and Draft Pull Request Publication (`RG-403`)
+
+Workspaces opened from a branch (`source="branch"`) with `"publish"` in `operations` can be planned and published onto a **brand-new branch** with an optional draft pull request:
+
+1. Call `publish_plan(workspace_id, expected_version, commit_message, target_branch="feat/my-fix", create_draft_pr=true, pr_title=..., pr_body=...)`. Direct writes to the source branch, default branch, or any already-existing branch are unconditionally rejected.
+2. Show the immutable plan (patch digest, target branch, draft PR metadata, validation evidence) to the user and obtain explicit approval.
+3. Call `publish_apply(plan_id, confirm=..., approval_token=..., user_authorized=true)` (requires `REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=on`).
+4. Multi-step progress (`steps.branch_created`, `steps.commit_created`, `steps.pr_created`) is persisted durably. If an API call fails mid-flight, re-running `publish_apply` with the same `plan_id` reconciles remote state against GitHub before continuing, preventing duplicate branches, commits, or PRs.
+
+## Policy-Controlled Limits and Opt-In Path Categories (`RG-404`)
+
+- Publication limits can be tuned per deployment via `REMOTEGEAR_PUBLISH_MAX_FILES`, `REMOTEGEAR_PUBLISH_MAX_CHANGED_LINES`, and `REMOTEGEAR_PUBLISH_MAX_PATCH_BYTES`.
+- Maintainer repository policies can opt specific sensitive categories into publication via `[repos."...".publish] allowed_categories = [...]` (`dependency_manifests`, `build_config`, `ci_workflows`, `deployment_scripts`, `executable_files`). All five remain blocked by default, and `.git`, `.env`, private keys/certificates, and path traversal are unconditionally forbidden.
+- Authorization metadata explicitly records `agent_flag_is_independent_human_proof: false` to keep policy boundaries honest.

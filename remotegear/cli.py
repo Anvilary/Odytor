@@ -28,7 +28,7 @@ def startup_notes(settings: Settings) -> list[str]:
                      "Set it to owner/repo,owner/other to restrict access.")
     if settings.testing is None:
         notes.append("isolated testing is not configured: test_run and test_result will explain how to enable it "
-                     "(the other six tools are unaffected).")
+                     "(repository and workspace tools remain available).")
     return notes
 
 

@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-OdyTor `0.1.0` (v1 release baseline) is pre-1.0 open-source software. Security fixes are applied to the current release line on `main`. There are no LTS releases, legacy patch branches, or backport commitments.
+RemoteGear `0.1.0` (`Anvilary/RemoteGear`) is open-source software licensed under `AGPL-3.0-or-later`. Security fixes are applied to the current release line on `main`. There are no LTS releases, legacy patch branches, or backport commitments.
 
 ## Reporting a vulnerability
 
@@ -12,7 +12,7 @@ Use **GitHub Security Advisories / private vulnerability reporting** on the repo
 
 Please include:
 
-- Affected component (MCP server/tool, Git workspace handling, `odytor-runner` container sandbox, SSH forced-command setup, authentication/allowlist layer, or deployment configuration).
+- Affected component (MCP server/tool, Git workspace handling, source redaction layer, `remotegear-runner` container sandbox, SSH forced-command setup, authentication/allowlist layer, or deployment configuration).
 - Steps to reproduce, including the deployment mode (`stdio` or `streamable-http`), configuration settings, and minimal inputs.
 - Security boundary impacted and potential impact under those conditions.
 - A suggested mitigation or patch, if available (optional).
@@ -23,17 +23,17 @@ Reports are reviewed on a best-effort basis by the maintainer. No guaranteed res
 
 ## No bug bounty
 
-OdyTor does not operate a bug bounty program.
+RemoteGear does not operate a bug bounty program.
 
 ## Security boundaries in scope
 
-OdyTor's architecture relies on explicit isolation and authorization boundaries documented in [docs/security.md](docs/security.md) and reviewed in [docs/security-review.md](docs/security-review.md):
+RemoteGear's architecture relies on explicit isolation and authorization boundaries documented in [docs/security.md](docs/security.md) and reviewed in [docs/security-review.md](docs/security-review.md):
 
 - **No in-process repository execution**: The MCP control plane never executes untrusted repository code, tests, build scripts, or Git hooks.
-- **Isolated runner boundary**: `odytor-runner` executes repository tests and headless Chromium inside rootless containers with `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, unprivileged UID `65534`, and no GitHub credentials.
-- **Strict revision pinning and leases**: Mutating GitHub operations pin exact `expected_head` and `expected_base` commits and use `--force-with-lease` on fork pushes.
-- **Allowlists and caller binding**: `ODYTOR_ALLOWED_REPOSITORIES` and `ODYTOR_ALLOWED_GITHUB_USERS` constrain repository and OAuth access; workspaces, artifacts, test runs, and publication plans are strictly bound to the owning caller principal.
-- **Secret isolation**: GitHub tokens and OAuth secrets remain in memory and are stripped from runner environments, tool payloads, and logs.
-- **Guarded publication gates**: `publish_apply` and `pr_body_apply` are disabled by default (`ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY=off`) and require explicit plan confirmation plus `user_authorized=true`. Direct PR mutations (`quick_fix`, `pr_rebase`, `ci_control`) are governed separately by repository allowlists, revision pinning, branch leases, and per-call confirmation guards.
+- **Isolated runner boundary**: `remotegear-runner` executes repository code, tests, builds, repo tasks, policy-gated `sandbox-exec`, and headless Chromium inside rootless containers with `--network=none`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`, unprivileged UID `65534`, profile-scoped cgroup limits, and no GitHub credentials.
+- **Source integrity vs. secret isolation**: Genuine credentials (including multi-line PEM private keys across partial line reads) are redacted from workspace reads and stripped from runner environments and logs without corrupting benign Markdown badges, non-sensitive URL query parameters, or structured protocol fields. Blind round-trip writes introducing `[REDACTED]` markers are rejected by default.
+- **Strict revision pinning and leases**: Mutating GitHub operations pin exact `expected_head`, `expected_base`, or `expected_sha` commits, forbid direct writes to default or existing branches in new-branch publication mode, and use `--force-with-lease` on fork pushes.
+- **Allowlists and caller binding**: `REMOTEGEAR_ALLOWED_REPOSITORIES` and `REMOTEGEAR_ALLOWED_GITHUB_USERS` constrain repository and OAuth access; workspaces, artifacts, test runs, and publication plans are strictly bound to the owning caller principal with indistinguishable unknown/foreign ID errors.
+- **Guarded publication gates and authorization honesty**: `publish_apply` and `pr_body_apply` are disabled by default (`REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=off`) and require explicit plan confirmation plus `user_authorized=true`. Direct PR mutations (`quick_fix`, `pr_rebase`, `ci_control`) are governed separately by repository allowlists, revision pinning, branch leases, and per-call confirmation flags. Agent-supplied authorization flags are workflow gates, not independently verifiable proof of human consent.
 
 Vulnerabilities that break any of these boundaries, allow path/workspace escape, bypass allowlists or principal isolation, leak tokens or cross-caller artifacts, or bypass container/network isolation on the runner are in scope.
