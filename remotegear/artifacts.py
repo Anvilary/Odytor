@@ -27,7 +27,7 @@ from remotegear.errors import SecurityError, ValidationError
 
 SCHEMA = 1
 AR_ID = re.compile(r"ar-[0-9a-f]{32}")
-KINDS = frozenset({"screenshot", "log", "report", "trace", "console", "network", "snapshot", "video", "other"})
+KINDS = frozenset({"screenshot", "log", "report", "trace", "console", "network", "snapshot", "video", "patch", "other"})
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,79}")
 _SAFE_NAME_CHARS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,255}$")
 TEXT_WINDOW = 65536

@@ -349,15 +349,17 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                                              allow_lossy_markers=allow_lossy_markers)
             if operation == "replace":
                 return workspaces.replace_text(workspace_id, owner, expected_version=v, path=path, old=old, new=new,
-                                               expected_occurrences=expected_occurrences)
+                                               expected_occurrences=expected_occurrences, allow_lossy_markers=allow_lossy_markers)
             if operation == "delete":
                 return workspaces.delete_path(workspace_id, owner, expected_version=v, path=path, recursive=recursive)
             if operation == "rename":
                 return workspaces.rename_file(workspace_id, owner, expected_version=v, source=path, destination=destination, overwrite=overwrite)
             if operation == "patch":
-                return workspaces.apply_patch(workspace_id, owner, expected_version=v, patch=patch)
+                return workspaces.apply_patch(workspace_id, owner, expected_version=v, patch=patch,
+                                              allow_lossy_markers=allow_lossy_markers)
             if operation == "batch":
-                return workspaces.batch_edit(workspace_id, owner, expected_version=v, operations=operations)
+                return workspaces.batch_edit(workspace_id, owner, expected_version=v, operations=operations,
+                                             allow_lossy_markers=allow_lossy_markers)
             if operation == "checkpoint":
                 return workspaces.checkpoint(workspace_id, owner, expected_version=v, name=name)
             return workspaces.reset(workspace_id, owner, expected_version=v, to=to)

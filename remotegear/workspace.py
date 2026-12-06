@@ -475,11 +475,14 @@ class WorkspaceService:
             return {**base, "binary": True, "lines": [], "note": "Not valid UTF-8.",
                     "complete": False, "truncated": False, "redacted": False, "redaction_count": 0, "lossless": False}
         raw_lines = text.split("\n")
-        if raw_lines and raw_lines[-1] == "":
+        has_trailing_nl = text.endswith("\n")
+        if has_trailing_nl and raw_lines and raw_lines[-1] == "":
             raw_lines.pop()
         clean_full, full_hits = redact_source_text(text)
         clean_lines = clean_full.split("\n")
-        if clean_lines and clean_lines[-1] == "":
+        # Pop the trailing empty element ONLY when the original text ended with '\n', so a
+        # multi-line PEM private key at EOF without a trailing newline never loses its line count.
+        if has_trailing_nl and clean_lines and clean_lines[-1] == "":
             clean_lines.pop()
         # Defensive guard: fall back to per-line count alignment if line counts ever diverge
         if len(clean_lines) != len(raw_lines):
@@ -743,6 +746,18 @@ class WorkspaceService:
             raise ValidationError(f"{path}: content exceeds the {self.cfg.max_file_bytes}-byte file limit.", {"stage": "limits"})
         return data
 
+    def _check_lossy_markers(self, path: str, new_text: str, existing_text: str = "", *, allow_lossy_markers: bool = False) -> None:
+        if allow_lossy_markers:
+            return
+        introduced = [m for m in REDACTION_MARKERS if new_text.count(m) > existing_text.count(m)]
+        if introduced:
+            raise ValidationError(
+                f"Refusing to edit {path} with content introducing redaction or truncation markers "
+                f"({', '.join(introduced)}) not present in the original blob. Preserve untouched regions "
+                f"or pass allow_lossy_markers=true if intentional.",
+                {"stage": "source_integrity", "path": path, "introduced_markers": introduced},
+            )
+
     def write_file(self, ws_id: str, owner: str, *, expected_version: int, path: str, content: str, create: bool = True,
                    allow_lossy_markers: bool = False) -> dict[str, Any]:
         path = _write_path(path)
@@ -754,20 +769,13 @@ class WorkspaceService:
                 if not create:
                     raise ValidationError(f"{path} does not exist and create=false.", {"stage": "path"})
                 self._require_parents_are_directories(repository, record["tree"], path)
+                self._check_lossy_markers(path, content, "", allow_lossy_markers=allow_lossy_markers)
                 mode = "100644"
             else:
                 if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                     raise ValidationError(f"{path} exists and is not a regular file.", {"stage": "path"})
-                if not allow_lossy_markers:
-                    existing_text = self._blob_text(repository, path, entry)
-                    introduced = [m for m in REDACTION_MARKERS if content.count(m) > existing_text.count(m)]
-                    if introduced:
-                        raise ValidationError(
-                            f"Refusing to overwrite {path} with content introducing redaction or truncation markers "
-                            f"({', '.join(introduced)}) not present in the original blob. Use operation='replace' or "
-                            f"operation='patch' to preserve untouched regions, or pass allow_lossy_markers=true if intentional.",
-                            {"stage": "source_integrity", "path": path, "introduced_markers": introduced},
-                        )
+                existing_text = self._blob_text(repository, path, entry)
+                self._check_lossy_markers(path, content, existing_text, allow_lossy_markers=allow_lossy_markers)
                 mode = entry[0]
             oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
             repository.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}")
@@ -775,7 +783,7 @@ class WorkspaceService:
         return self.edit(ws_id, owner, expected_version=expected_version, operation="write_file", mutate=mutate)
 
     def replace_text(self, ws_id: str, owner: str, *, expected_version: int, path: str, old: str, new: str,
-                     expected_occurrences: int = 1) -> dict[str, Any]:
+                     expected_occurrences: int = 1, allow_lossy_markers: bool = False) -> dict[str, Any]:
         path = _write_path(path)
         if not isinstance(old, str) or not old or not isinstance(new, str):
             raise ValidationError("old must be a non-empty string and new a string.", {"stage": "content"})
@@ -791,7 +799,9 @@ class WorkspaceService:
                 raise ValidationError(f"Expected {expected_occurrences} occurrence(s) of the text in {path} but found {count}. "
                                       "Include more surrounding context to make it unique, or set expected_occurrences.",
                                       {"stage": "match", "found": count, "expected": expected_occurrences, "at_lines": where})
-            data = self._check_content(path, text.replace(old, new))
+            updated = text.replace(old, new)
+            self._check_lossy_markers(path, updated, text, allow_lossy_markers=allow_lossy_markers)
+            data = self._check_content(path, updated)
             oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
             repository.git("update-index", "--cacheinfo", f"{entry[0]},{oid},{path}")
             return repository.git("write-tree").decode().strip(), [path]
@@ -834,20 +844,25 @@ class WorkspaceService:
             return repository.git("write-tree").decode().strip(), [source, destination]
         return self.edit(ws_id, owner, expected_version=expected_version, operation="rename", mutate=mutate)
 
-    def apply_patch(self, ws_id: str, owner: str, *, expected_version: int, patch: str) -> dict[str, Any]:
+    def apply_patch(self, ws_id: str, owner: str, *, expected_version: int, patch: str,
+                    allow_lossy_markers: bool = False) -> dict[str, Any]:
         summary = parse_patch(patch, check_path=_write_path, max_bytes=self.cfg.max_file_bytes * 2, allow_delete=True,
                               modes=("100644", "100755"), max_files=self.cfg.max_changed_files, max_changed_lines=MAX_CHANGED_LINES * 5)
 
         def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
             tree = record["tree"]
+            originals: dict[str, str] = {}
             for path in summary.files:
                 entry = self._entry(repository, tree, path)
                 if path in summary.new_files:
                     if entry is not None:
                         raise ValidationError(f"The patch creates {path}, which already exists.", {"stage": "apply", "path": path})
                     self._require_parents_are_directories(repository, tree, path)
+                    originals[path] = ""
                 elif entry is None or entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                     raise ValidationError(f"The patch targets {path}, which is not an existing regular file.", {"stage": "apply", "path": path})
+                else:
+                    originals[path] = self._blob_text(repository, path, entry)
             data = summary.canonical.encode("utf-8")
             try:
                 repository.git("apply", "--cached", "--check", "--whitespace=nowarn", "-", input=data)
@@ -875,13 +890,15 @@ class WorkspaceService:
                 if len(blob) > self.cfg.max_file_bytes or b"\0" in blob:
                     raise ValidationError(f"The result for {path} is binary or too large.", {"stage": "content"})
                 try:
-                    blob.decode("utf-8")
+                    decoded = blob.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise ValidationError(f"The result for {path} is not UTF-8 text.", {"stage": "content"}) from exc
+                self._check_lossy_markers(path, decoded, originals.get(path, ""), allow_lossy_markers=allow_lossy_markers)
             return repository.git("write-tree").decode().strip(), list(summary.files)
         return self.edit(ws_id, owner, expected_version=expected_version, operation="apply_patch", mutate=mutate)
 
-    def batch_edit(self, ws_id: str, owner: str, *, expected_version: int, operations: list[dict[str, Any]]) -> dict[str, Any]:
+    def batch_edit(self, ws_id: str, owner: str, *, expected_version: int, operations: list[dict[str, Any]],
+                   allow_lossy_markers: bool = False) -> dict[str, Any]:
         """Apply an ordered list of heterogeneous edits atomically under one expected_version (RG-401).
 
         If any operation fails, nothing is committed to the workspace tree or version and exact
@@ -912,25 +929,20 @@ class WorkspaceService:
                         path = _write_path(spec.get("path", ""))
                         content = spec.get("content")
                         create = bool(spec.get("create", True))
-                        allow_lossy = bool(spec.get("allow_lossy_markers", False))
+                        allow_lossy = bool(spec.get("allow_lossy_markers", allow_lossy_markers))
                         data = self._check_content(path, content)
                         entry = self._entry(repository, current_tree, path)
                         if entry is None:
                             if not create:
                                 raise ValidationError(f"{path} does not exist and create=false.", {"stage": "path"})
                             self._require_parents_are_directories(repository, current_tree, path)
+                            self._check_lossy_markers(path, content, "", allow_lossy_markers=allow_lossy)
                             mode = "100644"
                         else:
                             if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                                 raise ValidationError(f"{path} exists and is not a regular file.", {"stage": "path"})
-                            if not allow_lossy:
-                                existing_text = self._blob_text(repository, path, entry)
-                                introduced = [m for m in REDACTION_MARKERS if content.count(m) > existing_text.count(m)]
-                                if introduced:
-                                    raise ValidationError(
-                                        f"Refusing to overwrite {path} with content introducing redaction or truncation markers.",
-                                        {"stage": "source_integrity", "path": path, "introduced_markers": introduced},
-                                    )
+                            existing_text = self._blob_text(repository, path, entry)
+                            self._check_lossy_markers(path, content, existing_text, allow_lossy_markers=allow_lossy)
                             mode = entry[0]
                         oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
                         repository.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}")
@@ -955,7 +967,10 @@ class WorkspaceService:
                                 f"Expected {expected_occ} occurrence(s) in {path} but found {count}.",
                                 {"stage": "match", "found": count, "expected": expected_occ, "at_lines": where},
                             )
-                        data = self._check_content(path, text.replace(old, new))
+                        allow_lossy = bool(spec.get("allow_lossy_markers", allow_lossy_markers))
+                        updated = text.replace(old, new)
+                        self._check_lossy_markers(path, updated, text, allow_lossy_markers=allow_lossy)
+                        data = self._check_content(path, updated)
                         oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
                         repository.git("update-index", "--cacheinfo", f"{entry[0]},{oid},{path}")
                         paths_here = [path]
@@ -998,14 +1013,19 @@ class WorkspaceService:
                         summary = parse_patch(patch_text, check_path=_write_path, max_bytes=self.cfg.max_file_bytes * 2,
                                               allow_delete=True, modes=("100644", "100755"),
                                               max_files=self.cfg.max_changed_files, max_changed_lines=MAX_CHANGED_LINES * 5)
+                        allow_lossy = bool(spec.get("allow_lossy_markers", allow_lossy_markers))
+                        originals: dict[str, str] = {}
                         for p in summary.files:
                             entry = self._entry(repository, current_tree, p)
                             if p in summary.new_files:
                                 if entry is not None:
                                     raise ValidationError(f"The patch creates {p}, which already exists.", {"stage": "apply", "path": p})
                                 self._require_parents_are_directories(repository, current_tree, p)
+                                originals[p] = ""
                             elif entry is None or entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                                 raise ValidationError(f"The patch targets {p}, which is not an existing regular file.", {"stage": "apply", "path": p})
+                            else:
+                                originals[p] = self._blob_text(repository, p, entry)
                         data = summary.canonical.encode("utf-8")
                         try:
                             repository.git("apply", "--cached", "--check", "--whitespace=nowarn", "-", input=data)
@@ -1019,9 +1039,10 @@ class WorkspaceService:
                             if len(blob) > self.cfg.max_file_bytes or b"\0" in blob:
                                 raise ValidationError(f"The result for {p} is binary or too large.", {"stage": "content"})
                             try:
-                                blob.decode("utf-8")
+                                decoded = blob.decode("utf-8")
                             except UnicodeDecodeError as exc:
                                 raise ValidationError(f"The result for {p} is not UTF-8 text.", {"stage": "content"}) from exc
+                            self._check_lossy_markers(p, decoded, originals.get(p, ""), allow_lossy_markers=allow_lossy)
                         paths_here = list(summary.files)
                     next_tree = repository.git("write-tree").decode().strip()
                     op_results.append({

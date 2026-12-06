@@ -68,6 +68,11 @@ _SOURCE_SECRET_ASSIGN_RE = re.compile(
     r"((?:[\w-]+)\s*[:=]\s*)"
     r"([\"'])([^\"'\r\n]{16,})\2"
 )
+_SOURCE_UNQUOTED_SECRET_RE = re.compile(
+    r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|passwd|credential|api[_-]?key))"
+    r"((?:[\w-]+)\s*[:=]\s*)"
+    r"([^\s\"'#,;&<>()\[\]{}]{16,})"
+)
 
 _PLACEHOLDER_WORDS = (
     "example", "placeholder", "dummy", "changeme", "replace_with", "your_", "your-",
@@ -75,9 +80,10 @@ _PLACEHOLDER_WORDS = (
     "xxxxx", "000000", "1234567890", "abcdef0123",
 )
 
-# Machine-consumed structured identifiers that must never be corrupted by regex redaction.
+# Machine-consumed structured scalar identifiers that must never be corrupted by regex redaction.
+# Preservation is non-recursive and format-validated: free-form strings or nested containers never bypass redaction.
 _PROTOCOL_PRESERVE_KEYS = frozenset({
-    "base64", "chunk", "data_uri",
+    "base64", "data_uri",
     "approval_token", "confirmation", "confirm",
     "patch_sha256", "blob_sha", "content_sha256", "representation_sha256",
     "tree", "source_tree", "base_tree", "effective_tree", "pr_tree", "merge_tree", "head_tree",
@@ -86,6 +92,35 @@ _PROTOCOL_PRESERVE_KEYS = frozenset({
     "cache_key", "idempotency_key", "next_cursor", "workspace_id", "run_id", "plan_id",
     "campaign_id", "artifact_id", "session_id",
 })
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_DATA_URI_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
+_CONFIRM_PHRASE_RE = re.compile(
+    r"^(?:publish pp-[0-9a-f]{32}(?: branch [^\s]+)? tree [0-9a-f]{12} patch [0-9a-f]{12}(?: draft-pr)?|"
+    r"pr-body [^\s]+ [^\s]+ [^\s]+)$"
+)
+
+
+def _is_valid_protocol_scalar(key: str, value: str) -> bool:
+    """Confirm a preserved key actually holds the expected structured scalar format (prevents abuse)."""
+    if key not in _PROTOCOL_PRESERVE_KEYS:
+        return False
+    if "\n" in value or "\r" in value:
+        return False
+    if key == "base64":
+        return bool(value) and bool(_BASE64_RE.fullmatch(value))
+    if key == "data_uri":
+        return bool(_DATA_URI_RE.fullmatch(value))
+    if key in {"confirmation", "confirm"}:
+        return len(value) <= 320 and ("-----BEGIN" not in value) and ("://" not in value) and bool(
+            _CONFIRM_PHRASE_RE.fullmatch(value) or value.startswith(("publish pp-", "update-pr-body pb-"))
+        )
+    if key.endswith(("_sha", "_sha256", "_tree", "_digest", "sha256")) or key == "tree":
+        return bool(_HEX_RE.fullmatch(value))
+    if key == "approval_token":
+        return bool(_HEX_RE.fullmatch(value)) or bool(_SAFE_ID_RE.fullmatch(value))
+    return bool(_SAFE_ID_RE.fullmatch(value))
 
 
 def _looks_like_placeholder(value: str) -> bool:
@@ -241,6 +276,16 @@ def redact_source_text(value: str) -> tuple[str, int]:
         return f"{match.group(1)}{match.group(2)}[REDACTED]{match.group(2)}"
 
     text = _SOURCE_SECRET_ASSIGN_RE.sub(_sub_secret_assign, text)
+
+    def _sub_unquoted_secret(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        val = match.group(2)
+        if not _looks_like_real_secret(val):
+            return match.group(0)
+        total_hits += 1
+        return f"{match.group(1)}[REDACTED]"
+
+    text = _SOURCE_UNQUOTED_SECRET_RE.sub(_sub_unquoted_secret, text)
     return text, total_hits
 
 
@@ -360,6 +405,21 @@ def safe_payload(
             for count_key in ("returned_lines", "diff_returned_lines"):
                 if isinstance(result.get(count_key), int):
                     result[count_key] = min(result[count_key], len(content.splitlines()))
+        if result.get("truncated"):
+            if isinstance(result.get("files"), dict) and isinstance(result.get("count"), int):
+                result["count"] = len(result["files"])
+            if "representation_sha256" in result:
+                import hashlib
+                lines = result.get("lines")
+                if isinstance(lines, list) and all(isinstance(x, dict) and isinstance(x.get("text"), str) for x in lines):
+                    rep = "\n".join(x["text"] for x in lines)
+                    result["representation_sha256"] = hashlib.sha256(rep.encode("utf-8")).hexdigest()
+                else:
+                    result["representation_sha256"] = None
+                result.setdefault(
+                    "reconstruction_warning",
+                    "Returned file view was truncated by the response byte limit and is not lossless.",
+                )
     return result
 
 
@@ -458,7 +518,7 @@ def _safe_payload_track(
                     collision += 1
                     child_key = f"{base_key} [duplicate {collision}]"
                 child_path = f"{key_path}.{child_key}" if key_path else child_key
-                child_preserve = protocol_preserve or (k_str in _PROTOCOL_PRESERVE_KEYS)
+                child_preserve = isinstance(v, str) and _is_valid_protocol_scalar(k_str, v)
                 child_val, child_cuts, child_incomplete = _safe_payload_track(
                     v,
                     child_path,

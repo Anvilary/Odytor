@@ -173,7 +173,7 @@ def test_rg201_protocol_identifiers_are_never_corrupted_by_safe_payload():
         "confirmation": "publish pp-1234 tree abcdef123456 patch 9876543210ab",
         "patch_sha256": "deadbeef" * 8,
         "blob_sha": "1234567890abcdef" * 2 + "12345678",
-        "base64": "token=abc&secret=xyz==\n",
+        "base64": "dG9rZW49YWJjJnNlY3JldD14eXo=",
         "chunk": "password=12345&Authorization: Bearer abc",
         "next_cursor": 42,
         "url_with_badge": "https://img.shields.io/badge/ci-passing-green?style=flat&cacheSeconds=60",
@@ -184,7 +184,8 @@ def test_rg201_protocol_identifiers_are_never_corrupted_by_safe_payload():
     assert out["patch_sha256"] == payload["patch_sha256"]
     assert out["blob_sha"] == payload["blob_sha"]
     assert out["base64"] == payload["base64"]
-    assert out["chunk"] == payload["chunk"]
+    # Free-form 'chunk' text MUST be redacted, never exempted from secret redaction
+    assert "Bearer abc" not in out["chunk"]
     assert out["next_cursor"] == 42
     assert out["url_with_badge"] == payload["url_with_badge"]
 
@@ -253,3 +254,135 @@ def test_rg204_and_rg205_self_validation_policy_loads_cleanly():
     assert "python-lint" in pol.profiles
     assert "python-build" in pol.profiles
     assert "remotegear/auth.py" in pol.extra["publish"]["exempt_paths"]
+
+
+def test_rg201_pem_without_trailing_newline_never_leaks_key_body(tmp_path: Path, monkeypatch) -> None:
+    """Regression for audit finding S-1a: PEM private key at EOF without trailing newline must redact all lines."""
+    from test_qualification_scenarios import _ScenarioGitHub, _create_git_repo, _install_local_git_fetch
+    from remotegear.config import WorkspaceSettings
+    from remotegear.workspace import WorkspaceService, open_workspace
+
+    pem_no_nl = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEpAIBAAKCAQEA7kP9mQxR2vW4zB8nC5jH3fL6dT0yU9eM1sK\n"
+        "SECONDSECRETBODYLINE9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    repo_dir = tmp_path / "repo_pem"
+    _, head = _create_git_repo(repo_dir, {"key.pem": pem_no_nl, "crlf.txt": "line1\r\nline2\r\n"})
+    repos = {"acme/pem": (repo_dir, head)}
+    gh = _ScenarioGitHub(repos)
+    _install_local_git_fetch(monkeypatch, repos)
+
+    ws = WorkspaceService(WorkspaceSettings(data_dir=str(tmp_path / "ws"), min_free_bytes=1024 * 1024))
+    opened = open_workspace(gh, "acme/pem", service=ws, owner="alice", source="branch", branch="main", expected_sha=head)
+    ws_id = opened["workspace_id"]
+
+    rd = ws.read(ws_id, "alice", path="key.pem")
+    joined = "\n".join(x["text"] for x in rd["lines"])
+    assert rd["redacted"] is True
+    assert rd["lossless"] is False
+    assert "MIIEpAIBAAKCAQEA" not in joined
+    assert "SECONDSECRETBODYLINE" not in joined
+    assert "[REDACTED PRIVATE KEY]" in joined
+
+    # Partial read starting on line 2 must also never leak the PEM body
+    rd_part = ws.read(ws_id, "alice", path="key.pem", start_line=2, end_line=3)
+    part_joined = "\n".join(x["text"] for x in rd_part["lines"])
+    assert "MIIEpAIBAAKCAQEA" not in part_joined
+    assert "SECONDSECRETBODYLINE" not in part_joined
+
+    # CRLF file read remains lossless and preserves exact byte hash
+    rd_crlf = ws.read(ws_id, "alice", path="crlf.txt")
+    assert rd_crlf["lossless"] is True
+    assert rd_crlf["representation_sha256"] == rd_crlf["content_sha256"]
+
+
+def test_rg201_protocol_preserve_cannot_bypass_redaction_and_unquoted_secrets_redacted() -> None:
+    """Regression for audit findings S-1b and S-1c."""
+    from remotegear.diagnostics import redact_source_text, safe_payload
+
+    # Unquoted high-entropy secret in .env is redacted; benign placeholder is preserved
+    env_doc = (
+        "API_SECRET=A7kP9mQxR2vW4zB8nC5jH3fL6\n"
+        "EXAMPLE_SECRET=your_placeholder_secret_here\n"
+        "BADGE=https://img.shields.io/badge/ok-green?style=flat-square\n"
+    )
+    cleaned, hits = redact_source_text(env_doc)
+    assert hits == 1
+    assert "A7kP9mQxR2vW4zB8nC5jH3fL6" not in cleaned
+    assert "API_SECRET=[REDACTED]" in cleaned
+    assert "your_placeholder_secret_here" in cleaned
+    assert "?style=flat-square" in cleaned
+
+    # Nested dict under 'tree' or arbitrary text under 'chunk' or tampered 'confirmation' MUST NOT bypass redaction
+    payload = {
+        "tree": {"nested_secret": "ghp_A7kP9mQxR2vW4zB8nC5jH3fL6dT0yU9eM1sK"},
+        "chunk": "token=ghp_A7kP9mQxR2vW4zB8nC5jH3fL6dT0yU9eM1sK",
+        "confirmation": "not-a-valid-phrase ghp_A7kP9mQxR2vW4zB8nC5jH3fL6dT0yU9eM1sK",
+        "patch_sha256": "a" * 64,
+        "workspace_id": "ws-" + "b" * 32,
+    }
+    out = safe_payload(payload)
+    assert "ghp_A7kP9mQxR2vW4zB8nC5jH3fL6dT0yU9eM1sK" not in str(out)
+    assert out["patch_sha256"] == "a" * 64
+    assert out["workspace_id"] == "ws-" + "b" * 32
+
+
+def test_rg201_lossy_markers_blocked_across_create_replace_patch_and_batch(tmp_path: Path, monkeypatch) -> None:
+    """Regression for audit finding S-1d and safe_payload truncation metadata (S-1e)."""
+    from test_qualification_scenarios import _ScenarioGitHub, _create_git_repo, _install_local_git_fetch
+    from remotegear.config import WorkspaceSettings
+    from remotegear.diagnostics import safe_payload
+    from remotegear.errors import ValidationError
+    from remotegear.workspace import WorkspaceService, open_workspace
+
+    repo_dir = tmp_path / "repo_lossy"
+    _, head = _create_git_repo(repo_dir, {"app.txt": "hello world\n"})
+    repos = {"acme/lossy": (repo_dir, head)}
+    gh = _ScenarioGitHub(repos)
+    _install_local_git_fetch(monkeypatch, repos)
+
+    ws = WorkspaceService(WorkspaceSettings(data_dir=str(tmp_path / "ws"), min_free_bytes=1024 * 1024))
+    opened = open_workspace(gh, "acme/lossy", service=ws, owner="alice", source="branch", branch="main", expected_sha=head)
+    ws_id = opened["workspace_id"]
+
+    # New file containing [REDACTED] is rejected unless allow_lossy_markers=True
+    with pytest.raises(ValidationError, match="redaction or truncation markers"):
+        ws.write_file(ws_id, "alice", expected_version=0, path="new.txt", content="SECRET=[REDACTED]\n")
+
+    # replace_text introducing [REDACTED] is rejected
+    with pytest.raises(ValidationError, match="redaction or truncation markers"):
+        ws.replace_text(ws_id, "alice", expected_version=0, path="app.txt", old="world", new="[REDACTED]")
+
+    # apply_patch introducing [REDACTED] is rejected
+    bad_patch = (
+        "diff --git a/app.txt b/app.txt\n"
+        "--- a/app.txt\n"
+        "+++ b/app.txt\n"
+        "@@ -1 +1 @@\n"
+        "-hello world\n"
+        "+hello [REDACTED]\n"
+    )
+    with pytest.raises(ValidationError, match="redaction or truncation markers"):
+        ws.apply_patch(ws_id, "alice", expected_version=0, patch=bad_patch)
+
+    # batch_edit replace introducing [REDACTED] is rejected atomically
+    with pytest.raises(ValidationError, match="redaction or truncation markers"):
+        ws.batch_edit(ws_id, "alice", expected_version=0, operations=[
+            {"op": "replace", "path": "app.txt", "old": "world", "new": "[REDACTED]"},
+        ])
+
+    # safe_payload truncation updates count and representation_sha256 accurately
+    big = {
+        "lines": [{"n": i, "text": "x" * 100} for i in range(1, 50)],
+        "complete": True,
+        "lossless": True,
+        "representation_sha256": "0" * 64,
+    }
+    trimmed = safe_payload(big, total_bytes=1024, source_mode=True)
+    assert trimmed["truncated"] is True
+    assert trimmed["complete"] is False
+    assert trimmed["lossless"] is False
+    assert trimmed["representation_sha256"] != "0" * 64
+    assert "reconstruction_warning" in trimmed
