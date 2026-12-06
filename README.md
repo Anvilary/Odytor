@@ -133,8 +133,8 @@ Connect to your HTTPS endpoint (`https://remotegear.example.com/mcp`) using GitH
 
 For web agents or remote workload offloading, deploy the Streamable HTTP control plane (`deploy/app/`) and a dedicated isolated runner VM (`deploy/runner/`) connected over forced-command SSH:
 
-- **Control plane setup**: [docs/deployment.md](docs/deployment.md) (`deploy/app/docker-compose.yml`, `deploy/app/.env.example`)
-- **Runner VM installation**: [docs/test-runner.md](docs/test-runner.md) (`deploy/runner/install.sh`, `deploy/runner/Containerfile`, `deploy/runner/remotegear-runner.conf.example`)
+- **Control plane setup**: [docs/deployment.md](docs/deployment.md) (`deploy/app/compose.yaml.template`, `deploy/app/Dockerfile`)
+- **Runner VM installation**: [docs/test-runner.md](docs/test-runner.md) (`deploy/runner/provision.sh`, `deploy/runner/image/Containerfile`, `deploy/runner/runner.env.example`)
 - **Self-validation policy example**: [deploy/policies/remotegear-self.toml](deploy/policies/remotegear-self.toml)
 
 ---

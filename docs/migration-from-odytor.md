@@ -36,7 +36,7 @@ In local `stdio` mode, startup prints a reminder to `stderr` whenever legacy `OD
 
 ## 3. State Directory and Schema Compatibility
 
-- **Automatic discovery**: When `REMOTEGEAR_DATA_DIR` (or `REMOTEGEAR_WORKSPACE_DATA_DIR`, `REMOTEGEAR_TEST_DATA_DIR`, `REMOTEGEAR_ARTIFACT_DATA_DIR`) is unset, RemoteGear checks for an existing `remotegear` state directory first, then falls back to an existing `odytor` or `git-plus` state directory before creating a new `remotegear` directory.
+- **Automatic discovery**: When `REMOTEGEAR_TEST_DATA_DIR`, `REMOTEGEAR_WORKSPACE_DIR`, or `REMOTEGEAR_ARTIFACT_DIR` is unset, RemoteGear checks for an existing `remotegear` state directory first, then falls back to an existing `odytor` or `git-plus` state directory before creating a new `remotegear` directory.
 - **SQLite / JSON records**: Existing run records, workspaces, artifacts, and publication plans remain readable. New metadata fields (`label`, `purpose`, `protected`, `idempotency_key`, `steps`) default safely when absent.
 - **Runner wire protocol**: Schema version `1` remains backward-compatible. A RemoteGear control plane talking to an older OdyTor runner handles missing `probe_version=2` executable fields safely by reporting `unobserved_tools` instead of assuming tools are installed.
 
@@ -59,15 +59,17 @@ In local `stdio` mode, startup prints a reminder to `stderr` whenever legacy `OD
 
 ### Hosted Control Plane and Isolated Runner
 
-1. **Drain active runs** on the control plane:
+1. **Drain active runs and snapshot persistent state** on the control plane:
    ```bash
    remotegear --drain start
    remotegear --drain status
+   # Mandatory before upgrade: archive/snapshot the persistent data volume for rollback safety
+   tar -C /var/lib/odytor -czf /var/backups/odytor-pre-remotegear-$(date +%Y%m%dT%H%M%SZ).tar.gz .
    ```
 2. **Upgrade the runner VM first** (backward-compatible with existing control planes):
-   - Install `remotegear` (`remotegear-runner`) and update `/etc/remotegear-runner.conf` (or keep `/etc/odytor-runner.conf` during transition).
-   - Rebuild the container image from `deploy/runner/Containerfile` so `probe_version=2` reports exact installed executables.
-   - Update SSH `authorized_keys` forced command to `remotegear-runner --config /etc/remotegear-runner.conf`.
+   - Install `remotegear` (`remotegear-runner`) and update `/etc/git-plus-runner/runner.env` (see `deploy/runner/runner.env.example`).
+   - Rebuild the container image from `deploy/runner/image/Containerfile` so `probe_version=2` reports exact installed executables (including pinned `pnpm`).
+   - Update the forced-command script (`deploy/runner/git-plus-runner-entry`) to prefer `remotegear-runner`.
    - Verify with a read-only probe over SSH (`{"schema": 1, "op": "probe"}`).
 3. **Upgrade the control plane**:
    - Preserve existing OAuth secrets, signing keys, SSH runner keys, and persistent data volumes.
@@ -87,11 +89,16 @@ In local `stdio` mode, startup prints a reminder to `stderr` whenever legacy `OD
 | `git-plus` / `git-plus-runner` CLI scripts | Yes | `0.1.0` | `0.2.0` |
 | Legacy `odytor` / `git-plus` state dir fallback | Yes | `0.1.0` | `0.3.0` |
 
-## 6. Rollback Procedure
+## 6. Rollback Procedure (Requires Pre-Upgrade Snapshot)
 
-If an upgraded deployment exhibits issues before retirement of legacy config:
+> [!WARNING]
+> Forward migration from OdyTor (`b4102b68`) to RemoteGear (`0.1.0`) is verified compatible, but **in-place rollback onto a volume modified by RemoteGear is NOT backward-compatible with OdyTor**. Specifically: (1) `sandbox-exec` runs persist `status="completed"`, which is absent from OdyTor `b4102b68`'s `TERMINAL` set and would be overwritten as `setup_error` on OdyTor startup reconciliation; (2) `new_branch` publication plans omit `target.number`, which OdyTor's `apply_publication` expects; and (3) `export_patch` artifacts use `kind="patch"`, unknown to OdyTor.
 
-1. Drain new runs (`remotegear --drain start`) and wait for running containers to finish.
-2. Restore the previous control-plane container image or virtual environment revision (`b2ec13dbe592b3033df4be5dbcb0f7705b28da59` for the prior OdyTor deployment) pointing at the unchanged data volume and secrets.
-3. If `authorized_keys` was already switched to `remotegear-runner`, either restore `odytor-runner` in `authorized_keys` or keep `remotegear-runner` (schema v1 remains protocol-compatible).
-4. Resume admission and verify health via capabilities probe.
+Always take a pre-upgrade state snapshot during drain (Step 1 above). To roll back cleanly:
+
+1. Drain active runs (`remotegear --drain start`) and wait until `quiescent: true`.
+2. Stop the RemoteGear control plane and move the RemoteGear-mutated state directory aside for post-mortem inspection (do not delete it until rollback is verified).
+3. Restore the pre-upgrade OdyTor state snapshot taken in Step 1 (preserving original permissions and secrets).
+4. Redeploy the previous OdyTor control-plane revision (`b2ec13dbe592b3033df4be5dbcb0f7705b28da59`) pointing at the restored state volume and unchanged OAuth/SSH secrets.
+5. On the runner host, `remotegear-runner` remains schema-v1 compatible with OdyTor; optionally revert `deploy/runner/git-plus-runner-entry` to `odytor-runner`.
+6. Run `odytor --drain resume` and verify health via capabilities probe.

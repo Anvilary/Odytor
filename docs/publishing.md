@@ -81,5 +81,5 @@ Workspaces opened from a branch (`source="branch"`) with `"publish"` in `operati
 ## Policy-Controlled Limits and Opt-In Path Categories (`RG-404`)
 
 - Publication limits can be tuned per deployment via `REMOTEGEAR_PUBLISH_MAX_FILES`, `REMOTEGEAR_PUBLISH_MAX_CHANGED_LINES`, and `REMOTEGEAR_PUBLISH_MAX_PATCH_BYTES`.
-- Maintainer repository policies can opt specific sensitive categories into publication via `[repos."...".publish] allowed_categories = [...]` (`dependency_manifests`, `build_config`, `ci_workflows`, `deployment_scripts`, `executable_files`). All five remain blocked by default, and `.git`, `.env`, private keys/certificates, and path traversal are unconditionally forbidden.
+- Maintainer repository policies can opt specific sensitive categories into publication via `[repos."...".publish] allow_sensitive_categories = [...]` (`dependency_manifests`, `build_config`, `ci_workflows`, `deployment_scripts`, `executable_files`). All five remain blocked by default, and `.git`, `.env`, private keys/certificates, and path traversal are unconditionally forbidden.
 - Authorization metadata explicitly records `agent_flag_is_independent_human_proof: false` to keep policy boundaries honest.

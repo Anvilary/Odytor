@@ -17,11 +17,17 @@ Status words are exact: **VERIFIED** (exercised directly in automated tests), **
 
 ### RG-203 Investigation Note: `test_run_list` and Connector Discovery
 
-Earlier real-agent observations against OdyTor reported 31 server-registered tools with 30 visible in the ChatGPT connector (`test_run_list` omitted). Auditing `test_run_list` in `remotegear/server.py` confirms:
+Earlier real-agent observations against OdyTor (`b2ec13db`) reported 31 server-registered tools with 30 visible in the ChatGPT connector (`test_run_list` omitted). Wire-level inspection of `tools/list` in RemoteGear confirms:
 
-- Its JSON schema is 644 bytes total, standard primitive fields only (`repo`, `status`, `limit`), with valid boolean MCP annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`).
-- Both FastMCP in-process, Streamable HTTP, and stdio clients discover all 33 tools including `test_run_list` without error.
-- The 30-of-31 observation is consistent with connector-side tool catalog caching or an older deployed revision (`b2ec13db`) rather than a server schema defect. Operators migrating hosted deployments should refresh or re-register the MCP connector after cutover and confirm all 33 tools appear.
+- `test_run_list` is emitted at index 9 (well below 30), with a 932-byte wire definition (644-byte input schema), standard primitive parameters only (`repo`, `number`, `expected_head`, `limit`), no `anyOf`, and identical boolean MCP annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true`) to sibling tools (`pr_rebase_preview`, `pr_evidence`) that ChatGPT did expose.
+- FastMCP in-process, Streamable HTTP, and stdio clients all discover 33/33 tools including `test_run_list`.
+- The server-side schema and registration path have no confirmed defect; the client-side cause in ChatGPT (such as connector-side tool selection/toggles, caching, or filtering) remains **NOT TESTED / BLOCKED** without live ChatGPT connector access and must be verified during staging connector qualification.
+
+### Reproducible Client Qualification Checklist
+
+- **FastMCP reference client**: Run `pytest -v tests/test_qualification_scenarios.py` (`VERIFIED`).
+- **Local stdio (`Codex`, `Claude Code`, `Antigravity`)**: Point client at `anvi-remotegear-mcp` (with isolated `REMOTEGEAR_WORKSPACE_DIR`), verify `tools/list` returns 33 tools including `test_run_list`, call `remotegear_capabilities(detailed=true)`, and test `artifact_get` native image vs `mode="base64"` fallback.
+- **Hosted Streamable HTTP (`ChatGPT`, `Perplexity`)**: Deploy staging endpoint alongside OdyTor (do not replace live OdyTor connector), authenticate via GitHub OAuth, verify 33/33 tools appear (specifically checking `test_run_list`), and verify approval prompts on non-read-only tools.
 
 ## 2. Tool Categories and Approval Behavior
 
