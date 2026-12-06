@@ -330,14 +330,15 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
                                     max_bytes=cfg.max_source_bytes, attach_run=run_id)
         ws = taken["record"]
         now = service.clock()
-        needs_py_env = bool(spec.needs_env or (task_spec and task_spec["needs_env"]) or (exec_spec and exec_spec["needs_env"]))
+        explicit_py_env = bool((task_spec and task_spec["needs_env"]) or (exec_spec and exec_spec["needs_env"]))
+        needs_py_env = bool(spec.needs_env or explicit_py_env)
         needs_node_env = bool(
             (spec.runtime == "node" and "node-deps" in policy.extra)
             or (task_spec and task_spec["needs_node_env"])
             or (exec_spec and exec_spec["needs_node_env"])
         )
         node_deps_cfg = policy.extra.get("node-deps") if needs_node_env else None
-        if needs_py_env and not policy.requirements:
+        if explicit_py_env and not policy.requirements:
             raise ValidationError("This profile or task requires approved Python requirements in the repository policy.")
         if needs_node_env and not node_deps_cfg:
             raise ValidationError("This task or command requires an approved [node-deps] table in the repository policy.")

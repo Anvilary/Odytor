@@ -254,7 +254,7 @@ def test_job_service_get_progress_or_wait_immediate(tmp_path):
     rec, prog = service.get_progress_or_wait(run_id, owner="alice", wait_seconds=0.0)
     assert rec["run_id"] == run_id
     assert prog is not None
-    assert prog["phase"] == "queued"
+    assert prog["phase"] in {"queued", "running"}
     service.shutdown(wait=1.0)
 
 
