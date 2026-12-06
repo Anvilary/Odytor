@@ -296,19 +296,22 @@ def test_rg305_completion_waiting_progress_waiting_and_idempotency(tmp_path):
 
 
 def test_rg306_profile_specific_resource_limits_never_exceed_host_ceiling(tmp_path):
-    cfg = sandbox.RunnerConfig(image="a" * 64, root=tmp_path, cpus=2.0, memory_mib=1787, pids=512, work_mib=1024, tmp_mib=512)
+    cfg = sandbox.RunnerConfig(image="a" * 64, root=tmp_path, cpus=2.0, memory_mib=4096, pids=512, work_mib=1024, tmp_mib=512)
     light = sandbox._effective_limits(cfg, {"kind": "syntax"})
     assert light["tier"] == "lightweight" and light["memory_mib"] == 512 and light["cpus"] == 1.0 and light["pids"] == 128
 
     std = sandbox._effective_limits(cfg, {"kind": "pytest"})
-    assert std["tier"] == "standard" and std["memory_mib"] == 1536 and std["cpus"] == 2.0
+    assert std["tier"] == "standard" and std["memory_mib"] == 4096 and std["cpus"] == 2.0
+
+    lowered = sandbox._effective_limits(cfg, {"kind": "repo_task", "memory_mib": 1024})
+    assert lowered["tier"] == "standard" and lowered["memory_mib"] == 1024
 
     heavy = sandbox._effective_limits(cfg, {"kind": "browser"})
-    assert heavy["tier"] == "heavy" and heavy["memory_mib"] == 1787
+    assert heavy["tier"] == "heavy" and heavy["memory_mib"] == 4096
 
-    # Requested task memory above host ceiling is ignored (capped at ceiling)
+    # Requested task memory above host ceiling is clamped to host ceiling
     capped = sandbox._effective_limits(cfg, {"kind": "repo_task", "memory_mib": 99999})
-    assert capped["memory_mib"] <= cfg.memory_mib
+    assert capped["memory_mib"] == cfg.memory_mib
 
 
 def test_rg503_docs_validate_checks_structure_links_assets_alerts_collapsible_and_anchors(tmp_path):

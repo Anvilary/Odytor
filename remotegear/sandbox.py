@@ -218,12 +218,11 @@ def _effective_limits(cfg: RunnerConfig, job: dict) -> dict:
         mem, cpus, pids, work = cfg.memory_mib, cfg.cpus, cfg.pids, cfg.work_mib
         tier = "heavy"
     else:
-        mem = min(cfg.memory_mib, 1536) if cfg.memory_mib >= 1536 else cfg.memory_mib
-        cpus, pids, work = cfg.cpus, cfg.pids, cfg.work_mib
+        mem, cpus, pids, work = cfg.memory_mib, cfg.cpus, cfg.pids, cfg.work_mib
         tier = "standard"
     requested_mem = job.get("memory_mib")
-    if type(requested_mem) is int and 128 <= requested_mem <= cfg.memory_mib:
-        mem = requested_mem
+    if type(requested_mem) is int and requested_mem >= 128:
+        mem = min(requested_mem, cfg.memory_mib)
     return {"tier": tier, "memory_mib": mem, "cpus": cpus, "pids": pids, "work_mib": work, "tmp_mib": cfg.tmp_mib}
 
 
