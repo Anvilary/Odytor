@@ -24,6 +24,7 @@ from remotegear.workspace import WorkspaceService
 
 READ_ONLY_ALLOWLIST = frozenset({
     "pr_evidence",
+    "pr_triage",
     "ci_diagnose",
     "pr_conflicts",
     "pr_rebase_preview",
@@ -60,6 +61,7 @@ IDEMPOTENT_ALLOWLIST = READ_ONLY_ALLOWLIST | frozenset({
 
 OPEN_WORLD_ALLOWLIST = frozenset({
     "pr_evidence",
+    "pr_triage",
     "ci_diagnose",
     "quick_fix",
     "pr_conflicts",
@@ -142,9 +144,9 @@ def test_all_tools_have_strict_boolean_annotations_and_titles(tmp_path) -> None:
 
     tools = asyncio.run(inspect())
     try:
-        assert len(tools) == 32
+        assert len(tools) == 33
         by_name = {t.name: t for t in tools}
-        assert len(by_name) == 32
+        assert len(by_name) == 33
 
         titles: set[str] = set()
         read_only_tools: set[str] = set()
@@ -275,6 +277,18 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
         def graphql(self, query: str, variables: dict | None = None) -> dict:
             if "mutation" in query.lower():
                 raise AssertionError("GraphQL mutation attempted during read-only tool call")
+            if "pullRequests(" in query:
+                return {"repository": {"defaultBranchRef": {"name": "main", "target": {"oid": live_base_sha}},
+                                       "pullRequests": {"totalCount": 1, "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                                        "nodes": [{"number": 1, "title": "Sample PR", "url": "https://github.com/owner/repo/pull/1",
+                                                                   "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01T00:00:00Z",
+                                                                   "updatedAt": "2026-01-01T00:00:00Z", "author": {"login": "alice"},
+                                                                   "headRefName": "feature", "headRefOid": head_sha, "baseRefName": "main",
+                                                                   "baseRefOid": live_base_sha, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                                                                   "reviewDecision": "APPROVED", "changedFiles": 1, "additions": 1, "deletions": 1,
+                                                                   "files": {"totalCount": 1, "nodes": [{"path": "src/foo.py"}]},
+                                                                   "reviewThreads": {"totalCount": 0, "nodes": []},
+                                                                   "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"totalCount": 0, "nodes": []}}}}]}}]}}}
             return {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
 
         def get_check_runs(self, repo: str, ref: str) -> dict:
@@ -423,6 +437,7 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
 
         calls = [
             ("pr_evidence", {"repo": "owner/repo", "number": 1}),
+            ("pr_triage", {"repo": "owner/repo", "limit": 5}),
             ("ci_diagnose", {"repo": "owner/repo", "number": 1}),
             ("pr_conflicts", {"repo": "owner/repo", "number": 1, "expected_head": head_sha}),
             ("pr_rebase_preview", {"repo": "owner/repo", "number": 1, "expected_head": head_sha, "expected_base": live_base_sha}),
@@ -454,6 +469,7 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
 
         results = asyncio.run(exercise())
         assert results[("pr_evidence", None)]["head_sha"] == head_sha
+        assert results[("pr_triage", None)]["count"] == 1 and results[("pr_triage", None)]["live_merge_simulations_performed"] is False
         assert results[("ci_diagnose", None)]["total_failed_jobs"] == 1
         assert results[("pr_conflicts", None)]["conflicting"] is False
         assert results[("pr_rebase_preview", None)]["status"] == "rebased"

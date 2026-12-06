@@ -24,6 +24,7 @@ from remotegear.errors import GitPlusError, SecurityError
 from remotegear.pr_conflicts import get_pr_conflicts
 from remotegear.pr_evidence import get_pr_evidence
 from remotegear.pr_rebase import rebase_pr
+from remotegear.pr_triage import triage_pull_requests
 from remotegear.quick_fix import apply_quick_fix
 from remotegear.errors import ValidationError
 from remotegear.github import GitHubClient, validate_repo
@@ -97,6 +98,24 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                       include_checks=include_checks, include_instructions=include_instructions,
                       files_page=files_page, files_per_page=files_per_page,
                       diff_offset=diff_offset, include_file_patches=include_file_patches)
+
+    @tool(annotations={"title": "Batch Triage Pull Requests", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+          description="Bounded, read-only batch inventory of pull requests for high-volume maintenance. Returns PR identity, head/base revisions, target branch, draft and review state, CI summary, changed paths, activity timestamps, and GitHub-reported mergeability with explicit uncertainty disclosure (live_base_verified=false). Separates inexpensive batch triage from exact live-base merge simulations (use pr_conflicts(merge_target='live_tip') for exact conflicts).")
+    def pr_triage(repo: str,
+                  state: Literal["open", "closed", "all"] = "open",
+                  base: str | None = None,
+                  draft_filter: Literal["all", "draft", "ready"] = "all",
+                  limit: Annotated[int, Field(ge=1, le=30)] = 15,
+                  cursor: str | None = None,
+                  page: Annotated[int, Field(ge=1)] = 1,
+                  include_changed_paths: bool = True,
+                  include_ci_summary: bool = True,
+                  include_review_summary: bool = True) -> dict[str, Any]:
+        return invoke(repo, triage_pull_requests, state=state, base=base, draft_filter=draft_filter,
+                      limit=limit, cursor=cursor, page=page,
+                      include_changed_paths=include_changed_paths,
+                      include_ci_summary=include_ci_summary,
+                      include_review_summary=include_review_summary)
 
     @tool(annotations={"title": "Diagnose CI Failures", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
               description="Diagnose failed CI jobs for a PR revision using bounded logs, file/line excerpts, annotations and code scanning. Completeness and unavailable evidence are explicit.")

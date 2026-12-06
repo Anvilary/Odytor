@@ -152,7 +152,7 @@ class GitHubClient:
             vars = json_data.get("variables") or {}
             if not isinstance(query, str) or not isinstance(vars, dict):
                 raise SecurityError("Unrecognized scoped GraphQL request.")
-            if query.lstrip().startswith("query(") and "reviewThreads(" in query:
+            if query.lstrip().startswith("query(") and ("reviewThreads(" in query or "pullRequests(" in query):
                 owner, name = vars.get("owner"), vars.get("repo")
                 if isinstance(owner, str) and isinstance(name, str):
                     self.require_repository(f"{owner}/{name}")
