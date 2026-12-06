@@ -21,6 +21,8 @@ Nothing here merges, approves, comments, dispatches workflows or touches any bra
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -28,6 +30,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote
@@ -62,6 +65,29 @@ class PlanStore:
     def __init__(self, directory: str | Path, clock: Callable[[], float] = time.time) -> None:
         self.root, self.clock = Path(directory), clock
         self._lock = threading.RLock()
+        self._plan_locks: dict[str, threading.Lock] = {}
+
+    def _thread_lock(self, plan_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._plan_locks.get(plan_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._plan_locks[plan_id] = lock
+            return lock
+
+    @contextlib.contextmanager
+    def exclusive(self, plan_id: str) -> Iterator[None]:
+        """Serialize apply/reconcile calls for a single plan across threads and processes."""
+        self._path(plan_id)
+        with self._thread_lock(plan_id):
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_path = self.root / f"{plan_id}.lock"
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
 
     def signing_key(self) -> bytes:
         with self._lock:
@@ -342,15 +368,8 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
         if live_src_sha != source_sha:
             raise RevisionMismatchError(source_sha, live_src_sha,
                                         f"Source branch '{source_branch}' moved since this workspace was opened; reconcile or reopen.")
-        # Verify destination branch does NOT already exist
-        branch_exists = False
-        try:
-            client.request("GET", f"repos/{repo}/git/ref/heads/{quote(dest_branch, safe='/')}")
-            branch_exists = True
-        except APIError as exc:
-            if exc.status_code != 404:
-                raise
-        if branch_exists:
+        # Verify destination branch does NOT already exist (handles GitHub prefix-array responses)
+        if _exact_branch_ref(client, repo, dest_branch) is not None:
             raise ValidationError(f"Destination branch '{dest_branch}' already exists; choose a new branch name. Existing branches are never overwritten.")
 
         clean_title: str | None = None
@@ -462,12 +481,43 @@ def _reconcile(repository: WorkspaceRepo, plan: dict[str, Any]) -> dict[str, Any
     return {"state": "diverged", "remote_head": tip}
 
 
+def _exact_branch_ref(client: Any, repo: str, branch: str) -> dict[str, Any] | None:
+    """Fetch exact refs/heads/<branch>; safely handles GitHub's prefix-array response on partial matches."""
+    wanted = f"refs/heads/{branch}"
+    try:
+        data = client.request("GET", f"repos/{repo}/git/ref/heads/{quote(branch, safe='/')}").json()
+    except APIError as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    if isinstance(data, dict):
+        return data if data.get("ref") == wanted else None
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and item.get("ref") == wanted:
+                return item
+    return None
+
+
 def apply_publication(client: Any, repo: str, plan_id: str, confirm: str, user_authorized: bool, *, workspaces: WorkspaceService,
                       plans: PlanStore, jobs: Any | None, owner: str, approval_token: str | None = None,
                       path_exemptions: tuple[str, ...] | None = None,
                       allowed_categories: tuple[str, ...] = ()) -> dict[str, Any]:
     """The only GitHub write in this module. Every precondition is re-checked against live state, not against the plan alone."""
     validate_repo(repo)
+    with plans.exclusive(plan_id):
+        return _apply_publication_locked(
+            client, repo, plan_id, confirm, user_authorized,
+            workspaces=workspaces, plans=plans, jobs=jobs, owner=owner,
+            approval_token=approval_token, path_exemptions=path_exemptions,
+            allowed_categories=allowed_categories,
+        )
+
+
+def _apply_publication_locked(client: Any, repo: str, plan_id: str, confirm: str, user_authorized: bool, *, workspaces: WorkspaceService,
+                              plans: PlanStore, jobs: Any | None, owner: str, approval_token: str | None = None,
+                              path_exemptions: tuple[str, ...] | None = None,
+                              allowed_categories: tuple[str, ...] = ()) -> dict[str, Any]:
     plan = plans.get(plan_id, owner)
     if plan["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown plan_id.")
@@ -477,9 +527,11 @@ def apply_publication(client: Any, repo: str, plan_id: str, confirm: str, user_a
     target = plan["target"]
     binding = _target_binding(target)
     token_valid = False
-    if approval_token:
+    if approval_token is not None:
         token_valid = verify_approval_token(plans.signing_key(), approval_token, plan_id, owner, plan["repo"],
                                             plan["tree"], plan["patch_sha256"], plan["expires_at"], target_binding=binding)
+        if not token_valid:
+            raise SecurityError("The supplied approval_token is invalid or does not match this plan.", {"required": "approval_token"})
     expected_confirm = (
         confirmation_phrase(plan_id, plan["tree"], plan["patch_sha256"],
                             target_branch=target.get("target_branch"), create_draft_pr=bool(target.get("create_draft_pr")))
@@ -492,8 +544,9 @@ def apply_publication(client: Any, repo: str, plan_id: str, confirm: str, user_a
                             "the tree and patch digest the user approved.", {"required": "confirm"})
     if plan["state"] == "pending" and plan["expires_at"] <= workspaces.clock():
         raise ValidationError("This plan expired; create a new plan from the workspace.")
-    if plan["state"] not in {"pending", "unknown_outcome"}:
+    if plan["state"] not in {"pending", "unknown_outcome", "applying"}:
         raise ValidationError(f"This plan is in state '{plan['state']}' and cannot be applied.")
+    needs_reconcile = plan["state"] in {"unknown_outcome", "applying"}
     record = workspaces.get(plan["workspace_id"], owner, operation="publish")
     if record["version"] != plan["workspace_version"] or record["tree"] != plan["tree"]:
         raise SecurityError("The workspace changed after this plan was made. Create a new plan for the current tree.",
@@ -510,9 +563,10 @@ def apply_publication(client: Any, repo: str, plan_id: str, confirm: str, user_a
         raise SecurityError("The planned paths are no longer publishable under the repository write policy.")
 
     if target.get("kind") == "new_branch":
-        return _apply_new_branch(client, repo, plan, repository, plans=plans, jobs=jobs, workspaces=workspaces)
+        return _apply_new_branch(client, repo, plan, repository, plans=plans, jobs=jobs, workspaces=workspaces,
+                                 needs_reconcile=needs_reconcile)
 
-    if plan["state"] == "unknown_outcome":
+    if needs_reconcile:
         verdict = _reconcile(repository, plan)
         if verdict["state"] == "applied":
             return _finish(plans, plan, verdict["remote_head"], target, reconciled=True, jobs=jobs, workspaces=workspaces)
@@ -549,28 +603,25 @@ def _reconcile_new_branch(client: Any, repo: str, plan: dict[str, Any]) -> dict[
     source_sha = target["source_sha"]
     owner_name = repo.split("/", 1)[0]
     info: dict[str, Any] = {"branch_exists": False, "commit_sha": None, "pr": None}
-    try:
-        ref = client.request("GET", f"repos/{repo}/git/ref/heads/{quote(dest_branch, safe='/')}").json()
-        live_sha = validate_sha(((ref.get("object") or {}).get("sha") or ""), "target branch SHA")
-        info["branch_exists"] = True
-        if live_sha == source_sha:
-            info["state"] = "branch_at_base"
+    ref = _exact_branch_ref(client, repo, dest_branch)
+    if ref is None:
+        info["state"] = "not_created"
+        return info
+    live_sha = validate_sha(((ref.get("object") or {}).get("sha") or ""), "target branch SHA")
+    info["branch_exists"] = True
+    if live_sha == source_sha:
+        info["state"] = "branch_at_base"
+    else:
+        commit = client.request("GET", f"repos/{repo}/git/commits/{live_sha}").json()
+        parents = [p.get("sha") for p in (commit.get("parents") or []) if isinstance(p, dict)]
+        tree_sha = (commit.get("tree") or {}).get("sha")
+        if parents == [source_sha] and tree_sha == plan["tree"]:
+            info["state"] = "commit_landed"
+            info["commit_sha"] = live_sha
         else:
-            commit = client.request("GET", f"repos/{repo}/git/commits/{live_sha}").json()
-            parents = [p.get("sha") for p in (commit.get("parents") or []) if isinstance(p, dict)]
-            tree_sha = (commit.get("tree") or {}).get("sha")
-            if parents == [source_sha] and tree_sha == plan["tree"]:
-                info["state"] = "commit_landed"
-                info["commit_sha"] = live_sha
-            else:
-                info["state"] = "diverged"
-                info["remote_head"] = live_sha
-                return info
-    except APIError as exc:
-        if exc.status_code == 404:
-            info["state"] = "not_created"
+            info["state"] = "diverged"
+            info["remote_head"] = live_sha
             return info
-        raise
     if target.get("create_draft_pr") and info.get("state") == "commit_landed":
         prs = client.request("GET", f"repos/{repo}/pulls", params={
             "state": "open", "head": f"{owner_name}:{dest_branch}", "base": target["source_branch"],
@@ -588,7 +639,8 @@ def _reconcile_new_branch(client: Any, repo: str, plan: dict[str, Any]) -> dict[
 
 
 def _apply_new_branch(client: Any, repo: str, plan: dict[str, Any], repository: WorkspaceRepo, *,
-                      plans: PlanStore, jobs: Any | None, workspaces: WorkspaceService) -> dict[str, Any]:
+                      plans: PlanStore, jobs: Any | None, workspaces: WorkspaceService,
+                      needs_reconcile: bool = False) -> dict[str, Any]:
     target = plan["target"]
     dest_branch = target["target_branch"]
     source_branch = target["source_branch"]
@@ -596,7 +648,7 @@ def _apply_new_branch(client: Any, repo: str, plan: dict[str, Any], repository: 
     steps = plan.setdefault("steps", {})
     reconciled = False
 
-    if plan["state"] == "unknown_outcome":
+    if needs_reconcile or plan["state"] in {"unknown_outcome", "applying"}:
         reconciled = True
         verdict = _reconcile_new_branch(client, repo, plan)
         if verdict["state"] == "diverged":
@@ -612,13 +664,8 @@ def _apply_new_branch(client: Any, repo: str, plan: dict[str, Any], repository: 
             steps["pr_created"] = verdict["pr"]
         plans.save(plan)
     else:
-        # Fresh attempt: verify destination branch still does not exist before mutating
-        try:
-            client.request("GET", f"repos/{repo}/git/ref/heads/{quote(dest_branch, safe='/')}")
+        if _exact_branch_ref(client, repo, dest_branch) is not None:
             raise ValidationError(f"Destination branch '{dest_branch}' already exists; refusing to overwrite.")
-        except APIError as exc:
-            if exc.status_code != 404:
-                raise
 
     plan["state"] = "applying"
     plan["attempts"] = plan.get("attempts", 0) + 1
@@ -842,6 +889,20 @@ def apply_pr_body(
 ) -> dict[str, Any]:
     """Apply an approved body update plan to a draft PR with strict invariant verification."""
     validate_repo(repo)
+    with plans.exclusive(plan_id):
+        return _apply_pr_body_locked(client, repo, plan_id, confirm, user_authorized, plans=plans, owner=owner)
+
+
+def _apply_pr_body_locked(
+    client: Any,
+    repo: str,
+    plan_id: str,
+    confirm: str,
+    user_authorized: bool,
+    *,
+    plans: PlanStore,
+    owner: str,
+) -> dict[str, Any]:
     plan = plans.get(plan_id, owner)
     if plan.get("kind") != "pr_body" or plan["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown plan_id.")

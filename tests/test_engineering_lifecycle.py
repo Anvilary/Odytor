@@ -344,3 +344,103 @@ def test_rg405_and_rg502_labels_filtering_patch_export_and_reconciliation(tmp_pa
     assert svc.read(cand["workspace_id"], "alice", path="README.md")["lines"][0]["text"] == "# RemoteGear Demo"
     # Original workspace is untouched!
     assert svc.get(ws1, "alice", operation="read")["source"]["head_sha"] == commits[1]
+
+
+def test_publish_crash_in_applying_state_concurrent_apply_prefix_ref_and_tampered_token(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regressions for audit findings P-1 (crash in applying + concurrent apply) and P-2 (prefix-array ref + tampered token)."""
+    import threading
+    from test_qualification_scenarios import _ScenarioGitHub, _SimpleResp, _create_git_repo, _install_local_git_fetch
+    from remotegear.config import WorkspaceSettings
+    from remotegear.errors import SecurityError
+    from remotegear.publish import PlanStore, apply_publication, plan_publication
+    from remotegear.workspace import WorkspaceService, open_workspace
+
+    repo_dir = tmp_path / "repo_pub_hardening"
+    _, head = _create_git_repo(repo_dir, {"app.py": "x = 1\n"})
+    repos = {"acme/pub": (repo_dir, head)}
+    gh = _ScenarioGitHub(repos)
+    _install_local_git_fetch(monkeypatch, repos)
+
+    # Simulate GitHub returning a prefix-matched array for GET git/ref/heads/fix when fix/other exists
+    orig_request = gh.request
+
+    def prefix_aware_request(method: str, endpoint: str, **kwargs):
+        if method == "GET" and endpoint.lstrip("/") == "repos/acme/pub/git/ref/heads/fix" and ("acme/pub", "fix") not in gh.branches:
+            return _SimpleResp([{"ref": "refs/heads/fix/other", "object": {"sha": head}}])
+        return orig_request(method, endpoint, **kwargs)
+
+    gh.request = prefix_aware_request  # type: ignore[method-assign]
+
+    ws = WorkspaceService(WorkspaceSettings(data_dir=str(tmp_path / "ws"), min_free_bytes=1024 * 1024))
+    opened = open_workspace(
+        gh, "acme/pub", service=ws, owner="alice", source="branch", branch="main",
+        expected_sha=head, operations=("read", "edit", "execute", "manage", "publish"),
+    )
+    ws_id = opened["workspace_id"]
+    ws.replace_text(ws_id, "alice", expected_version=0, path="app.py", old="x = 1", new="x = 2")
+
+    plans = PlanStore(tmp_path / "plans")
+    plan = plan_publication(
+        gh, "acme/pub", ws_id, 1, "fix: update x",
+        workspaces=ws, plans=plans, jobs=None, owner="alice",
+        max_files=20, max_changed_lines=2000, max_patch_bytes=200_000,
+        target_branch="fix", create_draft_pr=True, pr_title="Fix x",
+    )
+    gh.expected_tree = plan["tree"]
+
+    # Tampered approval_token must be rejected even when confirmation text matches
+    with pytest.raises(SecurityError, match="approval_token"):
+        apply_publication(
+            gh, "acme/pub", plan["plan_id"], plan["confirmation"], True,
+            workspaces=ws, plans=plans, jobs=None, owner="alice",
+            approval_token="0" * 64,
+        )
+
+    # Simulate process crash mid-flight: branch & commit landed remotely, plan stuck in state="applying" on disk
+    gh.create_ref("acme/pub", "refs/heads/fix", head)
+    gh.graphql("createCommitOnBranch", {"input": {
+        "branch": {"repositoryNameWithOwner": "acme/pub", "branchName": "fix"},
+        "expectedHeadOid": head,
+        "message": {"headline": "fix: update x"},
+    }})
+    raw_plan = plans.get(plan["plan_id"], "alice")
+    raw_plan["state"] = "applying"
+    plans.save(raw_plan)
+
+    # 4 concurrent threads retry apply_publication after restart -> serialized via PlanStore.exclusive,
+    # exactly 1 reconciles & creates the draft PR, 3 get idempotent_replay=True, zero duplicates!
+    barrier = threading.Barrier(4)
+    results: list[dict] = []
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait(timeout=5.0)
+        try:
+            res = apply_publication(
+                gh, "acme/pub", plan["plan_id"], plan["confirmation"], True,
+                workspaces=ws, plans=plans, jobs=None, owner="alice",
+                approval_token=plan["approval_token"],
+            )
+            with lock:
+                results.append(res)
+        except Exception as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10.0)
+        assert not t.is_alive()
+
+    assert errors == []
+    assert len(results) == 4
+    assert all(r["state"] == "applied" for r in results)
+    assert sum(1 for r in results if r.get("idempotent_replay") is True) == 3
+    assert len(gh.created_branches) == 1
+    assert len(gh.created_commits) == 1
+    assert len(gh.created_prs) == 1
