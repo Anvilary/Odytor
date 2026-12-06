@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import json
 import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 PROFILE_NAME = "python-pytest"
 PROFILE_VERSION = "1"
@@ -557,6 +561,127 @@ class RepoPolicy:
         return (self.profile, *[n for n in self.extra if n in PROFILES and n != self.profile])
 
 
+_FORBIDDEN_NODE_SCHEMES = (
+    "file:", "link:", "portal:", "workspace:", "git+", "git://", "ssh://",
+    "http://", "github:", "gitlab:", "bitbucket:", "exec:", "patch:",
+)
+_NODE_URL_RE = re.compile(r"(?:https?|git\+https?|git\+ssh|ssh|git)://[^\s'\"<>)\]}]+", re.I)
+
+
+def _validate_https_host(url: str, *, allowed_hosts: set[str] | None = None, label: str = "URL") -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ProfileError(f"{label} must use https:// with a valid hostname: {url[:120]}")
+    if parsed.username or parsed.password:
+        raise ProfileError(f"{label} must not embed credentials: {url[:120]}")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in {"localhost", "metadata.google.internal"} or host.endswith((".local", ".internal", ".localhost")):
+        raise ProfileError(f"{label} targets a forbidden local/internal host '{host}'.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise ProfileError(f"{label} targets a forbidden IP address '{host}'.")
+    except ValueError:
+        pass
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise ProfileError(f"{label} host '{host}' is not permitted by the trusted registry policy ({', '.join(sorted(allowed_hosts))}).")
+    return host
+
+
+def validate_node_deps_spec(
+    manager: str,
+    pkg_text: str,
+    lock_text: str,
+    *,
+    registry_url: str | None = None,
+    allow_lifecycle_scripts: bool = False,
+) -> dict[str, Any]:
+    """Validate approved Node package.json + lockfile on both control plane and runner."""
+    if manager not in {"npm", "pnpm"}:
+        raise ProfileError("node-deps manager must be 'npm' or 'pnpm'.")
+    if not isinstance(pkg_text, str) or not pkg_text.strip() or not isinstance(lock_text, str) or not lock_text.strip():
+        raise ProfileError("node-deps requires non-empty package.json and lockfile text.")
+    if "\0" in pkg_text or "\0" in lock_text:
+        raise ProfileError("node-deps files must not contain NUL bytes.")
+    if len(pkg_text.encode("utf-8")) > 262144 or len(lock_text.encode("utf-8")) > MAX_NODE_LOCKFILE_BYTES:
+        raise ProfileError("node-deps files exceed size limits.")
+
+    allowed_hosts = {"registry.npmjs.org"}
+    if registry_url is not None:
+        if not isinstance(registry_url, str) or not registry_url.startswith("https://"):
+            raise ProfileError("node-deps registry_url must be an HTTPS URL.")
+        allowed_hosts = {_validate_https_host(registry_url, label="node-deps.registry_url")}
+
+    try:
+        pkg_obj = json.loads(pkg_text)
+    except ValueError as exc:
+        raise ProfileError("Approved package.json is not valid JSON.") from exc
+    if not isinstance(pkg_obj, dict):
+        raise ProfileError("Approved package.json must be a JSON object.")
+
+    for section in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "overrides", "resolutions"):
+        deps = pkg_obj.get(section)
+        if not isinstance(deps, dict):
+            continue
+        for dep_name, raw_spec in deps.items():
+            if not isinstance(raw_spec, str):
+                continue
+            low = raw_spec.strip().lower()
+            if any(low.startswith(prefix) for prefix in _FORBIDDEN_NODE_SCHEMES) or ".." in raw_spec:
+                raise ProfileError(f"Forbidden dependency specifier for '{dep_name}' in package.json: '{raw_spec[:80]}'.")
+            if low.startswith("https://"):
+                _validate_https_host(raw_spec.strip(), allowed_hosts=allowed_hosts, label=f"package.json dependency '{dep_name}'")
+
+    if manager == "npm":
+        try:
+            lock_obj = json.loads(lock_text)
+        except ValueError as exc:
+            raise ProfileError("Approved package-lock.json is not valid JSON.") from exc
+        if not isinstance(lock_obj, dict):
+            raise ProfileError("Approved package-lock.json must be a JSON object.")
+
+        def _walk_lock(node: Any) -> None:
+            if isinstance(node, dict):
+                if node.get("link") is True:
+                    raise ProfileError("Local symlinked dependencies ('link: true') are forbidden in package-lock.json.")
+                resolved = node.get("resolved")
+                if isinstance(resolved, str) and resolved:
+                    low = resolved.strip().lower()
+                    if any(low.startswith(p) for p in _FORBIDDEN_NODE_SCHEMES) or ".." in resolved:
+                        raise ProfileError(f"Forbidden resolved dependency source in package-lock.json: '{resolved[:100]}'.")
+                    _validate_https_host(resolved.strip(), allowed_hosts=allowed_hosts, label="package-lock.json resolved URL")
+                for v in node.values():
+                    _walk_lock(v)
+            elif isinstance(node, list):
+                for item in node:
+                    _walk_lock(item)
+
+        _walk_lock(lock_obj)
+    else:
+        for line in lock_text.splitlines():
+            stripped = line.strip()
+            low = stripped.lower()
+            if any(token in low for token in ("file:", "link:", "portal:", "git+", "ssh://", "git://", "http://")):
+                raise ProfileError(f"Forbidden dependency source in pnpm-lock.yaml: '{stripped[:100]}'.")
+            if "tarball:" in low or "directory:" in low:
+                if ".." in stripped:
+                    raise ProfileError("Path traversal is forbidden in pnpm-lock.yaml.")
+            for m in _NODE_URL_RE.finditer(stripped):
+                _validate_https_host(m.group(0), allowed_hosts=allowed_hosts, label="pnpm-lock.yaml URL")
+
+    lockfile_name = "pnpm-lock.yaml" if manager == "pnpm" else "package-lock.json"
+    digest_material = f"{manager}\0{int(bool(allow_lifecycle_scripts))}\0{registry_url or ''}\0{pkg_text}\0{lock_text}"
+    return {
+        "manager": manager,
+        "package_json": pkg_text,
+        "lockfile": lock_text,
+        "lockfile_name": lockfile_name,
+        "allow_lifecycle_scripts": bool(allow_lifecycle_scripts),
+        "registry_url": registry_url,
+        "sha256": hashlib.sha256(digest_material.encode("utf-8")).hexdigest(),
+    }
+
+
 def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
     """Parse the maintainer-controlled TOML policy file (keys are casefolded repositories)."""
     file = Path(path)
@@ -775,18 +900,8 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
                 raise ProfileError(f"Approved node-deps files for {repo} exceed size limits.")
             allow_scripts = bool(nd.get("allow_lifecycle_scripts", False))
             reg_url = nd.get("registry_url")
-            if reg_url is not None:
-                if not isinstance(reg_url, str) or not reg_url.startswith("https://"):
-                    raise ProfileError(f"node-deps.registry_url for {repo} must be an HTTPS URL.")
-            digest_material = f"{mgr}\0{int(allow_scripts)}\0{pkg_text}\0{lock_text}"
-            extra["node-deps"] = {
-                "manager": mgr,
-                "package_json": pkg_text,
-                "lockfile": lock_text,
-                "lockfile_name": "pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json",
-                "allow_lifecycle_scripts": allow_scripts,
-                "registry_url": reg_url,
-                "sha256": hashlib.sha256(digest_material.encode("utf-8")).hexdigest(),
-            }
+            extra["node-deps"] = validate_node_deps_spec(
+                mgr, pkg_text, lock_text, registry_url=reg_url, allow_lifecycle_scripts=allow_scripts,
+            )
         policies[repo.casefold()] = RepoPolicy(repo, profile, tuple(roots), text, requirements_digest(text), extra)
     return policies

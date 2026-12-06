@@ -298,7 +298,7 @@ def _prepare(cfg: RunnerConfig, job_id: str, image: ImageInfo, requirements: str
         _write(prep / "job.json", json.dumps({"timeout": cfg.prep_timeout}))
         _write(prep / "harness.py", Path(__file__).with_name("harness.py").read_bytes())
         env = {"PIP_INDEX_URL": cfg.pip_index_url} if cfg.pip_index_url else {}
-        name = f"gp-prep-{job_dir.name[4:]}"
+        name = f"rg-prep-{job_dir.name[4:]}"
         args = _container_args(cfg, name, image, test=False, workspace=job_dir.name,
                                mounts=[f"{prep}:{INPUT_DIR}:ro", f"{tmp}:{ENV_DIR}:rw"],
                                timeout=cfg.prep_timeout + 60, memory_mib=cfg.memory_mib, env=env,
@@ -401,34 +401,16 @@ def read_job(stream, cfg: RunnerConfig, source: Path) -> dict:
 def _validate_node_deps_header(raw: object) -> dict | None:
     if raw is None:
         return None
-    from remotegear.profile import MAX_NODE_LOCKFILE_BYTES
+    from remotegear.profile import validate_node_deps_spec
     if not isinstance(raw, dict):
         raise ProfileError("Invalid node_deps specification.")
-    mgr = raw.get("manager")
-    if mgr not in {"npm", "pnpm"}:
-        raise ProfileError("node_deps.manager must be 'npm' or 'pnpm'.")
-    pkg = raw.get("package_json")
-    lock = raw.get("lockfile")
-    if not isinstance(pkg, str) or not pkg or not isinstance(lock, str) or not lock:
-        raise ProfileError("node_deps requires package_json and lockfile strings.")
-    if len(pkg.encode("utf-8", errors="replace")) > 262144 or len(lock.encode("utf-8", errors="replace")) > MAX_NODE_LOCKFILE_BYTES:
-        raise ProfileError("node_deps files exceed size limits.")
-    allow_scripts = bool(raw.get("allow_lifecycle_scripts", False))
-    reg_url = raw.get("registry_url")
-    if reg_url is not None and (not isinstance(reg_url, str) or not reg_url.startswith("https://")):
-        raise ProfileError("node_deps.registry_url must be HTTPS.")
-    lockfile_name = "pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json"
-    digest_material = f"{mgr}\0{int(allow_scripts)}\0{pkg}\0{lock}"
-    sha = hashlib.sha256(digest_material.encode("utf-8")).hexdigest()
-    return {
-        "manager": mgr,
-        "package_json": pkg,
-        "lockfile": lock,
-        "lockfile_name": lockfile_name,
-        "allow_lifecycle_scripts": allow_scripts,
-        "registry_url": reg_url,
-        "sha256": sha,
-    }
+    return validate_node_deps_spec(
+        raw.get("manager", ""),
+        raw.get("package_json", ""),
+        raw.get("lockfile", ""),
+        registry_url=raw.get("registry_url"),
+        allow_lifecycle_scripts=bool(raw.get("allow_lifecycle_scripts", False)),
+    )
 
 
 def validate_header(cfg: RunnerConfig, header: object) -> dict:
@@ -461,6 +443,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
         if spec.kind == "node_test":
             job["selectors"] = validate_node_selectors(header.get("selectors"), tuple(dirs))
             job["requirements"], job["overlay_paths"] = "", ()
+            job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
             return job
         if spec.kind == "playwright_spec":
             from remotegear.profile import validate_playwright_spec_selectors, validate_repo_path
@@ -489,6 +472,8 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             req = header.get("requirements")
             job["requirements"] = validate_requirements(req) if req else ""
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
+            if job["requirements"] and job["node_deps"]:
+                raise ProfileError("A single run cannot mount both Python requirements and Node dependencies simultaneously.")
             job["overlay_paths"] = ()
             return job
         if spec.kind in ("repo_task", "sandbox_exec"):
@@ -517,6 +502,8 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             req = header.get("requirements")
             job["requirements"] = validate_requirements(req) if req else ""
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
+            if job["requirements"] and job["node_deps"]:
+                raise ProfileError("A single run cannot mount both Python requirements and Node dependencies simultaneously.")
             job["selectors"] = ()
             job["overlay_paths"] = ()
             return job
@@ -544,11 +531,12 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
                                          "limits": {"files": 200000, "bytes": cfg.work_mib * _MIB}}))
     for name in ("harness.py", "pytest_report.py"):
         _write(run / name, Path(__file__).with_name(name).read_bytes())
-    name = f"gp-run-{job_dir.name[4:]}"
+    eff = _effective_limits(cfg, job)
+    name = f"rg-run-{job_dir.name[4:]}"
     args = _container_args(
         cfg, name, image, test=True, workspace=job_dir.name, mounts=[f"{run}:{INPUT_DIR}:ro", f"{env.path}:{ENV_DIR}:ro"],
-        timeout=job["timeout"] + 60, memory_mib=cfg.memory_mib,
-        tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib}m", f"{WORK_DIR}:rw,nosuid,nodev,exec,size={cfg.work_mib}m"],
+        timeout=job["timeout"] + 60, memory_mib=eff["memory_mib"], cpus=eff["cpus"], pids=eff["pids"],
+        tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={eff['tmp_mib']}m", f"{WORK_DIR}:rw,nosuid,nodev,exec,size={eff['work_mib']}m"],
         env={}, command=[f"{INPUT_DIR}/harness.py", "test"])
     sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
     sys.stderr.flush()
@@ -556,8 +544,8 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
     result["sandbox"] = {
         "engine_exit_code": outcome.returncode, "timed_out": outcome.timed_out, "output_overflow": outcome.overflowed,
         "container_seconds": seconds, "engine_stderr_tail": outcome.stderr_tail.decode("utf-8", "replace")[-1024:],
-        "limits": {"cpus": cfg.cpus, "memory_mib": cfg.memory_mib, "pids": cfg.pids, "network": "none",
-                   "work_tmpfs_mib": cfg.work_mib, "tmp_tmpfs_mib": cfg.tmp_mib, "timeout_seconds": job["timeout"],
+        "limits": {"tier": eff["tier"], "cpus": eff["cpus"], "memory_mib": eff["memory_mib"], "pids": eff["pids"], "network": "none",
+                   "work_tmpfs_mib": eff["work_mib"], "tmp_tmpfs_mib": eff["tmp_mib"], "timeout_seconds": job["timeout"],
                    "user": "65534:65534", "root_filesystem": "read-only", "capabilities": "none"}}
     result["report"] = _parse_report(outcome.stdout)
 
@@ -707,6 +695,9 @@ def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
     _sweep_active(cfg)
     tools = image_tools(cfg, image)
     needed = REGISTRY[job["profile"]].tools
+    if job.get("node_deps") and job["profile"] in {"node-lint", "node-typecheck"}:
+        # When locked node_deps are prepared, eslint/tsc can be supplied from /opt/env/node_modules/.bin.
+        needed = tuple(t for t in needed if t not in {"eslint", "tsc"})
     if not all(tools.get(t) for t in needed):
         raise SetupError("profile_unavailable", f"The runner image lacks the tools profile '{job['profile']}' needs.",
                          {"missing_tools": [t for t in needed if not tools.get(t)]})

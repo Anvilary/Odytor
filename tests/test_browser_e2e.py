@@ -100,7 +100,7 @@ def images(result):
 
 def containers():
     out = subprocess.run(['podman', 'ps', '-a', '--format', '{{.Names}}'], capture_output=True, text=True).stdout.split()
-    return [n for n in out if n.startswith('gp-')]
+    return [n for n in out if n.startswith(('rg-', 'gp-'))]
 
 
 def test_runner_probe_observes_the_browser_profile_from_the_image_contents(stack, runner_root):
@@ -109,7 +109,7 @@ def test_runner_probe_observes_the_browser_profile_from_the_image_contents(stack
     facts = probe['facts']
     assert all(facts['image']['tools'][name] is True for name in ('python', 'node', 'playwright', 'chromium'))
     assert facts['profiles']['browser-playwright']['installed'] is True and facts['profiles']['node-test']['installed'] is True
-    report = data(server, 'odytor_capabilities', repo='owner/repo', probe_runner=True)
+    report = data(server, 'remotegear_capabilities', repo='owner/repo', probe_runner=True)
     profiles = {p['name']: p for p in report['execution_profiles']}
     assert profiles['browser-playwright']['installed_on_runner'] is True and profiles['browser-playwright']['enabled_for_repo'] is True
     assert profiles['python-pytest']['enabled_for_repo'] is False  # the policy did not enable it for this repository
@@ -238,9 +238,9 @@ def test_cancelling_a_browser_run_removes_the_container_and_all_descendants(stac
     submitted = data(server, 'browser_run', workspace_id=w, expected_version=0, mocks=[MOCK], steps=slow, wait_seconds=0)
     run_id = submitted['run_id']
     deadline = time.time() + 180
-    while time.time() < deadline and not any(n.startswith('gp-run-') for n in containers()):
+    while time.time() < deadline and not any(n.startswith(('rg-run-', 'gp-run-')) for n in containers()):
         time.sleep(0.5)
-    assert any(n.startswith('gp-run-') for n in containers()), 'the browser container never started'
+    assert any(n.startswith(('rg-run-', 'gp-run-')) for n in containers()), 'the browser container never started'
     time.sleep(3)  # let Chromium and its helper processes spawn
     assert data(server, 'test_cancel', run_id=run_id)['outcome'] in {'canceling', 'canceled'}
     deadline = time.time() + 60

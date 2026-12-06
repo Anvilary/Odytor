@@ -484,6 +484,16 @@ def _run_node(spec):
                                           "is_dir": os.path.isdir(target)})
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
            "LANG": "C.UTF-8", "NODE_ENV": "test", "CI": "1", "NO_COLOR": "1"}
+    env_nm = "/opt/env/node_modules"
+    if os.path.isdir(env_nm):
+        env["NODE_PATH"] = env_nm
+        env["PATH"] = f"{env_nm}/.bin:" + env["PATH"]
+        work_nm = os.path.join(WORK, "node_modules")
+        if not os.path.exists(work_nm):
+            try:
+                os.symlink(env_nm, work_nm)
+            except OSError:
+                pass
     log, started = _Log(), time.monotonic()
     report["argv"] = spec["argv"]
     _emit_progress(type="phase", phase="executing_tests", message="Executing node tests")
@@ -615,13 +625,16 @@ def _prep_node(spec):
     shutil.copyfile(os.path.join(INPUT, "package.json"), os.path.join(work, "package.json"))
     shutil.copyfile(os.path.join(INPUT, lock_name), os.path.join(work, lock_name))
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG"}}
-    env.update(HOME="/tmp/home", TMPDIR="/tmp", CI="1", npm_config_cache="/tmp/npm-cache",
-               npm_config_update_notifier="false", npm_config_fund="false", npm_config_audit="false")
+    env.update(
+        HOME="/tmp/home", TMPDIR="/tmp", CI="1", npm_config_cache="/tmp/npm-cache",
+        npm_config_userconfig="/dev/null", npm_config_globalconfig="/dev/null",
+        npm_config_update_notifier="false", npm_config_fund="false", npm_config_audit="false",
+    )
     if spec.get("registry_url"):
         env["npm_config_registry"] = spec["registry_url"]
     allow_scripts = bool(spec.get("allow_lifecycle_scripts", False))
     if mgr == "pnpm":
-        argv = ["pnpm", "install", "--frozen-lockfile"]
+        argv = ["pnpm", "install", "--frozen-lockfile", "--store-dir=/tmp/pnpm-store", "--node-linker=hoisted"]
         if not allow_scripts:
             argv.append("--ignore-scripts")
     else:
@@ -639,8 +652,12 @@ def _prep_node(spec):
             if os.path.exists(dst_nm):
                 shutil.rmtree(dst_nm, ignore_errors=True)
             shutil.copytree(src_nm, dst_nm, symlinks=True)
+            # Ensure unprivileged UID 65534 can read/traverse/execute prepared packages and .bin shims
+            subprocess.run(["chmod", "-R", "a+rX", dst_nm], check=False, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif code == 0:
             os.makedirs(dst_nm, exist_ok=True)
+            os.chmod(dst_nm, 0o755)
         node_ver = subprocess.run(["node", "--version"], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
         report["node"] = node_ver.stdout.decode("utf-8", "replace").strip() if node_ver.returncode == 0 else "unknown"

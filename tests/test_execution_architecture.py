@@ -346,3 +346,64 @@ def test_rg503_docs_validate_checks_structure_links_assets_alerts_collapsible_an
     codes = {e["code"] for e in bad["errors"]}
     assert {"invalid_github_alert", "missing_local_asset", "broken_cross_file_anchor",
             "link_escapes_repo", "unclosed_details", "unclosed_summary", "unclosed_code_fence"} <= codes
+
+
+def test_node_deps_security_validation_rejects_malicious_lockfiles_and_urls() -> None:
+    """Regression for audit finding D-1: lockfile/package.json security validation on control plane and runner."""
+    from remotegear.profile import ProfileError, validate_node_deps_spec
+    from remotegear.sandbox import _validate_node_deps_header
+
+    good_pkg = json.dumps({"name": "demo", "version": "1.0.0", "dependencies": {"ms": "2.1.3"}})
+    good_lock = json.dumps({
+        "name": "demo",
+        "lockfileVersion": 3,
+        "packages": {
+            "node_modules/ms": {
+                "version": "2.1.3",
+                "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+            }
+        },
+    })
+    parsed = validate_node_deps_spec("npm", good_pkg, good_lock)
+    assert parsed["manager"] == "npm"
+    # Registry URL must affect cache identity sha256
+    parsed_custom = validate_node_deps_spec(
+        "npm", good_pkg,
+        good_lock.replace("registry.npmjs.org", "npm.example.com"),
+        registry_url="https://npm.example.com",
+    )
+    assert parsed["sha256"] != parsed_custom["sha256"]
+
+    # Rejects local file:, git+, http://, path traversal in package.json
+    for bad_spec in ("file:../escape", "git+https://evil.example/repo.git", "http://registry.npmjs.org/a.tgz", "github:evil/pkg", "link:./local"):
+        bad_pkg = json.dumps({"name": "demo", "dependencies": {"evil": bad_spec}})
+        with pytest.raises(ProfileError):
+            validate_node_deps_spec("npm", bad_pkg, good_lock)
+
+    # Rejects untrusted tarball host, private/metadata IP, embedded credentials, and symlinked packages in package-lock.json
+    for bad_resolved in (
+        "https://evil.attacker.com/ms.tgz",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/ms.tgz",
+        "https://user:secret@registry.npmjs.org/ms.tgz",
+        "http://registry.npmjs.org/ms.tgz",
+    ):
+        bad_lock = json.dumps({"packages": {"node_modules/ms": {"resolved": bad_resolved}}})
+        with pytest.raises(ProfileError):
+            validate_node_deps_spec("npm", good_pkg, bad_lock)
+        with pytest.raises(ProfileError):
+            _validate_node_deps_header({"manager": "npm", "package_json": good_pkg, "lockfile": bad_lock})
+
+    link_lock = json.dumps({"packages": {"node_modules/local": {"link": True}}})
+    with pytest.raises(ProfileError):
+        validate_node_deps_spec("npm", good_pkg, link_lock)
+
+    # Rejects malicious pnpm-lock.yaml URLs and schemes
+    for bad_pnpm in (
+        "packages:\n  evil:\n    resolution: {tarball: https://evil.example/a.tgz}\n",
+        "packages:\n  evil:\n    resolution: {directory: ../../etc}\n",
+        "packages:\n  evil:\n    resolution: {type: git, repo: git+ssh://git@github.com/a/b.git}\n",
+        "packages:\n  evil:\n    resolution: {tarball: http://169.254.169.254/x.tgz}\n",
+    ):
+        with pytest.raises(ProfileError):
+            validate_node_deps_spec("pnpm", good_pkg, bad_pnpm)

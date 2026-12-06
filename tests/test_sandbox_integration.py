@@ -63,7 +63,7 @@ def execute(root, tmp_path, files=None, *, selectors=('tests',), timeout=60, req
 
 def containers():
     out = subprocess.run(['podman', 'ps', '-a', '--format', '{{.Names}}'], capture_output=True, text=True).stdout.split()
-    return [name for name in out if name.startswith('gp-')]
+    return [name for name in out if name.startswith(('rg-', 'gp-'))]
 
 
 def test_passed_failed_skipped_and_per_test_evidence(root, tmp_path):
@@ -292,9 +292,9 @@ def test_sigterm_removes_the_container_and_workspace(root, tmp_path):
         proc.stdin.write(chunk)
     proc.stdin.flush()  # stdin stays open: EOF now means the client is gone
     deadline = time.time() + 60
-    while time.time() < deadline and not any(n.startswith('gp-run-') for n in containers()):
+    while time.time() < deadline and not any(n.startswith(('rg-run-', 'gp-run-')) for n in containers()):
         time.sleep(0.2)
-    assert any(n.startswith('gp-run-') for n in containers())
+    assert any(n.startswith(('rg-run-', 'gp-run-')) for n in containers())
     proc.terminate()
     assert proc.wait(30) == 143
     assert containers() == [] and not list((root / 'jobs').iterdir())
@@ -312,9 +312,9 @@ def _start_sleeper(root, tmp_path, run_id=None):
         proc.stdin.write(chunk)
     proc.stdin.flush()
     deadline = time.time() + 60
-    while time.time() < deadline and not any(n.startswith('gp-run-') for n in containers()):
+    while time.time() < deadline and not any(n.startswith(('rg-run-', 'gp-run-')) for n in containers()):
         time.sleep(0.2)
-    assert any(n.startswith('gp-run-') for n in containers())
+    assert any(n.startswith(('rg-run-', 'gp-run-')) for n in containers())
     return proc, env
 
 
@@ -329,7 +329,7 @@ def test_sigkilled_runner_orphan_is_reaped_by_housekeeping_and_never_by_a_live_j
     proc, env = _start_sleeper(root, tmp_path)
     proc.kill()  # nothing can clean up after SIGKILL
     proc.wait()
-    assert any(n.startswith('gp-run-') for n in containers())  # the documented residual: it lives until its hard timeout
+    assert any(n.startswith(('rg-run-', 'gp-run-')) for n in containers())  # the documented residual: it lives until its hard timeout
     done = subprocess.run([sys.executable, '-m', 'remotegear.sandbox', 'gc'], env=env, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout)['orphan_containers_removed']
@@ -342,7 +342,7 @@ def test_gc_leaves_a_live_jobs_container_alone(root, tmp_path):
     try:
         done = subprocess.run([sys.executable, '-m', 'remotegear.sandbox', 'gc'], env=env, capture_output=True, text=True, timeout=120)
         assert json.loads(done.stdout)['orphan_containers_removed'] == []
-        assert any(n.startswith('gp-run-') for n in containers())
+        assert any(n.startswith(('rg-run-', 'gp-run-')) for n in containers())
     finally:
         proc.terminate()
         proc.wait(30)
@@ -365,7 +365,7 @@ def test_duplicate_job_id_is_rejected_without_touching_the_first(root, tmp_path)
         out = json.loads(second.stdout.read())
         second.stdin.close()
         assert out['setup_error']['stage'] == 'duplicate'
-        assert any(n.startswith('gp-run-') for n in containers())
+        assert any(n.startswith(('rg-run-', 'gp-run-')) for n in containers())
     finally:
         first.terminate()
         first.wait(30)
@@ -474,7 +474,7 @@ def test_concurrent_jobs_from_independent_clients_run_one_at_a_time(tmp_path_fac
 
     def watch():
         while not stop.is_set():
-            peak[0] = max(peak[0], len([n for n in containers() if n.startswith('gp-run-')]))
+            peak[0] = max(peak[0], len([n for n in containers() if n.startswith(('rg-run-', 'gp-run-'))]))
             time.sleep(0.2)
     threading.Thread(target=watch, daemon=True).start()
 
@@ -506,7 +506,7 @@ def test_full_queue_is_refused_not_run_and_never_green(tmp_path_factory, tmp_pat
     holder = threading.Thread(target=lambda: execute(root, sub, SLOW, env=env))
     holder.start()
     deadline = time.time() + 60
-    while time.time() < deadline and not any(n.startswith('gp-run-') for n in containers()):
+    while time.time() < deadline and not any(n.startswith(('rg-run-', 'gp-run-')) for n in containers()):
         time.sleep(0.2)
     other = tmp_path / 'other'
     other.mkdir()
