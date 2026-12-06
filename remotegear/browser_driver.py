@@ -29,7 +29,7 @@ try:  # inside the container the modules sit beside this file; on the host they 
     import browser_spec
     import harness
 except ImportError:  # pragma: no cover - exercised by the host-side unit tests
-    from odytor import browser_spec, harness
+    from remotegear import browser_spec, harness
 
 _SAFE_NAME_CHARS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,255}$")
 _EXT_BY_MIME: dict[str, str] = {

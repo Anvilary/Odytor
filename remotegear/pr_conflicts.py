@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from odytor.diagnostics import safe_payload
-from odytor.errors import RevisionMismatchError, ValidationError
-from odytor.git_workspace import GitWorkspace, pr_context, verify_context
-from odytor.github import GitHubClient, validate_sha
+from remotegear.diagnostics import safe_payload
+from remotegear.errors import RevisionMismatchError, ValidationError
+from remotegear.git_workspace import GitWorkspace, pr_context, verify_context
+from remotegear.github import GitHubClient, validate_sha
 
 
 def inspect_merge(work: GitWorkspace, base: str, head: str, *, max_paths: int = 100) -> dict[str, Any]:

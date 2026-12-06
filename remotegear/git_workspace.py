@@ -13,9 +13,9 @@ import tempfile
 from typing import Any
 from urllib.parse import urlsplit
 
-from odytor.diagnostics import safe_text
-from odytor.errors import GitOperationError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.github import FORK_WRITE_OPERATIONS, ForkWriteGrant, GitHubClient, validate_repo, validate_sha
+from remotegear.diagnostics import safe_text
+from remotegear.errors import GitOperationError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.github import FORK_WRITE_OPERATIONS, ForkWriteGrant, GitHubClient, validate_repo, validate_sha
 
 
 def validate_ref(ref: str) -> str:
@@ -129,7 +129,7 @@ class GitWorkspace:
         self.path: Path | None = None
 
     def __enter__(self) -> GitWorkspace:
-        self.root = Path(tempfile.mkdtemp(prefix='odytor-'))
+        self.root = Path(tempfile.mkdtemp(prefix='remotegear-'))
         self.path = self.root / 'repo'
         self.path.mkdir()
         try:
@@ -150,8 +150,8 @@ class GitWorkspace:
         env.update(HOME=str(self.root), XDG_CONFIG_HOME=str(self.root),
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_LITERAL_PATHSPECS='1',
                    GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='/bin/false', GIT_ATTR_NOSYSTEM='1',
-                   GIT_AUTHOR_NAME='Odytor', GIT_AUTHOR_EMAIL='noreply@odytor.invalid',
-                   GIT_COMMITTER_NAME='Odytor', GIT_COMMITTER_EMAIL='noreply@odytor.invalid')
+                   GIT_AUTHOR_NAME='RemoteGear', GIT_AUTHOR_EMAIL='noreply@remotegear.invalid',
+                   GIT_COMMITTER_NAME='RemoteGear', GIT_COMMITTER_EMAIL='noreply@remotegear.invalid')
         if self.identity:
             name, email = self.identity
             env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
@@ -234,8 +234,8 @@ class GitWorkspace:
             raise ValidationError("Invalid internal fetch label.")
         options = ['--depth', str(depth)] if depth else []
         self.git('fetch', '--quiet', '--no-tags', *options, '--', self.url(repo),
-                 f'refs/heads/{ref}:refs/odytor/{label}', network=True, credential_repo=repo)
-        return self.git('rev-parse', f'refs/odytor/{label}').decode().strip()
+                 f'refs/heads/{ref}:refs/remotegear/{label}', network=True, credential_repo=repo)
+        return self.git('rev-parse', f'refs/remotegear/{label}').decode().strip()
 
     def verify_fetched_revision(self, label: str, expected: str, actual: str,
                                 *, allow_base_ancestor: bool = False) -> str:

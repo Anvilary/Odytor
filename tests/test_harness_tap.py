@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from odytor import harness
+from remotegear import harness
 
 SUMMARY = "1..{n}\n# tests {tests}\n# suites {suites}\n# pass {passed}\n# fail {fail}\n# cancelled 0\n# skipped {skipped}\n# todo 0\n"
 

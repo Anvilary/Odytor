@@ -28,15 +28,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from odytor.browser import submit_browser_run, wait_for_run
-from odytor.errors import GitPlusError, SecurityError, ValidationError
-from odytor.github import GitHubClient
-from odytor.git_workspace import pr_context
-from odytor.jobs import JobService, new_run_id
-from odytor.profile import PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY, ProfileError, RepoPolicy
-from odytor.publish import PlanStore, plan_publication
-from odytor.run_tests import cancel_test_run, submit_workspace_run, workspace_playwright_selectors
-from odytor.workspace import open_workspace
+from remotegear.browser import submit_browser_run, wait_for_run
+from remotegear.errors import GitPlusError, SecurityError, ValidationError
+from remotegear.github import GitHubClient
+from remotegear.git_workspace import pr_context
+from remotegear.jobs import JobService, new_run_id
+from remotegear.profile import PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY, ProfileError, RepoPolicy
+from remotegear.publish import PlanStore, plan_publication
+from remotegear.run_tests import cancel_test_run, submit_workspace_run, workspace_playwright_selectors
+from remotegear.workspace import open_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -352,7 +352,7 @@ class CampaignStore:
                     self._close_out(record, workspaces, "canceled" if was_cancel else "setup_error",
                                     {"kind": "canceled" if was_cancel else "service_restarted",
                                      "message": "Campaign canceled by caller." if was_cancel else
-                                     "Odytor restarted before this campaign finished. The runner reclaims disconnected execution. "
+                                     "RemoteGear restarted before this campaign finished. The runner reclaims disconnected execution. "
                                      "Use a new idempotency_key to run it again."})
                     record.updated_at = now
                     self._write(record)

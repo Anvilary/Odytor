@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import pytest
 
-from odytor.auth import create_auth, github_client
-from odytor.config import (
+from remotegear.auth import create_auth, github_client
+from remotegear.config import (
     Settings,
     parse_allowed_repositories,
     validate_allowed_repository_pattern,
 )
-from odytor.errors import SecurityError, ValidationError
+from remotegear.errors import SecurityError, ValidationError
 
 
 def test_parse_allowed_repositories_semantics():
@@ -149,7 +149,7 @@ def test_pat_routing_with_owner_wildcard():
         created.append(kwargs)
         return MagicMock()
 
-    with modules_patch, patch("odytor.auth.GitHubClient", side_effect=capture):
+    with modules_patch, patch("remotegear.auth.GitHubClient", side_effect=capture):
         # maintainer repo matches maintainer/* -> PAT serves it
         with github_client(settings, remote=True, repo="maintainer/smoke-test"):
             pass

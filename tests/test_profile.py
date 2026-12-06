@@ -1,7 +1,7 @@
 """Selector, requirement and policy validation for the maintainer-defined pytest profile."""
 import pytest
 
-from odytor.profile import (ProfileError, build_argv, load_policies, selector_matches, validate_requirements,
+from remotegear.profile import (ProfileError, build_argv, load_policies, selector_matches, validate_requirements,
                               validate_selector, validate_selectors)
 
 DIRS = ('tests', 'backend/tests')
@@ -97,7 +97,7 @@ def test_policy_file(tmp_path):
 
 def test_the_shipped_example_policy_is_valid_hash_complete_and_pins_pytest():
     from pathlib import Path
-    from odytor.profile import load_policies
+    from remotegear.profile import load_policies
     policy = load_policies(Path(__file__).resolve().parents[1] / 'deploy' / 'policies' / 'policy.toml')['example-org/webapp']
     lines = [line for line in policy.requirements.splitlines() if line]
     assert len(lines) >= 5 and all('==' in line and '--hash=sha256:' in line for line in lines)
@@ -105,7 +105,7 @@ def test_the_shipped_example_policy_is_valid_hash_complete_and_pins_pytest():
 
 
 def test_node_argv_expands_directories_to_globs_and_keeps_files_literal():
-    from odytor.profile import build_node_argv, validate_node_selectors
+    from remotegear.profile import build_node_argv, validate_node_selectors
     argv = build_node_argv(('tests/unit/a.test.mjs', 'tests/web'))
     assert argv[:3] == ['node', '--test', '--test-reporter=tap'] and argv[3] == 'tests/unit/a.test.mjs'
     assert argv[4:] == ['tests/web/**/*.test.mjs', 'tests/web/**/*.test.js', 'tests/web/**/*.test.cjs']
@@ -118,7 +118,7 @@ def test_node_argv_expands_directories_to_globs_and_keeps_files_literal():
 
 
 def test_multilanguage_profile_argv_generation():
-    from odytor.profile import (
+    from remotegear.profile import (
         build_profile_argv, validate_path_selectors,
         PYTHON_LINT_PROFILE, PYTHON_TYPECHECK_PROFILE, PYTHON_BUILD_PROFILE,
         NODE_LINT_PROFILE, NODE_TYPECHECK_PROFILE, NODE_BUILD_PROFILE,
@@ -141,7 +141,7 @@ def test_multilanguage_profile_argv_generation():
 
 def test_template_inheritance_in_load_policies():
     from pathlib import Path
-    from odytor.profile import load_policies
+    from remotegear.profile import load_policies
     policies = load_policies(Path(__file__).resolve().parents[1] / 'deploy' / 'policies' / 'policy.toml')
     smoke_policy = policies['example-org/polyglot-service']
     assert 'python-pytest' in smoke_policy.profiles
@@ -153,7 +153,7 @@ def test_template_inheritance_in_load_policies():
 
 def test_load_policies_publish_exemptions():
     from pathlib import Path
-    from odytor.profile import load_policies
+    from remotegear.profile import load_policies
     policies = load_policies(Path(__file__).resolve().parents[1] / 'deploy' / 'policies' / 'policy.toml')
     webapp_policy = policies['example-org/webapp']
     assert 'publish' in webapp_policy.extra
@@ -163,7 +163,7 @@ def test_load_policies_publish_exemptions():
 
 
 def test_playwright_spec_selector_validation():
-    from odytor.profile import (
+    from remotegear.profile import (
         ProfileError, validate_playwright_spec_selector, validate_playwright_spec_selectors,
     )
     allowed = ("tests/e2e/notes-qa/notes-qa-regressions.spec.mjs", "tests/e2e/notes-qa/notes-edge-cases.spec.mjs")
@@ -230,7 +230,7 @@ def test_playwright_spec_selector_validation():
 
 def test_load_policies_playwright_spec():
     from pathlib import Path
-    from odytor.profile import PLAYWRIGHT_SPEC_PROFILE, load_policies
+    from remotegear.profile import PLAYWRIGHT_SPEC_PROFILE, load_policies
     policies = load_policies(Path(__file__).resolve().parents[1] / 'deploy' / 'policies' / 'policy.toml')
     webapp_policy = policies['example-org/webapp']
     assert PLAYWRIGHT_SPEC_PROFILE in webapp_policy.profiles

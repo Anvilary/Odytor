@@ -19,13 +19,13 @@ from unittest import mock
 
 import pytest
 
-from odytor.jobs import QueuedJob, classify, make_subprocess_runner, new_run_id
-from odytor.profile import REGISTRY, requirements_digest, validate_requirements
+from remotegear.jobs import QueuedJob, classify, make_subprocess_runner, new_run_id
+from remotegear.profile import REGISTRY, requirements_digest, validate_requirements
 
-IMAGE = os.environ.get('ODYTOR_TEST_RUNNER_IMAGE')
+IMAGE = os.environ.get('REMOTEGEAR_TEST_RUNNER_IMAGE') or os.environ.get('ODYTOR_TEST_RUNNER_IMAGE')
 pytestmark = pytest.mark.skipif(not (shutil.which('podman') and IMAGE),
-                                reason='needs podman and ODYTOR_TEST_RUNNER_IMAGE (a pinned local image)')
-PYTEST_PIN = os.environ.get('ODYTOR_TEST_PYTEST_PIN', 'pytest==8.3.5')
+                                reason='needs podman and REMOTEGEAR_TEST_RUNNER_IMAGE (a pinned local image)')
+PYTEST_PIN = os.environ.get('REMOTEGEAR_TEST_PYTEST_PIN') or os.environ.get('ODYTOR_TEST_PYTEST_PIN', 'pytest==8.3.5')
 REQ = validate_requirements(PYTEST_PIN + '\n')
 SPEC = requirements_digest(REQ)
 
@@ -57,7 +57,7 @@ def execute(root, tmp_path, files=None, *, selectors=('tests',), timeout=60, req
     overrides = {'ODYTOR_RUNNER_IMAGE': IMAGE, 'ODYTOR_RUNNER_ROOT': str(root), 'ODYTOR_RUNNER_MAX_TIMEOUT': '600',
                  **(env or {})}
     with mock.patch.dict(os.environ, overrides):
-        payload = make_subprocess_runner((sys.executable, '-m', 'odytor.sandbox'))(QueuedJob(run_id, spool, header, timeout), threading.Event())
+        payload = make_subprocess_runner((sys.executable, '-m', 'remotegear.sandbox'))(QueuedJob(run_id, spool, header, timeout), threading.Event())
     return payload, classify(payload, selectors, requirements_digest(requirements), tuple(overlay_paths))
 
 
@@ -281,13 +281,13 @@ def test_jobs_cannot_contaminate_each_other_or_the_environment(root, tmp_path):
 
 
 def test_sigterm_removes_the_container_and_workspace(root, tmp_path):
-    from odytor.jobs import _frame
+    from remotegear.jobs import _frame
     run_id = new_run_id()
     (tmp_path / 'source.tar').write_bytes(make_tar({'tests/test_a.py': 'import time\ndef test_a(): time.sleep(100)\n'}))
     header = {'schema': 1, 'job_id': run_id, 'repo': 'owner/repo', 'profile': 'python-pytest', 'profile_version': '1',
               'test_dirs': ['tests'], 'selectors': ['tests'], 'requirements': REQ, 'timeout_seconds': 100}
     env = {**os.environ, 'ODYTOR_RUNNER_IMAGE': IMAGE, 'ODYTOR_RUNNER_ROOT': str(root)}
-    proc = subprocess.Popen([sys.executable, '-m', 'odytor.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    proc = subprocess.Popen([sys.executable, '-m', 'remotegear.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
     for chunk in _frame(header, tmp_path / 'source.tar'):
         proc.stdin.write(chunk)
     proc.stdin.flush()  # stdin stays open: EOF now means the client is gone
@@ -301,13 +301,13 @@ def test_sigterm_removes_the_container_and_workspace(root, tmp_path):
 
 
 def _start_sleeper(root, tmp_path, run_id=None):
-    from odytor.jobs import _frame
+    from remotegear.jobs import _frame
     run_id = run_id or new_run_id()
     (tmp_path / 'source.tar').write_bytes(make_tar({'tests/test_a.py': 'import time\ndef test_a(): time.sleep(100)\n'}))
     header = {'schema': 1, 'job_id': run_id, 'repo': 'owner/repo', 'profile': 'python-pytest', 'profile_version': '1',
               'test_dirs': ['tests'], 'selectors': ['tests'], 'requirements': REQ, 'timeout_seconds': 100}
     env = {**os.environ, 'ODYTOR_RUNNER_IMAGE': IMAGE, 'ODYTOR_RUNNER_ROOT': str(root)}
-    proc = subprocess.Popen([sys.executable, '-m', 'odytor.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    proc = subprocess.Popen([sys.executable, '-m', 'remotegear.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
     for chunk in _frame(header, tmp_path / 'source.tar'):
         proc.stdin.write(chunk)
     proc.stdin.flush()
@@ -330,7 +330,7 @@ def test_sigkilled_runner_orphan_is_reaped_by_housekeeping_and_never_by_a_live_j
     proc.kill()  # nothing can clean up after SIGKILL
     proc.wait()
     assert any(n.startswith('gp-run-') for n in containers())  # the documented residual: it lives until its hard timeout
-    done = subprocess.run([sys.executable, '-m', 'odytor.sandbox', 'gc'], env=env, capture_output=True, text=True, timeout=120)
+    done = subprocess.run([sys.executable, '-m', 'remotegear.sandbox', 'gc'], env=env, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout)['orphan_containers_removed']
     assert containers() == []
@@ -340,7 +340,7 @@ def test_sigkilled_runner_orphan_is_reaped_by_housekeeping_and_never_by_a_live_j
 def test_gc_leaves_a_live_jobs_container_alone(root, tmp_path):
     proc, env = _start_sleeper(root, tmp_path)
     try:
-        done = subprocess.run([sys.executable, '-m', 'odytor.sandbox', 'gc'], env=env, capture_output=True, text=True, timeout=120)
+        done = subprocess.run([sys.executable, '-m', 'remotegear.sandbox', 'gc'], env=env, capture_output=True, text=True, timeout=120)
         assert json.loads(done.stdout)['orphan_containers_removed'] == []
         assert any(n.startswith('gp-run-') for n in containers())
     finally:
@@ -353,12 +353,12 @@ def test_duplicate_job_id_is_rejected_without_touching_the_first(root, tmp_path)
     run_id = new_run_id()
     first, env = _start_sleeper(root, tmp_path, run_id)
     try:
-        from odytor.jobs import _frame
+        from remotegear.jobs import _frame
         (tmp_path / 'dup').mkdir()
         (tmp_path / 'dup' / 'source.tar').write_bytes(make_tar({'tests/test_a.py': 'def test_a(): pass\n'}))
         header = {'schema': 1, 'job_id': run_id, 'repo': 'owner/repo', 'profile': 'python-pytest', 'profile_version': '1',
                   'test_dirs': ['tests'], 'selectors': ['tests'], 'requirements': REQ, 'timeout_seconds': 60}
-        second = subprocess.Popen([sys.executable, '-m', 'odytor.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        second = subprocess.Popen([sys.executable, '-m', 'remotegear.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         for chunk in _frame(header, tmp_path / 'dup' / 'source.tar'):
             second.stdin.write(chunk)
         second.stdin.flush()
@@ -374,7 +374,7 @@ def test_duplicate_job_id_is_rejected_without_touching_the_first(root, tmp_path)
 
 def test_stalled_client_is_cut_off_by_the_frame_deadline(root, tmp_path):
     env = {**os.environ, 'ODYTOR_RUNNER_IMAGE': IMAGE, 'ODYTOR_RUNNER_ROOT': str(root), 'ODYTOR_RUNNER_FRAME_TIMEOUT': '10'}
-    proc = subprocess.Popen([sys.executable, '-m', 'odytor.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    proc = subprocess.Popen([sys.executable, '-m', 'remotegear.sandbox'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
     proc.stdin.write((100).to_bytes(4, 'big') + b'{')  # a header that never completes
     proc.stdin.flush()
     started = time.time()
@@ -517,11 +517,11 @@ def test_full_queue_is_refused_not_run_and_never_green(tmp_path_factory, tmp_pat
 
 def test_real_runner_probe_observes_engine_image_and_limits(root):
     """The probe frame reaches the real runner and reports observed facts without starting a job."""
-    from odytor.config import RunSettings
-    from odytor.jobs import JobService
+    from remotegear.config import RunSettings
+    from remotegear.jobs import JobService
     overrides = {'ODYTOR_RUNNER_IMAGE': IMAGE, 'ODYTOR_RUNNER_ROOT': str(root)}
     with mock.patch.dict(os.environ, overrides):
-        cfg = RunSettings(runner_command=(sys.executable, '-m', 'odytor.sandbox'), policies_path='x', data_dir=str(root / 'svc'))
+        cfg = RunSettings(runner_command=(sys.executable, '-m', 'remotegear.sandbox'), policies_path='x', data_dir=str(root / 'svc'))
         probe = JobService(cfg).probe_runner()
     facts = probe['facts']
     # The state must follow the observed facts: a host that does not delegate cpu/memory/pids cgroup

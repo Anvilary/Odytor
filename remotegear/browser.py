@@ -17,12 +17,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from odytor import browser_spec
-from odytor.config import RunSettings
-from odytor.errors import SecurityError, ValidationError
-from odytor.github import validate_repo
-from odytor.jobs import TERMINAL, JobService, QueuedJob, new_run_id
-from odytor.profile import BROWSER_PROFILE, PROFILES, RepoPolicy
+from remotegear import browser_spec
+from remotegear.config import RunSettings
+from remotegear.errors import SecurityError, ValidationError
+from remotegear.github import validate_repo
+from remotegear.jobs import TERMINAL, JobService, QueuedJob, new_run_id
+from remotegear.profile import BROWSER_PROFILE, PROFILES, RepoPolicy
 
 import re
 
@@ -166,7 +166,7 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
                        timezone: str | None = None, color_scheme: str | None = None, trace: bool | None = None,
                        video: bool | None = None, app_profile: str | None = None, admitted_campaign: bool = False) -> dict[str, Any]:
     """Queue a browser run on the exact current tree of a workspace, continuing a session when one is named."""
-    from odytor.run_tests import public_view  # local import: run_tests owns the shared result view
+    from remotegear.run_tests import public_view  # local import: run_tests owns the shared result view
 
     validate_repo(repo)
     policy = policies.get(repo.strip().casefold())

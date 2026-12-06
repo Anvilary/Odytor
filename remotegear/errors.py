@@ -1,12 +1,12 @@
-"""Error definitions for Odytor."""
+"""Error definitions for RemoteGear."""
 
 from __future__ import annotations
 
 from typing import Any
 
 
-class GitPlusError(Exception):
-    """Base exception for all Odytor errors."""
+class RemoteGearError(Exception):
+    """Base exception for all RemoteGear errors."""
 
     def __init__(self, message: str, diagnostic: dict[str, Any] | None = None) -> None:
         super().__init__(message)
@@ -23,7 +23,11 @@ class GitPlusError(Exception):
         return result
 
 
-class APIError(GitPlusError):
+# Compatibility alias for existing callers and tests.
+GitPlusError = RemoteGearError
+
+
+class APIError(RemoteGearError):
     """Raised when GitHub REST or GraphQL API encounters an error."""
 
     def __init__(
@@ -39,7 +43,7 @@ class APIError(GitPlusError):
         self.status_code = status_code
 
 
-class RevisionMismatchError(GitPlusError):
+class RevisionMismatchError(RemoteGearError):
     """Raised when expected_head does not match the actual PR head SHA."""
 
     def __init__(
@@ -63,13 +67,13 @@ class RevisionMismatchError(GitPlusError):
         self.actual = actual
 
 
-class ValidationError(GitPlusError):
+class ValidationError(RemoteGearError):
     """Raised on invalid input parameters, malformed diffs, or invalid SHAs."""
 
 
-class SecurityError(GitPlusError):
+class SecurityError(RemoteGearError):
     """Raised when an operation violates security boundaries."""
 
 
-class GitOperationError(GitPlusError):
+class GitOperationError(RemoteGearError):
     """Raised when an isolated local git operation fails."""

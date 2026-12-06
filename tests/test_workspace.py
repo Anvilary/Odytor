@@ -6,9 +6,9 @@ import threading
 
 import pytest
 
-from odytor.config import WorkspaceSettings
-from odytor.errors import RevisionMismatchError, SecurityError, ValidationError
-from odytor.workspace import VersionConflictError, WorkspaceService, open_workspace
+from remotegear.config import WorkspaceSettings
+from remotegear.errors import RevisionMismatchError, SecurityError, ValidationError
+from remotegear.workspace import VersionConflictError, WorkspaceService, open_workspace
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
 OWNER = 'alice'

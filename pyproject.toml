@@ -3,13 +3,13 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "odytor"
+name = "remotegear"
 dynamic = ["version"]
-description = "Odytor: GitHub operations, optimized for AI agents. A lightweight MCP companion for pull request investigation, CI diagnosis, conflict inspection, precise fixes and isolated test execution."
+description = "RemoteGear: Remote engineering infrastructure for AI agents. Develop, debug, build, test and validate software in isolated remote environments."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE"]
 classifiers = [
-    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -22,23 +22,30 @@ dependencies = [
     "requests>=2.31.0",
 ]
 
+[project.urls]
+Homepage = "https://anvilary.tools/remotegear"
+Repository = "https://github.com/Anvilary/RemoteGear"
+Issues = "https://github.com/Anvilary/RemoteGear/issues"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
 ]
 
 [project.scripts]
-odytor = "odytor.cli:main"
-odytor-runner = "odytor.sandbox:main"
-# Compatibility aliases retained in 0.1.0 for existing installations and the runner host's forced command.
-git-plus = "odytor.cli:main"
-git-plus-runner = "odytor.sandbox:main"
+remotegear = "remotegear.cli:main"
+remotegear-runner = "remotegear.sandbox:main"
+# Compatibility aliases retained in 0.1.0 for existing OdyTor and Git Plus installations and runner forced commands.
+odytor = "remotegear.cli:main"
+odytor-runner = "remotegear.sandbox:main"
+git-plus = "remotegear.cli:main"
+git-plus-runner = "remotegear.sandbox:main"
 
 [tool.setuptools.dynamic]
-version = { attr = "odytor.__version__" }
+version = { attr = "remotegear.__version__" }
 
 [tool.setuptools.packages.find]
-include = ["odytor*"]
+include = ["remotegear*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

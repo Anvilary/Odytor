@@ -2,7 +2,7 @@ name: git-plus   # legacy Compose project name: renaming it would create new, em
 
 services:
   git-plus:
-    image: odytor:@COMMIT@
+    image: remotegear:@COMMIT@
     container_name: git-plus            # legacy name: the Nginx upstream and the tunnel address the app by it
     restart: unless-stopped
     user: "10001:10001"
@@ -10,21 +10,21 @@ services:
     env_file:
       - .env
     environment:
-      ODYTOR_TEST_RUNNER_COMMAND: >-
-        ["ssh","-F","/dev/null","-T","-i","/etc/odytor/runner/runner_key","-o","IdentitiesOnly=yes","-o","BatchMode=yes",
-        "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/etc/odytor/runner/known_hosts","-o","ConnectTimeout=10",
+      REMOTEGEAR_TEST_RUNNER_COMMAND: >-
+        ["ssh","-F","/dev/null","-T","-i","/etc/remotegear/runner/runner_key","-o","IdentitiesOnly=yes","-o","BatchMode=yes",
+        "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/etc/remotegear/runner/known_hosts","-o","ConnectTimeout=10",
         "-o","ServerAliveInterval=15","-o","ServerAliveCountMax=3","-o","ClearAllForwardings=yes","-o","ForwardAgent=no",
         "-p","2222","gp-runner@git-plus-runner-vm"]
-      ODYTOR_TEST_POLICIES: /etc/odytor/policies/policy.toml
-      ODYTOR_TEST_DATA_DIR: /home/git-plus/test-data
+      REMOTEGEAR_TEST_POLICIES: /etc/remotegear/policies/policy.toml
+      REMOTEGEAR_TEST_DATA_DIR: /home/git-plus/test-data
     networks:
       - edge
       - runner
     volumes:
       - git_plus_data:/home/git-plus/data
       - git_plus_test_data:/home/git-plus/test-data
-      - ./runner-ssh:/etc/odytor/runner:ro
-      - ./policies:/etc/odytor/policies:ro
+      - ./runner-ssh:/etc/remotegear/runner:ro
+      - ./policies:/etc/remotegear/policies:ro
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m
     security_opt:
@@ -32,7 +32,7 @@ services:
     cap_drop:
       - ALL
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-H", "Host: odytor.example.com", "http://127.0.0.1:8000/.well-known/oauth-authorization-server"]
+      test: ["CMD", "curl", "-fsS", "-H", "Host: remotegear.example.com", "http://127.0.0.1:8000/.well-known/oauth-authorization-server"]
       interval: 30s
       timeout: 5s
       retries: 3

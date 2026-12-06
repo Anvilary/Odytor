@@ -3,10 +3,10 @@ import subprocess
 
 import pytest
 
-from odytor.errors import SecurityError, ValidationError
-from odytor.git_workspace import GitWorkspace
-from odytor.overlay import apply_overlay, validate_overlay
-from odytor.quick_fix import validate_patch
+from remotegear.errors import SecurityError, ValidationError
+from remotegear.git_workspace import GitWorkspace
+from remotegear.overlay import apply_overlay, validate_overlay
+from remotegear.quick_fix import validate_patch
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 from test_run_tests import stack, submit, tar_files, REPO  # noqa: F401  (fixtures)
 from test_jobs import wait_for

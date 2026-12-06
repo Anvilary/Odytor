@@ -19,7 +19,8 @@ import tarfile
 import threading
 import time
 
-MARK = "ODYTOR_HARNESS_RESULT:"
+MARK = "REMOTEGEAR_HARNESS_RESULT:"
+PROGRESS_PREFIX = "REMOTEGEAR_PROGRESS:"
 WORK, ENV_SITE, INPUT = "/work", "/opt/env/site", "/in"
 EVENTS = "/tmp/gp/events.jsonl"
 MAX_EVENT_BYTES = 8 * 1024 * 1024
@@ -27,11 +28,11 @@ MAX_TESTS = 200
 MAX_TEXT = 200
 LOG_HEAD, LOG_TAIL = 4096, 8192
 
-_ODYTOR_REPORTER_JS = """class OdyTorReporter {
+_REMOTEGEAR_REPORTER_JS = """class RemoteGearReporter {
   onBegin(config, suite) {
     try {
       const total = suite.allTests().length;
-      process.stderr.write('\\nODYTOR_PROGRESS:' + JSON.stringify({
+      process.stderr.write('\\nREMOTEGEAR_PROGRESS:' + JSON.stringify({
         type: 'collection',
         phase: 'executing_tests',
         total: total
@@ -41,7 +42,7 @@ _ODYTOR_REPORTER_JS = """class OdyTorReporter {
   onTestBegin(test) {
     try {
       const fullTitle = typeof test.titlePath === 'function' ? test.titlePath().join(' > ') : (test.title || '');
-      process.stderr.write('\\nODYTOR_PROGRESS:' + JSON.stringify({
+      process.stderr.write('\\nREMOTEGEAR_PROGRESS:' + JSON.stringify({
         type: 'test_start',
         phase: 'executing_tests',
         id: fullTitle,
@@ -53,7 +54,7 @@ _ODYTOR_REPORTER_JS = """class OdyTorReporter {
   onTestEnd(test, result) {
     try {
       const fullTitle = typeof test.titlePath === 'function' ? test.titlePath().join(' > ') : (test.title || '');
-      process.stderr.write('\\nODYTOR_PROGRESS:' + JSON.stringify({
+      process.stderr.write('\\nREMOTEGEAR_PROGRESS:' + JSON.stringify({
         type: 'test_end',
         phase: 'executing_tests',
         id: fullTitle,
@@ -66,7 +67,7 @@ _ODYTOR_REPORTER_JS = """class OdyTorReporter {
   }
   onEnd(result) {
     try {
-      process.stderr.write('\\nODYTOR_PROGRESS:' + JSON.stringify({
+      process.stderr.write('\\nREMOTEGEAR_PROGRESS:' + JSON.stringify({
         type: 'phase',
         phase: 'finalizing',
         status: result.status
@@ -74,14 +75,14 @@ _ODYTOR_REPORTER_JS = """class OdyTorReporter {
     } catch (e) {}
   }
 }
-module.exports = OdyTorReporter;
+module.exports = RemoteGearReporter;
 """
 
 
 def _emit_progress(**event):
     try:
         event.setdefault("ts", round(time.time(), 3))
-        sys.stderr.write("ODYTOR_PROGRESS:" + json.dumps(event) + "\n")
+        sys.stderr.write(PROGRESS_PREFIX + json.dumps(event) + "\n")
         sys.stderr.flush()
     except Exception:
         pass
@@ -271,10 +272,10 @@ class _Log:
 
 
 class _ProgressTap:
-    """Child output filter: forwards the ODYTOR_PROGRESS lines a child writes into its merged output as live events and
+    """Child output filter: forwards progress lines a child writes into its merged output as live events and
     passes everything else to the log. Without it those lines only ever reached the final log."""
 
-    PREFIX = b"ODYTOR_PROGRESS:"
+    PREFIXES = (b"REMOTEGEAR_PROGRESS:", b"ODYTOR_PROGRESS:")
 
     def __init__(self, log):
         self.log, self.buf = log, bytearray()
@@ -293,13 +294,14 @@ class _ProgressTap:
             self.buf.clear()
 
     def _line(self, line):
-        if not line.startswith(self.PREFIX):
+        matched = next((p for p in self.PREFIXES if line.startswith(p)), None)
+        if matched is None:
             self.log.feed(line)
             return
         if len(line) > 16384:
             return
         try:
-            event = json.loads(line[len(self.PREFIX):])
+            event = json.loads(line[len(matched):])
             if isinstance(event, dict):
                 _emit_progress(**{k: v for k, v in event.items() if isinstance(k, str)})
         except (ValueError, TypeError):
@@ -337,7 +339,8 @@ def _run_tests(spec):
         return report
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
            "LANG": "C.UTF-8", "PYTHONPATH": f"{ENV_SITE}:{INPUT}", "PYTHONDONTWRITEBYTECODE": "1",
-           "PYTHONUNBUFFERED": "1", "ODYTOR_EVENTS": EVENTS, "ODYTOR_STREAM_EVENTS": "1"}
+           "PYTHONUNBUFFERED": "1", "REMOTEGEAR_EVENTS": EVENTS, "REMOTEGEAR_STREAM_EVENTS": "1",
+           "ODYTOR_EVENTS": EVENTS, "ODYTOR_STREAM_EVENTS": "1"}
     log, started = _Log(), time.monotonic()
     report["argv"] = spec["argv"]
     _emit_progress(type="phase", phase="collecting", message="Collecting pytest tests")
@@ -783,7 +786,7 @@ def _run_playwright_spec(spec):
     py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
     user_site = f"/tmp/home/.local/lib/{py_ver}/site-packages"
     os.makedirs(user_site, exist_ok=True)
-    with open(os.path.join(user_site, "odytor_paths.pth"), "w") as pth_file:
+    with open(os.path.join(user_site, "remotegear_paths.pth"), "w") as pth_file:
         pth_file.write(f"{ENV_SITE}\n{WORK}\n")
 
     # Link global node_modules into WORK if node_modules is not in WORK
@@ -801,10 +804,10 @@ def _run_playwright_spec(spec):
         return report
 
     # Write Playwright reporter script
-    reporter_path = "/tmp/odytor_reporter.js"
+    reporter_path = "/tmp/remotegear_reporter.js"
     try:
         with open(reporter_path, "w", encoding="utf-8") as rf:
-            rf.write(_ODYTOR_REPORTER_JS)
+            rf.write(_REMOTEGEAR_REPORTER_JS)
     except OSError:
         pass
 

@@ -4,8 +4,8 @@ import time
 
 import pytest
 
-from odytor.campaign import ACTIVE, CampaignRecord, CampaignStopped, request_digest, run_validation_campaign
-from odytor.errors import ValidationError
+from remotegear.campaign import ACTIVE, CampaignRecord, CampaignStopped, request_digest, run_validation_campaign
+from remotegear.errors import ValidationError
 from test_campaign import OWNER, test_env  # noqa: F401  (fixture)
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
@@ -43,9 +43,9 @@ def test_workspace_and_child_run_identity_are_persisted(test_env):
 def test_cancel_mid_run_is_durable_and_releases_everything(test_env, monkeypatch):
     store, ws, svc = test_env["store"], test_env["ws_service"], _service(test_env)
     release, canceled_children = threading.Event(), []
-    monkeypatch.setattr("odytor.campaign.cancel_test_run", lambda run_id, **kw: canceled_children.append(run_id))
-    monkeypatch.setattr("odytor.campaign.submit_workspace_run", lambda *a, **k: {"run_id": "test-" + "0" * 32})
-    monkeypatch.setattr("odytor.campaign.wait_for_run", lambda s, r, t: (release.wait(20), {"status": "canceled"})[1])
+    monkeypatch.setattr("remotegear.campaign.cancel_test_run", lambda run_id, **kw: canceled_children.append(run_id))
+    monkeypatch.setattr("remotegear.campaign.submit_workspace_run", lambda *a, **k: {"run_id": "test-" + "0" * 32})
+    monkeypatch.setattr("remotegear.campaign.wait_for_run", lambda s, r, t: (release.wait(20), {"status": "canceled"})[1])
     store.save(_record(instance="inst-1"))
     out = {}
     worker = threading.Thread(target=lambda: out.update(r=_run(test_env, svc)))
@@ -73,19 +73,19 @@ def test_cancel_mid_run_is_durable_and_releases_everything(test_env, monkeypatch
 def test_cancel_between_steps_starts_no_child_run(test_env, monkeypatch):
     store, svc = test_env["store"], _service(test_env)
     started = []
-    monkeypatch.setattr("odytor.campaign.submit_workspace_run", lambda *a, **k: started.append(k["profile"]) or {"run_id": "test-" + "1" * 32})
-    monkeypatch.setattr("odytor.campaign.wait_for_run", lambda s, r, t: {"status": "passed", "counts": {}})
+    monkeypatch.setattr("remotegear.campaign.submit_workspace_run", lambda *a, **k: started.append(k["profile"]) or {"run_id": "test-" + "1" * 32})
+    monkeypatch.setattr("remotegear.campaign.wait_for_run", lambda s, r, t: {"status": "passed", "counts": {}})
     real_apply = test_env["ws_service"].apply_patch
     store.save(_record(instance="inst-1"))
     # cancel lands right after the workspace exists, before the first profile
-    orig_open = __import__("odytor.campaign", fromlist=["open_workspace"]).open_workspace
+    orig_open = __import__("remotegear.campaign", fromlist=["open_workspace"]).open_workspace
 
     def open_then_cancel(*a, **k):
         ws = orig_open(*a, **k)
         store.cancel(CID, OWNER, service=svc, workspaces=test_env["ws_service"])
         return ws
 
-    monkeypatch.setattr("odytor.campaign.open_workspace", open_then_cancel)
+    monkeypatch.setattr("remotegear.campaign.open_workspace", open_then_cancel)
     _run(test_env, svc)
     assert started == [] and store.load(CID, OWNER).status == "canceled" and store.load(CID, OWNER).workspace_cleaned
     assert real_apply  # silence unused
@@ -169,10 +169,10 @@ def test_concurrent_identical_submissions_create_exactly_one_campaign(test_env):
 
 def test_campaign_deadline_cancels_the_child_run_it_owns(test_env, monkeypatch):
     svc, canceled = _service(test_env), []
-    monkeypatch.setattr("odytor.campaign.cancel_test_run", lambda run_id, **kw: canceled.append(run_id))
-    monkeypatch.setattr("odytor.campaign.submit_workspace_run", lambda *a, **k: {"run_id": "test-" + "4" * 32})
+    monkeypatch.setattr("remotegear.campaign.cancel_test_run", lambda run_id, **kw: canceled.append(run_id))
+    monkeypatch.setattr("remotegear.campaign.submit_workspace_run", lambda *a, **k: {"run_id": "test-" + "4" * 32})
     outcomes = iter([None, {"status": "canceled"}])
-    monkeypatch.setattr("odytor.campaign.wait_for_run", lambda s, r, t: next(outcomes))
+    monkeypatch.setattr("remotegear.campaign.wait_for_run", lambda s, r, t: next(outcomes))
     result = _run(test_env, svc)
     assert canceled == ["test-" + "4" * 32] and result["status"] == "timeout" and result["results"]["python-pytest"]["status"] == "timeout"
     assert result["workspace_cleaned"] is True

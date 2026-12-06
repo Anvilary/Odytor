@@ -1,4 +1,4 @@
-"""GitHub REST and GraphQL API client for Odytor."""
+"""GitHub REST and GraphQL API client for RemoteGear."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from typing import Any
 
 import requests
 
-from odytor.diagnostics import safe_payload, safe_text
-from odytor import __version__
-from odytor.errors import APIError, SecurityError, ValidationError
+from remotegear.diagnostics import safe_payload, safe_text
+from remotegear import __version__
+from remotegear.errors import APIError, SecurityError, ValidationError
 
 _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _HEX_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -62,7 +62,7 @@ class ForkWriteGrant:
     operation: str
 
 
-USER_AGENT = f"Odytor-MCP/{__version__}"
+USER_AGENT = f"RemoteGear-MCP/{__version__}"
 
 
 class GitHubClient:

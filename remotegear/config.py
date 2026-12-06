@@ -1,4 +1,4 @@
-"""Configuration and environment management for Odytor."""
+"""Configuration and environment management for RemoteGear."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from odytor.envvars import EnvConflictError, default_state_dir, lookup
+from remotegear.envvars import EnvConflictError, default_state_dir, lookup
 
 _MIB = 1024 * 1024
 
 
 def _env(suffix: str) -> str | None:
-    """ODYTOR_<suffix> with the temporary ODYTOR_<suffix> fallback; an ambiguous pair fails closed."""
-    from odytor.errors import ValidationError
+    """REMOTEGEAR_<suffix> with temporary ODYTOR_* and GIT_PLUS_* fallbacks; conflicts fail closed."""
+    from remotegear.errors import ValidationError
     try:
         return lookup(suffix)
     except EnvConflictError as exc:
@@ -39,7 +39,7 @@ class RunSettings:
 
     @classmethod
     def load(cls) -> RunSettings | None:
-        from odytor.errors import ValidationError
+        from remotegear.errors import ValidationError
 
         raw = (_env("TEST_RUNNER_COMMAND") or "").strip()
         if not raw:
@@ -49,10 +49,10 @@ class RunSettings:
         except ValueError:
             command = None
         if not (isinstance(command, list) and command and all(isinstance(a, str) and a for a in command)):
-            raise ValidationError("ODYTOR_TEST_RUNNER_COMMAND must be a JSON array of command arguments.")
+            raise ValidationError("REMOTEGEAR_TEST_RUNNER_COMMAND must be a JSON array of command arguments.")
         policies = (_env("TEST_POLICIES") or "").strip()
         if not policies:
-            raise ValidationError("ODYTOR_TEST_POLICIES must name the maintainer test policy file.")
+            raise ValidationError("REMOTEGEAR_TEST_POLICIES must name the maintainer test policy file.")
 
         def number(name: str, default, low, high, cast=int):
             text = (_env(f"TEST_{name}") or "").strip()
@@ -61,14 +61,14 @@ class RunSettings:
             except ValueError:
                 value = None
             if value is None or not low <= value <= high:
-                raise ValidationError(f"ODYTOR_TEST_{name} must be between {low} and {high}.")
+                raise ValidationError(f"REMOTEGEAR_TEST_{name} must be between {low} and {high}.")
             return value
 
         max_timeout = number("MAX_TIMEOUT", 600, 10, 3600)
         state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
         return cls(
             runner_command=tuple(command), policies_path=policies,
-            data_dir=_env("TEST_DATA_DIR") or default_state_dir(state, "odytor", "git-plus", "tests"),
+            data_dir=_env("TEST_DATA_DIR") or default_state_dir(state, "remotegear", ("odytor", "git-plus"), "tests"),
             max_queued=number("MAX_QUEUED", 5, 1, 50),
             default_timeout=number("DEFAULT_TIMEOUT", 300, 10, max_timeout), max_timeout=max_timeout,
             retention_hours=number("RETENTION_HOURS", 48.0, 0.1, 720.0, float),
@@ -100,7 +100,7 @@ class WorkspaceSettings:
 
     @classmethod
     def load(cls) -> WorkspaceSettings | None:
-        from odytor.errors import ValidationError
+        from remotegear.errors import ValidationError
 
         if (_env("WORKSPACES") or "on").strip().lower() in {"off", "0", "false", "no"}:
             return None
@@ -112,14 +112,14 @@ class WorkspaceSettings:
             except ValueError:
                 value = None
             if value is None or not low <= value <= high:
-                raise ValidationError(f"ODYTOR_WORKSPACE_{name} must be between {low} and {high}.")
+                raise ValidationError(f"REMOTEGEAR_WORKSPACE_{name} must be between {low} and {high}.")
             return value
 
         state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
         max_ttl = number("MAX_TTL_HOURS", 72.0, 0.1, 720.0, float)
         allow_publish_apply = (_env("WORKSPACE_ALLOW_PUBLISH_APPLY") or "off").strip().lower() in {"on", "1", "true", "yes"}
         return cls(
-            data_dir=_env("WORKSPACE_DIR") or os.path.join(state, "odytor", "workspaces"),
+            data_dir=_env("WORKSPACE_DIR") or default_state_dir(state, "remotegear", ("odytor", "git-plus"), "workspaces"),
             ttl_hours=number("TTL_HOURS", 24.0, 0.1, max_ttl, float), max_ttl_hours=max_ttl,
             max_per_owner=number("MAX_PER_OWNER", 5, 1, 50),
             max_workspace_bytes=number("MAX_MIB", 512, 8, 16384) * _MIB,
@@ -145,7 +145,7 @@ class ArtifactSettings:
 
     @classmethod
     def load(cls) -> ArtifactSettings | None:
-        from odytor.errors import ValidationError
+        from remotegear.errors import ValidationError
 
         if (_env("ARTIFACTS") or "on").strip().lower() in {"off", "0", "false", "no"}:
             return None
@@ -157,12 +157,12 @@ class ArtifactSettings:
             except ValueError:
                 value = None
             if value is None or not low <= value <= high:
-                raise ValidationError(f"ODYTOR_ARTIFACT_{name} must be between {low} and {high}.")
+                raise ValidationError(f"REMOTEGEAR_ARTIFACT_{name} must be between {low} and {high}.")
             return value
 
         state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
         return cls(
-            data_dir=_env("ARTIFACT_DIR") or os.path.join(state, "odytor", "artifacts"),
+            data_dir=_env("ARTIFACT_DIR") or default_state_dir(state, "remotegear", ("odytor", "git-plus"), "artifacts"),
             retention_hours=number("RETENTION_HOURS", 24.0, 0.1, 720.0, float),
             max_artifact_bytes=number("MAX_MIB", 16, 1, 256) * _MIB,
             max_image_delivery_bytes=number("MAX_IMAGE_BYTES", 2 * _MIB, 4096, 16 * _MIB),
@@ -191,7 +191,7 @@ _ALLOWED_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/(?:\*|[A-Za-z0-9_.-]+)$")
 
 def validate_allowed_repository_pattern(pattern: str) -> str:
     """Validate repository allowlist pattern ('owner/repo' or 'owner/*')."""
-    from odytor.errors import ValidationError
+    from remotegear.errors import ValidationError
     cleaned = pattern.strip()
     if not _ALLOWED_REPO_PATTERN.fullmatch(cleaned):
         raise ValidationError(
@@ -242,12 +242,12 @@ class Settings:
 
     def server_pat_credential(self) -> ServerPat | None:
         """The configured server-side PAT, from the generic settings or the documented Odysseus aliases."""
-        from odytor.errors import SecurityError
+        from remotegear.errors import SecurityError
 
         generic = any((self.server_pat, self.server_pat_login, self.server_pat_repository))
         legacy = any((self.odysseus_pat, self.odysseus_pat_login))
         if generic and legacy:
-            raise SecurityError("Configure either ODYTOR_SERVER_PAT* or the legacy ODYTOR_ODYSSEUS_PAT*, not both.")
+            raise SecurityError("Configure either REMOTEGEAR_SERVER_PAT* or the legacy REMOTEGEAR_ODYSSEUS_PAT*, not both.")
         if not generic and not legacy:
             return None
         if generic:
@@ -277,7 +277,7 @@ class Settings:
             max_bytes = 1048576
 
         if not 1 <= max_lines <= 5000 or not 1 <= max_bytes <= 8 * 1024 * 1024:
-            from odytor.errors import ValidationError
+            from remotegear.errors import ValidationError
             raise ValidationError("Diff limits must be positive, at most 5000 lines and 8 MiB.")
 
         quick_fix_limits = []
@@ -292,8 +292,8 @@ class Settings:
             except ValueError:
                 value = 0
             if not 1 <= value <= ceiling:
-                from odytor.errors import ValidationError
-                raise ValidationError(f"ODYTOR_{name} must be an integer from 1 to {ceiling}.")
+                from remotegear.errors import ValidationError
+                raise ValidationError(f"REMOTEGEAR_{name} must be an integer from 1 to {ceiling}.")
             quick_fix_limits.append(value)
 
         raw_allowed = (_env("ALLOWED_REPOSITORIES") or "").strip()
@@ -307,8 +307,8 @@ class Settings:
         except ValueError:
             github_timeout = 0.0
         if not 10.0 <= github_timeout <= 600.0:
-            from odytor.errors import ValidationError
-            raise ValidationError("ODYTOR_GITHUB_TIMEOUT must be between 10 and 600 seconds.")
+            from remotegear.errors import ValidationError
+            raise ValidationError("REMOTEGEAR_GITHUB_TIMEOUT must be between 10 and 600 seconds.")
 
         raw_budget = (_env("MAX_RESPONSE_BYTES") or "").strip()
         try:
@@ -316,8 +316,8 @@ class Settings:
         except ValueError:
             response_budget = 0
         if not 16384 <= response_budget <= 4 * 1024 * 1024:
-            from odytor.errors import ValidationError
-            raise ValidationError("ODYTOR_MAX_RESPONSE_BYTES must be between 16384 and 4194304.")
+            from remotegear.errors import ValidationError
+            raise ValidationError("REMOTEGEAR_MAX_RESPONSE_BYTES must be between 16384 and 4194304.")
 
         return cls(
             github_token=token,
@@ -352,7 +352,7 @@ class Settings:
             return True
         if not isinstance(repo, str):
             return False
-        from odytor.github import validate_repo
+        from remotegear.github import validate_repo
         try:
             owner, name = validate_repo(repo)
         except Exception:

@@ -27,13 +27,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from odytor.config import WorkspaceSettings
-from odytor.diagnostics import safe_text
-from odytor.errors import GitOperationError, GitPlusError, SecurityError, ValidationError
-from odytor.git_workspace import GitWorkspace
-from odytor.github import validate_sha
-from odytor.overlay import MAX_CHANGED_LINES, parse_patch
-from odytor.procs import run_bounded
+from remotegear.config import WorkspaceSettings
+from remotegear.diagnostics import safe_text
+from remotegear.errors import GitOperationError, GitPlusError, SecurityError, ValidationError
+from remotegear.git_workspace import GitWorkspace
+from remotegear.github import validate_sha
+from remotegear.overlay import MAX_CHANGED_LINES, parse_patch
+from remotegear.procs import run_bounded
 
 SCHEMA = 1
 POLICY_VERSION = 1
@@ -228,8 +228,8 @@ class WorkspaceService:
                 size = self._repo_bytes(repository)
                 if size > self.cfg.max_workspace_bytes:
                     raise ValidationError("The repository exceeds the workspace size limit.", {"max_bytes": self.cfg.max_workspace_bytes})
-                repository.git("update-ref", "refs/odytor/current", tree)
-                repository.git("update-ref", "refs/odytor/source", tree)
+                repository.git("update-ref", "refs/remotegear/current", tree)
+                repository.git("update-ref", "refs/remotegear/source", tree)
                 files = self._count_files(repository, tree)
             now = self.clock()
             record = {"schema": SCHEMA, "workspace_id": ws_id, "owner": owner, "repo": repo, "pr": pr, "source": source,
@@ -575,7 +575,7 @@ class WorkspaceService:
             record["updated_at"] = self.clock()
             record["history"] = (record["history"] + [{"version": record["version"], "operation": operation,
                                                          "paths": paths[:10], "tree": new_tree, "at": record["updated_at"]}])[-MAX_HISTORY:]
-            repository.git("update-ref", "refs/odytor/current", new_tree)
+            repository.git("update-ref", "refs/remotegear/current", new_tree)
             record["bytes"] = self._repo_bytes(repository)
             self._save(record)
             return {**self.summary(record), "changed": True, "operation": operation, "paths": paths}
@@ -760,7 +760,7 @@ class WorkspaceService:
             if name not in record["checkpoints"] and len(record["checkpoints"]) >= self.cfg.max_checkpoints:
                 raise ValidationError(f"At most {self.cfg.max_checkpoints} checkpoints per workspace.")
             record["checkpoints"][name] = {"tree": record["tree"], "version": record["version"], "created_at": self.clock()}
-            self._repo(ws_id).git("update-ref", f"refs/odytor/cp/{name}", record["tree"])
+            self._repo(ws_id).git("update-ref", f"refs/remotegear/cp/{name}", record["tree"])
             self._save(record)
         return {**self.summary(record), "checkpoint": name}
 
@@ -803,11 +803,11 @@ def open_workspace(client: Any, repo: str, *, service: WorkspaceService, owner: 
                    branch: str | None = None, expected_sha: str | None = None,
                    operations: list[str] | None = None) -> dict[str, Any]:
     """Create a workspace at an exact revision. Every revision is verified against what was actually fetched."""
-    from odytor.errors import RevisionMismatchError
-    from odytor.git_workspace import pr_context, validate_ref, verify_context
-    from odytor.github import validate_repo
-    from odytor.pr_conflicts import inspect_merge
-    from odytor.run_tests import _require_pull_access
+    from remotegear.errors import RevisionMismatchError
+    from remotegear.git_workspace import pr_context, validate_ref, verify_context
+    from remotegear.github import validate_repo
+    from remotegear.pr_conflicts import inspect_merge
+    from remotegear.run_tests import _require_pull_access
 
     validate_repo(repo)
     if source not in SOURCES:

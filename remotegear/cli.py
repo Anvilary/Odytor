@@ -1,4 +1,4 @@
-"""Command-line interface for running the Odytor MCP server."""
+"""Command-line interface for running the RemoteGear MCP server."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from odytor import __version__
-from odytor.config import Settings
-from odytor.envvars import legacy_names_in_use
-from odytor.server import create_server
+from remotegear import __version__
+from remotegear.config import Settings
+from remotegear.envvars import legacy_names_in_use
+from remotegear.server import create_server
 
 
 def startup_notes(settings: Settings) -> list[str]:
@@ -19,12 +19,12 @@ def startup_notes(settings: Settings) -> list[str]:
     notes = []
     legacy = legacy_names_in_use()
     if legacy:
-        notes.append(f"{len(legacy)} setting(s) use the temporary GIT_PLUS_ prefix ({', '.join(legacy[:3])}"
-                     f"{', ...' if len(legacy) > 3 else ''}); rename them to ODYTOR_.")
+        notes.append(f"{len(legacy)} setting(s) use a legacy prefix ({', '.join(legacy[:3])}"
+                     f"{', ...' if len(legacy) > 3 else ''}); rename them to REMOTEGEAR_.")
     if not settings.github_token:
         notes.append("no GitHub credential: set GITHUB_TOKEN or GH_TOKEN. Only public data can be read and writes will fail.")
     if not settings.allowed_repositories:
-        notes.append("ODYTOR_ALLOWED_REPOSITORIES is not set: every repository the credential can reach is permitted. "
+        notes.append("REMOTEGEAR_ALLOWED_REPOSITORIES is not set: every repository the credential can reach is permitted. "
                      "Set it to owner/repo,owner/other to restrict access.")
     if settings.testing is None:
         notes.append("isolated testing is not configured: test_run and test_result will explain how to enable it "
@@ -33,15 +33,15 @@ def startup_notes(settings: Settings) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """CLI entry point for the Odytor MCP server."""
+    """CLI entry point for the RemoteGear MCP server."""
     parser = argparse.ArgumentParser(
-        prog="odytor",
-        description="Odytor: GitHub operations, optimized for AI agents.",
+        prog="remotegear",
+        description="RemoteGear: Remote engineering infrastructure for AI agents.",
     )
     parser.add_argument(
         "--version",
         action="version",
-        version=f"odytor {__version__}",
+        version=f"remotegear {__version__}",
     )
     parser.add_argument(
         "--transport",
@@ -68,12 +68,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.drain:
         if settings.testing is None:
             parser.error("--drain requires an isolated runner configuration")
-        from odytor.jobs import execution_drain
+        from remotegear.jobs import execution_drain
         print(json.dumps(execution_drain(Path(settings.testing.data_dir), args.drain)))
         return
     if args.transport == "stdio":
         for note in startup_notes(settings):
-            print(f"odytor: {note}", file=sys.stderr)
+            print(f"remotegear: {note}", file=sys.stderr)
         server = create_server(settings)
         server.run(transport="stdio")
     else:

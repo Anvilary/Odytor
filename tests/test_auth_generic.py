@@ -8,10 +8,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from odytor.auth import create_auth, github_client
-from odytor.config import Settings
-from odytor.errors import APIError, SecurityError
-from odytor.github import GitHubClient
+from remotegear.auth import create_auth, github_client
+from remotegear.config import Settings
+from remotegear.errors import APIError, SecurityError
+from remotegear.github import GitHubClient
 
 REPO = "acme/widgets"
 PAT = "github_pat_11AAAA_server_secret_that_must_not_leak"
@@ -98,12 +98,12 @@ def test_server_pat_requires_oauth_owner_and_repository_allowlist(changes):
 # --- credential selection --------------------------------------------------------------------------------------
 
 def test_server_pat_is_used_only_for_its_owner_and_its_repository():
-    with oauth("maintainer", "user-oauth"), patch("odytor.auth.GitHubClient", return_value=MagicMock()) as factory:
+    with oauth("maintainer", "user-oauth"), patch("remotegear.auth.GitHubClient", return_value=MagicMock()) as factory:
         with github_client(settings(), remote=True, repo="Acme/Widgets"):
             pass
         factory.assert_called_once_with(token=PAT, base_url="https://api.github.com", timeout=120.0, restricted_repo=REPO, principal="maintainer")
     for login, repo in (("bob", REPO), ("maintainer", "other/project")):
-        with oauth(login, "user-oauth"), patch("odytor.auth.GitHubClient", return_value=MagicMock()) as factory:
+        with oauth(login, "user-oauth"), patch("remotegear.auth.GitHubClient", return_value=MagicMock()) as factory:
             with github_client(settings(), remote=True, repo=repo):
                 pass
             factory.assert_called_once_with(token="user-oauth", base_url="https://api.github.com", timeout=120.0, principal=login)
@@ -193,15 +193,15 @@ def test_unset_repository_means_every_allowlisted_repository_for_the_owner_only(
     assert all_repos.server_pat_credential().repository is None
     create_auth(all_repos, remote=True)
     for repo in (REPO, "other/project", "Other/Project"):
-        with oauth("maintainer", "user-oauth"), patch("odytor.auth.GitHubClient", return_value=MagicMock()) as factory:
+        with oauth("maintainer", "user-oauth"), patch("remotegear.auth.GitHubClient", return_value=MagicMock()) as factory:
             with github_client(all_repos, remote=True, repo=repo):
                 pass
             factory.assert_called_once_with(token=PAT, base_url="https://api.github.com", timeout=120.0, restricted_repo=repo.casefold(), principal="maintainer")
-    with oauth("maintainer", "user-oauth"), patch("odytor.auth.GitHubClient", return_value=MagicMock()) as factory:
+    with oauth("maintainer", "user-oauth"), patch("remotegear.auth.GitHubClient", return_value=MagicMock()) as factory:
         with github_client(all_repos, remote=True, repo="not/allowed"):
             pass
         assert factory.call_args.kwargs["token"] == "user-oauth"       # the PAT never serves a repository off the allowlist
-    with oauth("bob", "bob-oauth"), patch("odytor.auth.GitHubClient", return_value=MagicMock()) as factory:
+    with oauth("bob", "bob-oauth"), patch("remotegear.auth.GitHubClient", return_value=MagicMock()) as factory:
         with github_client(all_repos, remote=True, repo=REPO):
             pass
         assert factory.call_args.kwargs["token"] == "bob-oauth"        # nor another login

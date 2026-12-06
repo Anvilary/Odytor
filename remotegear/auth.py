@@ -7,9 +7,9 @@ import hmac
 from typing import Iterator
 from urllib.parse import urlsplit
 
-from odytor.config import Settings
-from odytor.errors import SecurityError
-from odytor.github import GitHubClient
+from remotegear.config import Settings
+from remotegear.errors import SecurityError
+from remotegear.github import GitHubClient
 
 def create_auth(settings: Settings, remote: bool = False):
     """Build FastMCP auth for remote mode, or leave local stdio unauthenticated."""
@@ -60,7 +60,7 @@ def create_auth(settings: Settings, remote: bool = False):
         from fastmcp.server.auth import StaticTokenVerifier
 
         return StaticTokenVerifier(
-            tokens={settings.auth_token: {"client_id": "odytor-service", "scopes": []}}
+            tokens={settings.auth_token: {"client_id": "remotegear-service", "scopes": []}}
         )
     raise SecurityError("Remote mode requires OAuth configuration or an explicit auth token and repository allowlist.")
 
@@ -85,7 +85,7 @@ def caller_principal(settings: Settings, remote: bool = False) -> str:
             raise SecurityError("Authenticated GitHub user is not permitted.")
         return login
     if settings.auth_token and settings.allowed_repositories:
-        if access_token.client_id != "odytor-service" or not hmac.compare_digest(access_token.token, settings.auth_token):
+        if access_token.client_id not in {"remotegear-service", "odytor-service"} or not hmac.compare_digest(access_token.token, settings.auth_token):
             raise SecurityError("Invalid service credentials.")
         return "service"
     raise SecurityError("Remote authentication is not configured.")
@@ -128,7 +128,7 @@ def github_client(settings: Settings, remote: bool = False, *, repo: str | None 
                     token = pat.token
                     restricted_repo = target
         elif settings.auth_token and settings.allowed_repositories:
-            if access_token.client_id != "odytor-service" or not hmac.compare_digest(access_token.token, settings.auth_token):
+            if access_token.client_id not in {"remotegear-service", "odytor-service"} or not hmac.compare_digest(access_token.token, settings.auth_token):
                 raise SecurityError("Invalid service credentials.")
             # Legacy bearer auth deliberately shares one configured GitHub identity.
             token = settings.github_token

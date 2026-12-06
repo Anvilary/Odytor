@@ -4,9 +4,9 @@ from __future__ import annotations
 from typing import Any, Literal
 from urllib.parse import quote
 
-from odytor.errors import APIError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.git_workspace import pr_context, validate_ref, verify_context
-from odytor.github import GitHubClient, validate_repo, validate_sha
+from remotegear.errors import APIError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.git_workspace import pr_context, validate_ref, verify_context
+from remotegear.github import GitHubClient, validate_repo, validate_sha
 
 Operation = Literal["rerun_failed", "rerun_all", "rerun_job", "dispatch", "approve_fork"]
 

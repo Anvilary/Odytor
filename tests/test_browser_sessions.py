@@ -1,8 +1,8 @@
 """Session store: bounded, owner-bound history; the oldest session yields at the cap."""
 import pytest
 
-from odytor.browser import SessionStore
-from odytor.errors import ValidationError
+from remotegear.browser import SessionStore
+from remotegear.errors import ValidationError
 
 BASE = {'mocks': [], 'viewport': {'width': 1, 'height': 1}, 'locale': 'en-US', 'timezone': 'UTC', 'color_scheme': 'light', 'trace': False}
 

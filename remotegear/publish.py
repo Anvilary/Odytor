@@ -31,13 +31,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from odytor.diagnostics import safe_text
-from odytor.errors import APIError, GitOperationError, GitPlusError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.git_workspace import pr_context
-from odytor.github import validate_repo, validate_sha
-from odytor.jobs import TERMINAL
-from odytor.quick_fix import PatchSummary, _CREATE_COMMIT, _commit_identity, _validate_path
-from odytor.workspace import WorkspaceRepo, WorkspaceService
+from remotegear.diagnostics import safe_text
+from remotegear.errors import APIError, GitOperationError, GitPlusError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.git_workspace import pr_context
+from remotegear.github import validate_repo, validate_sha
+from remotegear.jobs import TERMINAL
+from remotegear.quick_fix import PatchSummary, _CREATE_COMMIT, _commit_identity, _validate_path
+from remotegear.workspace import WorkspaceRepo, WorkspaceService
 
 PLAN_ID = re.compile(r"^(?:pp|pb)-[0-9a-f]{32}$")
 SCHEMA = 1
@@ -224,7 +224,7 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
     if record["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown workspace_id.")
     if type(expected_version) is not int or expected_version != record["version"]:
-        from odytor.workspace import VersionConflictError
+        from remotegear.workspace import VersionConflictError
         raise VersionConflictError(expected_version, record["version"], record["tree"])
     source = record["source"]
     if source.get("kind") != "pr_head" or record.get("pr") is None:

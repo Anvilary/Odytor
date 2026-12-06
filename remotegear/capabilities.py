@@ -17,10 +17,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from odytor import __version__
-from odytor.config import Settings
-from odytor import browser_spec
-from odytor.profile import BROWSER_PROFILE, REGISTRY, RepoPolicy
+from remotegear import __version__
+from remotegear.config import Settings
+from remotegear import browser_spec
+from remotegear.profile import BROWSER_PROFILE, REGISTRY, RepoPolicy
 
 # Tools that cannot work without a configured runner; the server registers them either way and explains why.
 RUNNER_TOOLS = ("test_run", "test_result", "test_run_list", "workspace_run", "test_cancel", "browser_run", "validation_campaign")
@@ -34,14 +34,15 @@ RUNNER_PROTOCOL = 1
 def source_revision() -> dict[str, Any]:
     """Build identity: operator-stamped values win; files win; a development checkout falls back to its own git HEAD."""
     # 1. Environment variables
-    stamped = (os.environ.get("ODYTOR_BUILD_REVISION") or os.environ.get("GIT_COMMIT") or os.environ.get("SOURCE_SHA") or "").strip().lower()
-    build_id = (os.environ.get("ODYTOR_BUILD_ID") or os.environ.get("BUILD_ID") or "").strip()[:64] or None
-    build_time = (os.environ.get("ODYTOR_BUILD_TIME") or os.environ.get("BUILD_TIME") or "").strip() or None
-    image_digest = (os.environ.get("ODYTOR_IMAGE_DIGEST") or "").strip() or None
+    stamped = (os.environ.get("REMOTEGEAR_BUILD_REVISION") or os.environ.get("ODYTOR_BUILD_REVISION") or os.environ.get("GIT_COMMIT") or os.environ.get("SOURCE_SHA") or "").strip().lower()
+    build_id = (os.environ.get("REMOTEGEAR_BUILD_ID") or os.environ.get("ODYTOR_BUILD_ID") or os.environ.get("BUILD_ID") or "").strip()[:64] or None
+    build_time = (os.environ.get("REMOTEGEAR_BUILD_TIME") or os.environ.get("ODYTOR_BUILD_TIME") or os.environ.get("BUILD_TIME") or "").strip() or None
+    image_digest = (os.environ.get("REMOTEGEAR_IMAGE_DIGEST") or os.environ.get("ODYTOR_IMAGE_DIGEST") or "").strip() or None
 
     # 2. File-based stamps
     if not stamped:
         for candidate_path in (
+            Path("/etc/remotegear/DEPLOYED_SOURCE_SHA"),
             Path("/etc/odytor/DEPLOYED_SOURCE_SHA"),
             Path("/home/git-plus/DEPLOYED_SOURCE_SHA"),
             Path("/app/DEPLOYED_SOURCE_SHA"),
@@ -84,7 +85,7 @@ def source_revision() -> dict[str, Any]:
             pass
 
     return {"revision": None, "source": "unknown", "build_id": build_id,
-            "note": "No build stamp. Set ODYTOR_BUILD_REVISION (40-hex commit) or provide DEPLOYED_SOURCE_SHA when building/deploying."}
+            "note": "No build stamp. Set REMOTEGEAR_BUILD_REVISION (40-hex commit) or provide DEPLOYED_SOURCE_SHA when building/deploying."}
 
 
 def _capability(name: str, *, installed: bool, configured: bool, operational: bool | None, authorized: bool | None,
@@ -117,7 +118,7 @@ def describe(cfg: Settings, *, policies: dict[str, RepoPolicy], service: Any | N
     execution = _capability(
         "isolated_execution", installed=True, configured=runs is not None, operational=operational,
         authorized=(None if repo is None else bool(repo_allowed and policy is not None)),
-        reason=("Isolated execution is not configured on this server (ODYTOR_TEST_RUNNER_COMMAND, ODYTOR_TEST_POLICIES)."
+        reason=("Isolated execution is not configured on this server (REMOTEGEAR_TEST_RUNNER_COMMAND, REMOTEGEAR_TEST_POLICIES)."
                 if runs is None else
                 (f"Repository '{repo}' is not permitted by this server." if repo_allowed is False else
                  f"Repository '{repo}' has no maintainer test policy." if repo and policy is None else
@@ -126,7 +127,7 @@ def describe(cfg: Settings, *, policies: dict[str, RepoPolicy], service: Any | N
     workspace = _capability(
         "workspaces", installed=True, configured=workspaces_enabled, operational=None,
         authorized=(None if repo is None else bool(repo_allowed)),
-        reason=("Workspaces are disabled on this server (ODYTOR_WORKSPACES=off)." if not workspaces_enabled else
+        reason=("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off)." if not workspaces_enabled else
                 f"Repository '{repo}' is not permitted by this server." if repo_allowed is False else None),
         executes_code=False, tools=[t for t in WORKSPACE_TOOLS if t in operations and t != "workspace_run"])
     runner_profiles = facts.get("profiles") if isinstance(facts.get("profiles"), dict) else {}
@@ -169,7 +170,7 @@ def describe(cfg: Settings, *, policies: dict[str, RepoPolicy], service: Any | N
     unavailable += [{"name": n, "reason": "workspaces are disabled"} for n in WORKSPACE_TOOLS
                     if not workspaces_enabled and n in operations and n != "workspace_run"]
     return {
-        "odytor": {"version": __version__, "license": "PolyForm-Noncommercial-1.0.0", **source_revision()},
+        "remotegear": {"product": "RemoteGear", "version": __version__, "license": "AGPL-3.0-or-later", **source_revision()},
         "transport": "remote" if remote else "local_stdio",
         "caller": {"principal": principal, "repository": repo, "repository_permitted": repo_allowed,
                    "test_policy_present": None if repo is None else policy is not None},

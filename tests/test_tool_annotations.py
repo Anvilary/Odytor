@@ -12,14 +12,14 @@ from types import SimpleNamespace
 from fastmcp import Client
 import pytest
 
-from odytor.artifacts import ArtifactStore
-from odytor.campaign import CampaignRecord, CampaignStore
-from odytor.config import ArtifactSettings, RunSettings, Settings, WorkspaceSettings
-from odytor.git_workspace import GitWorkspace
-from odytor.jobs import JobService, RunStore
-from odytor.publish import PlanStore
-from odytor.server import create_server
-from odytor.workspace import WorkspaceService
+from remotegear.artifacts import ArtifactStore
+from remotegear.campaign import CampaignRecord, CampaignStore
+from remotegear.config import ArtifactSettings, RunSettings, Settings, WorkspaceSettings
+from remotegear.git_workspace import GitWorkspace
+from remotegear.jobs import JobService, RunStore
+from remotegear.publish import PlanStore
+from remotegear.server import create_server
+from remotegear.workspace import WorkspaceService
 
 
 READ_ONLY_ALLOWLIST = frozenset({
@@ -36,7 +36,7 @@ READ_ONLY_ALLOWLIST = frozenset({
     "workspace_status",
     "campaign_status",
     "artifact_get",
-    "odytor_capabilities",
+    "remotegear_capabilities",
 })
 
 DESTRUCTIVE_ALLOWLIST = frozenset({
@@ -78,7 +78,7 @@ OPEN_WORLD_ALLOWLIST = frozenset({
     "publish_apply",
     "pr_body_plan",
     "pr_body_apply",
-    "odytor_capabilities",
+    "remotegear_capabilities",
 })
 
 
@@ -209,8 +209,8 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
     policies_path.write_text('[repos."owner/repo"]\nrequirements = "req.txt"\ntest_dirs = ["tests"]\n')
 
     def fetch_tip(self, target, ref, label, **kwargs):
-        _git(self.path, "-c", "protocol.file.allow=always", "fetch", "-q", str(repo_dir), f"{ref}:refs/odytor/{label}")
-        return _git(self.path, "rev-parse", f"refs/odytor/{label}")
+        _git(self.path, "-c", "protocol.file.allow=always", "fetch", "-q", str(repo_dir), f"{ref}:refs/remotegear/{label}")
+        return _git(self.path, "rev-parse", f"refs/remotegear/{label}")
 
     def fetch(self, target, ref, expected, label, **kwargs):
         actual = fetch_tip(self, target, ref, label)
@@ -316,8 +316,8 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
     def fake_github_client(cfg, remote=False, *, repo=None):
         yield gh_client
 
-    monkeypatch.setattr("odytor.server.github_client", fake_github_client)
-    monkeypatch.setattr("odytor.server.caller_principal", lambda cfg, remote=False: "local")
+    monkeypatch.setattr("remotegear.server.github_client", fake_github_client)
+    monkeypatch.setattr("remotegear.server.caller_principal", lambda cfg, remote=False: "local")
 
     server = create_server(_settings(tmp_path, policies_path=policies_path))
     try:
@@ -432,8 +432,8 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
             ("workspace_status", {"workspace_id": ws_id}),
             ("campaign_status", {"campaign_id": cmp_id}),
             ("artifact_get", {"artifact_id": ar_id}),
-            ("odytor_capabilities", {"repo": "owner/repo", "probe_runner": False}),
-            ("odytor_capabilities", {"repo": "owner/repo", "probe_runner": True}),
+            ("remotegear_capabilities", {"repo": "owner/repo", "probe_runner": False}),
+            ("remotegear_capabilities", {"repo": "owner/repo", "probe_runner": True}),
         ]
         assert {name for name, _ in calls} == READ_ONLY_ALLOWLIST
 
@@ -462,8 +462,8 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
         assert results[("workspace_status", None)]["version"] == 1
         assert results[("campaign_status", None)]["campaign_id"] == cmp_id
         assert results[("artifact_get", None)]["text"] == "ok\n"
-        assert results[("odytor_capabilities", False)]["capabilities"][0]["operational"] is None
-        assert results[("odytor_capabilities", True)]["capabilities"][0]["operational"] is True
+        assert results[("remotegear_capabilities", False)]["capabilities"][0]["operational"] is None
+        assert results[("remotegear_capabilities", True)]["capabilities"][0]["operational"] is True
 
         assert _snapshot_tree(tmp_path / "ws") == ws_before
         assert _snapshot_tree(tmp_path / "runs") == runs_before
@@ -542,8 +542,8 @@ def test_pr_body_apply_is_idempotent_with_single_patch(tmp_path, monkeypatch) ->
     def fake_github_client(cfg, remote=False, *, repo=None):
         yield DraftPRClient()
 
-    monkeypatch.setattr("odytor.server.github_client", fake_github_client)
-    monkeypatch.setattr("odytor.server.caller_principal", lambda cfg, remote=False: "local")
+    monkeypatch.setattr("remotegear.server.github_client", fake_github_client)
+    monkeypatch.setattr("remotegear.server.caller_principal", lambda cfg, remote=False: "local")
 
     (tmp_path / "req.txt").write_text("pytest==8.3.5\n")
     (tmp_path / "policies.toml").write_text('[repos."owner/repo"]\nrequirements = "req.txt"\ntest_dirs = ["tests"]\n')

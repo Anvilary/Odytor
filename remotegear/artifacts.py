@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from odytor.errors import SecurityError, ValidationError
+from remotegear.errors import SecurityError, ValidationError
 
 SCHEMA = 1
 AR_ID = re.compile(r"ar-[0-9a-f]{32}")

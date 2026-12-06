@@ -18,10 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from odytor.config import RunSettings
-from odytor.diagnostics import safe_text
-from odytor.errors import GitPlusError, ValidationError
-from odytor.procs import run_bounded
+from remotegear.config import RunSettings
+from remotegear.diagnostics import safe_text
+from remotegear.errors import GitPlusError, ValidationError
+from remotegear.procs import run_bounded
 
 SCHEMA = 1
 TERMINAL = frozenset({"passed", "failed", "no_tests_collected", "no_tests_executed", "setup_error",
@@ -288,22 +288,24 @@ def _probe_frame():
 def runner_environment() -> dict[str, str]:
     """The runner never inherits GitHub, OAuth or service credentials from this process."""
     env = {k: os.environ[k] for k in _RUNNER_PASSTHROUGH if k in os.environ}
-    env.update({k: v for k, v in os.environ.items() if k.startswith(("ODYTOR_RUNNER_", "GIT_PLUS_RUNNER_"))})
+    env.update({k: v for k, v in os.environ.items() if k.startswith(("REMOTEGEAR_RUNNER_", "ODYTOR_RUNNER_", "GIT_PLUS_RUNNER_"))})
     return env
 
 
 def make_subprocess_runner(command: tuple[str, ...], *, extra_wait: int = 1500, cancel_grace: float = 5.0) -> Runner:
     def run(job: QueuedJob, cancel: threading.Event) -> dict[str, Any]:
         def on_err_line(line: str) -> None:
-            if line.startswith("ODYTOR_PROGRESS:") and job.on_progress is not None:
-                if len(line) > 16384:
+            for prefix in ("REMOTEGEAR_PROGRESS:", "ODYTOR_PROGRESS:"):
+                if line.startswith(prefix) and job.on_progress is not None:
+                    if len(line) > 16384:
+                        return
+                    try:
+                        payload = json.loads(line[len(prefix):])
+                        if isinstance(payload, dict):
+                            job.on_progress(payload)
+                    except Exception:
+                        pass
                     return
-                try:
-                    payload = json.loads(line[len("ODYTOR_PROGRESS:"):])
-                    if isinstance(payload, dict):
-                        job.on_progress(payload)
-                except Exception:
-                    pass
 
         result = run_bounded(command, env=runner_environment(), timeout=job.timeout + extra_wait,
                              max_stdout=job.max_output, cancel=cancel, grace=cancel_grace,
@@ -886,7 +888,7 @@ def classify_playwright_spec(payload: dict[str, Any], selectors: tuple[str, ...]
 
 def classify_job(record: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch on the profile's kind: each profile has its own evidence rules; none falls through to pytest's."""
-    from odytor.profile import REGISTRY
+    from remotegear.profile import REGISTRY
     spec = REGISTRY.get(record.get("profile", ""))
     kind = spec.kind if spec else "pytest"
     if kind == "node_test":
@@ -941,7 +943,7 @@ class JobService:
             fcntl.flock(self._instance_fd, fcntl.LOCK_EX)  # held for the process lifetime: proves this instance is alive
             self._reconcile()
             self._started = True
-            self._thread = threading.Thread(target=self._work, name="odytor-test-worker", daemon=True)
+            self._thread = threading.Thread(target=self._work, name="remotegear-test-worker", daemon=True)
             self._thread.start()
 
     def _lock_path(self, instance: str) -> Path:
@@ -978,7 +980,7 @@ class JobService:
         for record in self.store.records():
             if record.get("status") in {"queued", "running"} and record.get("instance") not in live:
                 self._finish(record, {"status": "setup_error", "failure": {
-                    "kind": "service_restarted", "message": "Odytor restarted before this run finished."}})
+                    "kind": "service_restarted", "message": "RemoteGear restarted before this run finished."}})
         for child in self.spool_root.iterdir():
             if child.name not in live:
                 shutil.rmtree(child, ignore_errors=True)

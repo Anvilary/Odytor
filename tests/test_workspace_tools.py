@@ -5,8 +5,8 @@ import contextlib
 import pytest
 from fastmcp import Client
 
-from odytor.config import RunSettings, Settings, WorkspaceSettings
-from odytor.server import create_server
+from remotegear.config import RunSettings, Settings, WorkspaceSettings
+from remotegear.server import create_server
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
 WORKSPACE_TOOLS = {'workspace_create', 'workspace_read', 'workspace_search', 'workspace_edit', 'workspace_diff',
@@ -29,7 +29,7 @@ def stack(tmp_path, monkeypatch, local_fetch):
     def fake_client(cfg, remote=False, *, repo=None):
         yield client
 
-    monkeypatch.setattr('odytor.server.github_client', fake_client)
+    monkeypatch.setattr('remotegear.server.github_client', fake_client)
     cfg = Settings(github_token='t', github_api_url='https://api.github.com', auth_token=None, default_max_diff_lines=500,
                    default_max_diff_bytes=1048576, allowed_repositories=('owner/repo',),
                    workspaces=WorkspaceSettings(data_dir=str(tmp_path / 'ws'), min_free_bytes=64 * 1024 * 1024))
@@ -59,7 +59,7 @@ def test_catalogue_adds_workspace_tools_and_keeps_the_original_eight(stack):
     listed = asyncio.run(tools())
     assert ORIGINAL_TOOLS <= listed.keys() and WORKSPACE_TOOLS <= listed.keys()
     read_only = {n for n, t in listed.items() if (t.annotations and t.annotations.read_only_hint)}
-    assert {'workspace_read', 'workspace_search', 'workspace_diff', 'workspace_list', 'workspace_status', 'odytor_capabilities', 'artifact_get'} <= read_only
+    assert {'workspace_read', 'workspace_search', 'workspace_diff', 'workspace_list', 'workspace_status', 'remotegear_capabilities', 'artifact_get'} <= read_only
     # operations that change state, consume resources or delete are never presented as read-only
     assert not ({'workspace_create', 'workspace_edit', 'workspace_run', 'workspace_manage', 'test_cancel', 'browser_run', 'browser_close', 'publish_plan', 'publish_apply'} & read_only)
     assert listed['workspace_edit'].input_schema['required'] == ['workspace_id', 'expected_version', 'operation']
@@ -128,7 +128,7 @@ def test_disabled_workspaces_say_so(tmp_path):
                    default_max_diff_bytes=1048576, allowed_repositories=(), workspaces=None)
     server = create_server(cfg)
     assert 'disabled' in data(server, 'workspace_manage', action='list')['error']
-    report = data(server, 'odytor_capabilities')
+    report = data(server, 'remotegear_capabilities')
     workspaces = next(c for c in report['capabilities'] if c['name'] == 'workspaces')
     assert workspaces['configured'] is False and workspaces['available'] is False
 
@@ -153,7 +153,7 @@ def test_validation_campaign_async_wait_false_and_idempotency(tmp_path, monkeypa
     def fake_client(cfg, remote=False, *, repo=None):
         yield client
 
-    monkeypatch.setattr('odytor.server.github_client', fake_client)
+    monkeypatch.setattr('remotegear.server.github_client', fake_client)
     (tmp_path / "req.txt").write_text("pytest==8.3.5\n")
     (tmp_path / "policies.toml").write_text('[repos."owner/repo"]\nrequirements = "req.txt"\ntest_dirs = ["tests"]\n')
     cfg = Settings(github_token='t', github_api_url='https://api.github.com', auth_token=None, default_max_diff_lines=500,
@@ -163,7 +163,7 @@ def test_validation_campaign_async_wait_false_and_idempotency(tmp_path, monkeypa
                                        data_dir=str(tmp_path / 'runs')))
     server = create_server(cfg)
     monkeypatch.setattr(
-        'odytor.server.run_validation_campaign',
+        'remotegear.server.run_validation_campaign',
         lambda *args, **kwargs: {'campaign_id': kwargs.get('campaign_id'), 'status': 'passed', 'steps': []},
     )
     # 1. Dispatch with wait=False

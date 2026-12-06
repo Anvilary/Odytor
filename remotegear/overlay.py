@@ -13,10 +13,10 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from odytor.diagnostics import safe_text
-from odytor.errors import GitOperationError, SecurityError, ValidationError
-from odytor.git_workspace import GitWorkspace
-from odytor.quick_fix import _HUNK_HEADER_RE
+from remotegear.diagnostics import safe_text
+from remotegear.errors import GitOperationError, SecurityError, ValidationError
+from remotegear.git_workspace import GitWorkspace
+from remotegear.quick_fix import _HUNK_HEADER_RE
 
 MAX_FILES = 20
 MAX_CHANGED_LINES = 2000

@@ -8,9 +8,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from odytor.errors import APIError, GitOperationError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.github import GitHubClient, validate_repo, validate_sha
-from odytor.git_workspace import GitWorkspace, pr_context, verify_context
+from remotegear.errors import APIError, GitOperationError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.github import GitHubClient, validate_repo, validate_sha
+from remotegear.git_workspace import GitWorkspace, pr_context, verify_context
 
 # ---- Size limits ----
 DEFAULT_MAX_FILES = 10

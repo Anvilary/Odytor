@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from odytor.diagnostics import safe_payload, safe_text, safe_text_tracked
-from odytor.errors import APIError, RevisionMismatchError, ValidationError
-from odytor.github import GitHubClient, validate_repo, validate_sha
+from remotegear.diagnostics import safe_payload, safe_text, safe_text_tracked
+from remotegear.errors import APIError, RevisionMismatchError, ValidationError
+from remotegear.github import GitHubClient, validate_repo, validate_sha
 
 _COMMON_INSTRUCTION_PATHS = (
     ".github/copilot-instructions.md",
@@ -54,7 +54,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
 GITHUB_FILE_LIST_CAP = 3000        # the files endpoint lists at most this many files
 ASSEMBLED_DIFF_MAX_BYTES = 8 * 1024 * 1024
 AUTO_PATCH_FILE_LIMIT = 30         # per-file patches are included by default only for PRs up to this many files
-NO_PATCH_NOTE = "# odytor: patch not provided by GitHub for this file (binary, or too large)"
+NO_PATCH_NOTE = "# remotegear: patch not provided by GitHub for this file (binary, or too large)"
 
 
 def _diff_from_files(client: GitHubClient, repo: str, number: int) -> tuple[str, dict[str, Any]]:

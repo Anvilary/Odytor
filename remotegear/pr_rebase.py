@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from odytor.diagnostics import safe_payload
-from odytor.errors import GitOperationError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.github import GitHubClient, validate_sha
-from odytor.git_workspace import GitWorkspace, pr_context, verify_context
+from remotegear.diagnostics import safe_payload
+from remotegear.errors import GitOperationError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.github import GitHubClient, validate_sha
+from remotegear.git_workspace import GitWorkspace, pr_context, verify_context
 
 
 def rebase_pr(client: GitHubClient, repo: str, number: int, expected_head: str, expected_base: str,

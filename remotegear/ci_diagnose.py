@@ -9,9 +9,9 @@ import zipfile
 from pathlib import PurePosixPath
 from typing import Any
 
-from odytor.diagnostics import redact_text, safe_payload, safe_text
-from odytor.errors import APIError, RevisionMismatchError, ValidationError
-from odytor.github import GitHubClient, validate_repo, validate_sha
+from remotegear.diagnostics import redact_text, safe_payload, safe_text
+from remotegear.errors import APIError, RevisionMismatchError, ValidationError
+from remotegear.github import GitHubClient, validate_repo, validate_sha
 
 _FAILURE_LINE_RE = re.compile(
     r"FAILED\s|AssertionError|Traceback|fatal error|exception|\berror:|##\[error\]|"

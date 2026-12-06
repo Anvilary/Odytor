@@ -21,16 +21,19 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from odytor import dep_cache
-from odytor.envvars import EnvConflictError, default_state_dir, lookup, with_prefix
-from odytor.procs import run_bounded
-from odytor import browser_spec
-from odytor.profile import (BROWSER_PROFILE, ENV_DIR, INPUT_DIR, NODE_PROFILE, PROFILE_NAME, PROFILE_VERSION, PROFILES, REGISTRY,
+from remotegear import dep_cache
+from remotegear.envvars import EnvConflictError, default_state_dir, lookup, with_prefix
+from remotegear.procs import run_bounded
+from remotegear import browser_spec
+from remotegear.profile import (BROWSER_PROFILE, ENV_DIR, INPUT_DIR, NODE_PROFILE, PROFILE_NAME, PROFILE_VERSION, PROFILES, REGISTRY,
                               WORK_DIR, ProfileError, build_argv, build_node_argv, is_job_id, is_repo, requirements_digest,
                               validate_node_selectors, validate_requirements, validate_selector, validate_selectors)
 
 SCHEMA = 1
-MARK = "ODYTOR_HARNESS_RESULT:"
+MARK = "REMOTEGEAR_HARNESS_RESULT:"
+LEGACY_MARKS = ("ODYTOR_HARNESS_RESULT:",)
+PROGRESS_PREFIX = "REMOTEGEAR_PROGRESS:"
+LEGACY_PROGRESS_PREFIXES = ("ODYTOR_PROGRESS:",)
 MAX_HEADER_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_REPORT_BYTES = 40 * 1024 * 1024  # profiles that return artifacts (base64) in their report
@@ -89,15 +92,15 @@ class RunnerConfig:
             except ValueError:
                 value = None
             if value is None or not low <= value <= high:
-                raise SetupError("config", f"ODYTOR_RUNNER_{name} must be between {low} and {high}.")
+                raise SetupError("config", f"REMOTEGEAR_RUNNER_{name} must be between {low} and {high}.")
             return value
 
         image = setting("IMAGE")
         if not (_PIN_DIGEST.fullmatch(image) or _PIN_ID.fullmatch(image)):
-            raise SetupError("config", "ODYTOR_RUNNER_IMAGE must be pinned by digest (name@sha256:... or an image ID).")
-        home = env.get("HOME") or "/var/lib/odytor-runner"
+            raise SetupError("config", "REMOTEGEAR_RUNNER_IMAGE must be pinned by digest (name@sha256:... or an image ID).")
+        home = env.get("HOME") or "/var/lib/remotegear-runner"
         state = f"{home}/.local/state"
-        root = Path(setting("ROOT") or default_state_dir(state, "odytor-runner", "git-plus-runner").rstrip("/"))
+        root = Path(setting("ROOT") or default_state_dir(state, "remotegear-runner", ("odytor-runner", "git-plus-runner")).rstrip("/"))
         return cls(
             image=image, root=root,
             cpus=number("CPUS", 2.0, 0.5, 16.0, float), memory_mib=number("MEMORY_MIB", 4096, 256, 65536),
@@ -122,10 +125,10 @@ class ImageInfo:
 
 
 def load_config_file(path: str) -> dict[str, str]:
-    """Read runner assignments (ODYTOR_RUNNER_*, or the temporary GIT_PLUS_RUNNER_*) from a root-owned file.
+    """Read runner assignments (REMOTEGEAR_RUNNER_*, or legacy ODYTOR_RUNNER_* / GIT_PLUS_RUNNER_*) from a root-owned file.
 
-    Anything else, or a writable file, is refused. Keys are returned under their ODYTOR_ names; the same setting
-    under both spellings with different values is refused.
+    Anything else, or a writable file, is refused. Keys are returned under their REMOTEGEAR_ names; the same setting
+    under multiple spellings with different values is refused.
     """
     info = os.stat(path)
     if info.st_uid != 0 or info.st_mode & 0o022:
@@ -136,7 +139,7 @@ def load_config_file(path: str) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
-        if not sep or not re.fullmatch(r"(?:ODYTOR|GIT_PLUS)_RUNNER_[A-Z_]+", key.strip()):
+        if not sep or not re.fullmatch(r"(?:REMOTEGEAR|ODYTOR|GIT_PLUS)_RUNNER_[A-Z_]+", key.strip()):
             raise SetupError("config", f"Invalid runner configuration line {number}.")
         raw[key.strip()] = value.strip().strip("'\"")
     try:
@@ -146,7 +149,7 @@ def load_config_file(path: str) -> dict[str, str]:
 
 
 def _runtime_config() -> RunnerConfig:
-    """Process environment, overlaid by the optional root-owned file named by ODYTOR_RUNNER_CONFIG."""
+    """Process environment, overlaid by the optional root-owned file named by REMOTEGEAR_RUNNER_CONFIG."""
     try:
         path = lookup("RUNNER_CONFIG")
     except EnvConflictError as exc:
@@ -154,9 +157,9 @@ def _runtime_config() -> RunnerConfig:
     if not path:
         return RunnerConfig.load()
     try:
-        # file values take precedence over the process environment, as before; a same-setting conflict across the two
+        # file values take precedence over the process environment, as before; a same-setting conflict across
         # spellings is resolved by lookup() inside RunnerConfig.load
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ODYTOR_RUNNER_", "GIT_PLUS_RUNNER_"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("REMOTEGEAR_RUNNER_", "ODYTOR_RUNNER_", "GIT_PLUS_RUNNER_"))}
         return RunnerConfig.load({**env, **with_prefix(os.environ, "RUNNER_"), **load_config_file(path)})
     except OSError as exc:
         raise SetupError("config", f"Cannot read the runner configuration file: {exc.strerror}.") from exc
@@ -222,12 +225,13 @@ def _container_args(cfg: RunnerConfig, name: str, image: ImageInfo, *, test: boo
 
 def _parse_report(stdout: bytes) -> dict | None:
     for line in reversed(stdout.decode("utf-8", "replace").splitlines()):
-        if line.startswith(MARK):
-            try:
-                value = json.loads(line[len(MARK):])
-            except ValueError:
-                return None
-            return value if isinstance(value, dict) else None
+        for mark in (MARK, *LEGACY_MARKS):
+            if line.startswith(mark):
+                try:
+                    value = json.loads(line[len(mark):])
+                except ValueError:
+                    return None
+                return value if isinstance(value, dict) else None
     return None
 
 
@@ -239,9 +243,11 @@ def _kill_container(cfg: RunnerConfig, name: str) -> None:
 
 
 def _forward_stderr_progress(line: str) -> None:
-    if line.startswith("ODYTOR_PROGRESS:"):
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+    for prefix in (PROGRESS_PREFIX, *LEGACY_PROGRESS_PREFIXES):
+        if line.startswith(prefix):
+            sys.stderr.write(PROGRESS_PREFIX + line[len(prefix):] + "\n")
+            sys.stderr.flush()
+            return
 
 
 def _run_container(cfg: RunnerConfig, name: str, args: list[str], timeout: float, *,
@@ -258,7 +264,7 @@ def _run_container(cfg: RunnerConfig, name: str, args: list[str], timeout: float
 
 def _prepare(cfg: RunnerConfig, job_id: str, image: ImageInfo, requirements: str, job_dir: Path):
     def build(tmp: Path) -> dict:
-        sys.stderr.write("ODYTOR_PROGRESS:" + json.dumps({"type": "phase", "phase": "preparing_dependencies", "message": "Preparing dependency environment"}) + "\n")
+        sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "preparing_dependencies", "message": "Preparing dependency environment"}) + "\n")
         sys.stderr.flush()
         prep = job_dir / "prep"
         prep.mkdir(mode=0o755)
@@ -365,7 +371,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             job["requirements"], job["overlay_paths"] = "", ()
             return job
         if spec.kind == "playwright_spec":
-            from odytor.profile import validate_playwright_spec_selectors, validate_repo_path
+            from remotegear.profile import validate_playwright_spec_selectors, validate_repo_path
             pw_cfg = header.get("playwright_spec") if isinstance(header.get("playwright_spec"), dict) else {}
             selected, parsed = validate_playwright_spec_selectors(
                 header.get("selectors"),
@@ -386,7 +392,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             job["overlay_paths"] = ()
             return job
         if spec.kind in ("linter", "typechecker", "builder", "c_test"):
-            from odytor.profile import validate_path_selectors
+            from remotegear.profile import validate_path_selectors
             job["selectors"] = validate_path_selectors(header.get("selectors"))
             job["requirements"], job["overlay_paths"] = "", ()
             return job
@@ -420,7 +426,7 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
         timeout=job["timeout"] + 60, memory_mib=cfg.memory_mib,
         tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib}m", f"{WORK_DIR}:rw,nosuid,nodev,exec,size={cfg.work_mib}m"],
         env={}, command=[f"{INPUT_DIR}/harness.py", "test"])
-    sys.stderr.write("ODYTOR_PROGRESS:" + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
+    sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
     sys.stderr.flush()
     outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90)
     result["sandbox"] = {
@@ -496,7 +502,7 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
                 "selectors": list(job.get("selectors") or ()), "playwright_spec": job.get("playwright_spec", {})}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     else:
-        from odytor.profile import build_profile_argv
+        from remotegear.profile import build_profile_argv
         argv = build_profile_argv(job["profile"], tuple(job.get("selectors") or ()))
         spec = {"kind": job["kind"], "profile": job["profile"], "argv": argv, "selectors": list(job.get("selectors") or ()),
                 "timeout": job["timeout"], "limits": limits}
@@ -512,7 +518,7 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
         cfg, name, image, test=True, workspace=job_dir.name, mounts=mounts, timeout=job["timeout"] + 60,
         memory_mib=cfg.memory_mib, env={}, tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib}m",
                                                   f"{WORK_DIR}:rw,nosuid,nodev,exec,size={cfg.work_mib}m"], command=command)
-    sys.stderr.write("ODYTOR_PROGRESS:" + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
+    sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
     sys.stderr.flush()
     outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
     result["sandbox"] = {
@@ -602,7 +608,7 @@ def reap_orphan_containers(cfg: RunnerConfig, *, strict: bool = False) -> list[s
     reaped = []
     for line in listing.stdout.decode("utf-8", "replace").splitlines():
         name, _, workspace = line.partition(" ")
-        if not re.fullmatch(r"gp-(?:run|prep)-[0-9]+-[0-9a-f]{8}", name) or not re.fullmatch(r"job-[0-9]+-[0-9a-f]{8}", workspace):
+        if not re.fullmatch(r"(?:rg|gp)-(?:run|prep)-[0-9]+-[0-9a-f]{8}", name) or not re.fullmatch(r"job-[0-9]+-[0-9a-f]{8}", workspace):
             continue
         if _lock_free(cfg.root / "jobs" / workspace / ".lock"):
             _kill_container(cfg, name)
@@ -796,7 +802,7 @@ def _emit(result: dict) -> None:
         sys.stdout.write(json.dumps(result, separators=(",", ":")))
         sys.stdout.flush()
     except (BrokenPipeError, OSError):
-        pass  # the client is gone; the workspace is already removed and Odytor records the loss
+        pass  # the client is gone; the workspace is already removed and RemoteGear records the loss
 
 
 def _admin(command: str) -> int:
@@ -812,7 +818,7 @@ def _admin(command: str) -> int:
 def main() -> int:
     if sys.argv[1:]:
         if sys.argv[1:] not in (["check"], ["gc"]):
-            sys.stderr.write("usage: odytor-runner [check|gc]   (no arguments: serve one job on stdin)\n")
+            sys.stderr.write("usage: remotegear-runner [check|gc]   (no arguments: serve one job on stdin)\n")
             return 2
         return _admin(sys.argv[1])
     for sig in (signal.SIGTERM, signal.SIGHUP):

@@ -1,4 +1,4 @@
-"""Maintainer-defined test profile, shared by Odytor and the runner (standard library only)."""
+"""Maintainer-defined test profile, shared by RemoteGear and the runner (standard library only)."""
 from __future__ import annotations
 
 import hashlib
@@ -477,7 +477,7 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
                 raise ProfileError(f"Invalid {NODE_PROFILE} settings for {repo}.")
             extra[NODE_PROFILE] = {"test_dirs": tuple(d.rstrip("/") for d in node_dirs)}
         if BROWSER_PROFILE in entry:
-            from odytor.browser_spec import SpecError, validate_serve
+            from remotegear.browser_spec import SpecError, validate_serve
             table = entry[BROWSER_PROFILE]
             try:
                 if not isinstance(table, dict):

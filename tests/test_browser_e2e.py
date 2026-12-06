@@ -17,13 +17,13 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 
-from odytor.config import RunSettings, Settings, WorkspaceSettings
-from odytor.server import create_server
+from remotegear.config import RunSettings, Settings, WorkspaceSettings
+from remotegear.server import create_server
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
-IMAGE = os.environ.get('ODYTOR_TEST_BROWSER_IMAGE')
+IMAGE = os.environ.get('REMOTEGEAR_TEST_BROWSER_IMAGE') or os.environ.get('ODYTOR_TEST_BROWSER_IMAGE')
 pytestmark = pytest.mark.skipif(not (shutil.which('podman') and IMAGE),
-                                reason='needs podman and ODYTOR_TEST_BROWSER_IMAGE (a pinned local runner image with Chromium)')
+                                reason='needs podman and REMOTEGEAR_TEST_BROWSER_IMAGE (a pinned local runner image with Chromium)')
 FIXTURE = Path(__file__).parent / 'fixtures' / 'browser_app'
 TERMINAL = {'passed', 'failed', 'no_tests_collected', 'no_tests_executed', 'setup_error', 'timeout', 'canceled', 'completed'}
 MODELS = [{'name': 'alpha', 'score': 3, 'engine': 'llama'}, {'name': 'beta', 'score': 9, 'engine': 'vllm'}, {'name': 'gamma', 'score': 5, 'engine': 'llama'}]
@@ -64,14 +64,14 @@ def stack(tmp_path, monkeypatch, local_fetch, runner_root):
     def fake_client(cfg, remote=False, *, repo=None):
         yield client
 
-    monkeypatch.setattr('odytor.server.github_client', fake_client)
+    monkeypatch.setattr('remotegear.server.github_client', fake_client)
     cfg = Settings(
         github_token='t', github_api_url='https://api.github.com', auth_token=None, default_max_diff_lines=500, default_max_diff_bytes=1048576,
         allowed_repositories=('owner/repo',),
-        testing=RunSettings(runner_command=(sys.executable, '-m', 'odytor.sandbox'), policies_path=str(policy_dir / 'policy.toml'),
+        testing=RunSettings(runner_command=(sys.executable, '-m', 'remotegear.sandbox'), policies_path=str(policy_dir / 'policy.toml'),
                             data_dir=str(tmp_path / 'runs'), default_timeout=120, max_timeout=300),
         workspaces=WorkspaceSettings(data_dir=str(tmp_path / 'ws'), min_free_bytes=64 * 1024 * 1024),
-        artifacts=__import__('odytor.config', fromlist=['ArtifactSettings']).ArtifactSettings(data_dir=str(tmp_path / 'art')))
+        artifacts=__import__('remotegear.config', fromlist=['ArtifactSettings']).ArtifactSettings(data_dir=str(tmp_path / 'art')))
     server = create_server(cfg)
     yield server, head
     server.test_service.shutdown()

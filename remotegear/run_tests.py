@@ -1,6 +1,6 @@
 """test_run / test_result: exact-revision preparation on the trusted side, execution elsewhere.
 
-Odytor fetches, merges, applies the optional overlay and exports a credential-free tree
+RemoteGear fetches, merges, applies the optional overlay and exports a credential-free tree
 artifact. Only that artifact and a validated job description cross to the isolated runner.
 """
 from __future__ import annotations
@@ -10,14 +10,14 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from odytor.config import RunSettings
-from odytor.errors import APIError, GitPlusError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.git_workspace import GitWorkspace, pr_context, verify_context
-from odytor.github import GitHubClient, validate_repo, validate_sha
-from odytor.jobs import TERMINAL, JobService, QueuedJob, new_run_id
-from odytor.overlay import apply_overlay, validate_overlay
-from odytor.pr_conflicts import inspect_merge
-from odytor.profile import (NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY, ProfileError, RepoPolicy, validate_node_selectors,
+from remotegear.config import RunSettings
+from remotegear.errors import APIError, GitPlusError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.git_workspace import GitWorkspace, pr_context, verify_context
+from remotegear.github import GitHubClient, validate_repo, validate_sha
+from remotegear.jobs import TERMINAL, JobService, QueuedJob, new_run_id
+from remotegear.overlay import apply_overlay, validate_overlay
+from remotegear.pr_conflicts import inspect_merge
+from remotegear.profile import (NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY, ProfileError, RepoPolicy, validate_node_selectors,
                             validate_playwright_spec_selectors, validate_selectors)
 
 MODES = ("head", "prospective_merge")
@@ -215,7 +215,7 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             selected = validate_selectors(selectors, test_dirs)
         else:
             test_dirs = policy.test_dirs
-            from odytor.profile import validate_path_selectors
+            from remotegear.profile import validate_path_selectors
             selected = validate_path_selectors(selectors)
     except ProfileError as exc:
         raise ValidationError(str(exc)) from exc

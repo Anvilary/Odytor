@@ -2,9 +2,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from odytor.ci_control import control_ci
-from odytor.errors import APIError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.github import GitHubClient
+from remotegear.ci_control import control_ci
+from remotegear.errors import APIError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.github import GitHubClient
 
 SHA = "a" * 40
 FORK_SHA = "b" * 40

@@ -20,14 +20,14 @@ from pathlib import Path
 
 import pytest
 
-from odytor.config import RunSettings
-from odytor.jobs import JobService, QueuedJob, classify, make_subprocess_runner, new_run_id
-from odytor.profile import requirements_digest, validate_requirements
+from remotegear.config import RunSettings
+from remotegear.jobs import JobService, QueuedJob, classify, make_subprocess_runner, new_run_id
+from remotegear.profile import requirements_digest, validate_requirements
 
-KEYS = os.environ.get('ODYTOR_TEST_SSH_RUNNER_DIR')
-HOST = os.environ.get('ODYTOR_TEST_SSH_RUNNER_HOST', '127.0.0.1')
-PORT = os.environ.get('ODYTOR_TEST_SSH_RUNNER_PORT', '2222')
-pytestmark = pytest.mark.skipif(not KEYS, reason='needs ODYTOR_TEST_SSH_RUNNER_DIR (a provisioned runner VM)')
+KEYS = os.environ.get('REMOTEGEAR_TEST_SSH_RUNNER_DIR') or os.environ.get('ODYTOR_TEST_SSH_RUNNER_DIR')
+HOST = os.environ.get('REMOTEGEAR_TEST_SSH_RUNNER_HOST') or os.environ.get('ODYTOR_TEST_SSH_RUNNER_HOST', '127.0.0.1')
+PORT = os.environ.get('REMOTEGEAR_TEST_SSH_RUNNER_PORT') or os.environ.get('ODYTOR_TEST_SSH_RUNNER_PORT', '2222')
+pytestmark = pytest.mark.skipif(not KEYS, reason='needs REMOTEGEAR_TEST_SSH_RUNNER_DIR (a provisioned runner VM)')
 REQ = validate_requirements('pytest==8.3.5\n')
 SPEC = requirements_digest(REQ)
 SSH_OPTS = ['-T', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',

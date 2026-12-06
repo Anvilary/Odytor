@@ -1,10 +1,10 @@
 """Guarded publication: plan is read-only, apply is bound to exact inputs, uncertain outcomes are reconciled."""
 import pytest
 
-from odytor.config import WorkspaceSettings
-from odytor.errors import APIError, GitOperationError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.publish import PlanStore, apply_publication, plan_publication
-from odytor.workspace import VersionConflictError, WorkspaceRepo, WorkspaceService, open_workspace
+from remotegear.config import WorkspaceSettings
+from remotegear.errors import APIError, GitOperationError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.publish import PlanStore, apply_publication, plan_publication
+from remotegear.workspace import VersionConflictError, WorkspaceRepo, WorkspaceService, open_workspace
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
 OWNER = 'alice'
@@ -186,7 +186,7 @@ def test_apply_requires_explicit_authorization_and_the_exact_confirmation(stack)
     w, p = approved(stack)
     with pytest.raises(SecurityError, match='explicit user approval') as info:
         apply(stack, p['plan_id'], p['confirmation'], authorized=False)
-    from odytor.diagnostics import safe_payload
+    from remotegear.diagnostics import safe_payload
     assert 'REDACTED' not in safe_payload(info.value.to_dict())['error']  # the refusal must stay readable after payload redaction
     with pytest.raises(SecurityError, match='explicit user approval'):
         apply(stack, p['plan_id'], p['confirmation'], authorized='true')
@@ -377,12 +377,12 @@ def test_a_rejected_fork_push_leaves_the_plan_applicable(fork_stack, monkeypatch
 
 
 def test_the_fork_write_grant_set_includes_publication_and_nothing_broader():
-    from odytor.github import FORK_WRITE_OPERATIONS
+    from remotegear.github import FORK_WRITE_OPERATIONS
     assert FORK_WRITE_OPERATIONS == frozenset({'quick_fix', 'workspace_publish'})
 
 
 def test_cryptographically_bound_approval_token_verification(stack):
-    from odytor.publish import verify_approval_token
+    from remotegear.publish import verify_approval_token
     service, plans, client, repo, head, open_ws = stack
     w, v = edited(stack)
     p = plan(stack, w, v)
@@ -401,7 +401,7 @@ def test_cryptographically_bound_approval_token_verification(stack):
 
 def test_plan_and_apply_pr_body_draft_only_and_invariants(stack):
     from unittest.mock import MagicMock
-    from odytor.publish import plan_pr_body, apply_pr_body
+    from remotegear.publish import plan_pr_body, apply_pr_body
     service, plans, client, repo, head, open_ws = stack
 
     # Setup PR: open, draft=True

@@ -1,4 +1,4 @@
-"""Browser scenario schema, shared by Odytor and the runner (standard library only).
+"""Browser scenario schema, shared by RemoteGear and the runner (standard library only).
 
 A scenario is data: a small ordered list of typed steps against an application served inside the sandbox.
 There is no unrestricted JavaScript evaluation, no arbitrary URL, no file upload and no download: every

@@ -1,6 +1,6 @@
 """Unit tests for deterministic browser network request counting, reset scopes, and assertions."""
 import pytest
-from odytor.browser_driver import Run, count_requests, execute_step, summarize_network
+from remotegear.browser_driver import Run, count_requests, execute_step, summarize_network
 
 
 def test_network_request_counting_and_reset_scopes():

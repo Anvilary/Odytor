@@ -6,8 +6,8 @@ import json
 import os
 import sys
 
-_PATH = os.environ.get("ODYTOR_EVENTS")
-_STREAM = os.environ.get("ODYTOR_STREAM_EVENTS")
+_PATH = os.environ.get("REMOTEGEAR_EVENTS") or os.environ.get("ODYTOR_EVENTS")
+_STREAM = os.environ.get("REMOTEGEAR_STREAM_EVENTS") or os.environ.get("ODYTOR_STREAM_EVENTS")
 _MAX_TEXT = 400
 _MAX_IDS = 20000
 
@@ -20,10 +20,11 @@ def _emit(**event):
         except Exception:
             pass
 
+
 def _progress(**event):
     if _STREAM:
         try:
-            sys.stderr.write("\nODYTOR_PROGRESS:" + json.dumps({"phase": "executing_tests", **event}) + "\n")
+            sys.stderr.write("\nREMOTEGEAR_PROGRESS:" + json.dumps({"phase": "executing_tests", **event}) + "\n")
             sys.stderr.flush()
         except Exception:
             pass
