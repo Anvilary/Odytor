@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from remotegear.config import WorkspaceSettings
-from remotegear.diagnostics import safe_text
+from remotegear.diagnostics import REDACTION_MARKERS, redact_source_text, safe_text
 from remotegear.errors import GitOperationError, GitPlusError, SecurityError, ValidationError
 from remotegear.git_workspace import GitWorkspace
 from remotegear.github import validate_sha
@@ -385,29 +385,74 @@ class WorkspaceService:
             return {**self._ident(record), "path": path, "symlink_target": target, "type": "symlink"}
         cap = min(max(int(max_bytes), 256), READ_MAX_BYTES)
         data = repository.git("cat-file", "blob", oid)
-        base = {**self._ident(record), "path": path, "mode": mode, "blob_sha": oid, "size_bytes": len(data)}
+        content_sha256 = hashlib.sha256(data).hexdigest()
+        base = {**self._ident(record), "path": path, "mode": mode, "blob_sha": oid,
+                "content_sha256": content_sha256, "size_bytes": len(data)}
         if b"\0" in data[:8192]:
-            return {**base, "binary": True, "lines": []}
+            return {**base, "binary": True, "lines": [], "complete": False, "truncated": False,
+                    "redacted": False, "redaction_count": 0, "lossless": False}
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            return {**base, "binary": True, "lines": [], "note": "Not valid UTF-8."}
-        lines = text.split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()
-        total = len(lines)
+            return {**base, "binary": True, "lines": [], "note": "Not valid UTF-8.",
+                    "complete": False, "truncated": False, "redacted": False, "redaction_count": 0, "lossless": False}
+        raw_lines = text.split("\n")
+        if raw_lines and raw_lines[-1] == "":
+            raw_lines.pop()
+        clean_full, full_hits = redact_source_text(text)
+        clean_lines = clean_full.split("\n")
+        if clean_lines and clean_lines[-1] == "":
+            clean_lines.pop()
+        # Defensive guard: fall back to per-line count alignment if line counts ever diverge
+        if len(clean_lines) != len(raw_lines):
+            clean_lines = [redact_source_text(ln)[0] for ln in raw_lines]
+        total = len(raw_lines)
         stop = min(end_line or start_line + READ_MAX_LINES - 1, start_line + READ_MAX_LINES - 1, total)
         out, used = [], 0
+        redacted_line_count = 0
+        line_truncated = False
         for number in range(start_line, stop + 1):
-            line = lines[number - 1]
-            used += len(line.encode("utf-8")) + 1
-            if used > cap and out:
-                stop = number - 1
+            raw_line = raw_lines[number - 1]
+            clean_line = clean_lines[number - 1]
+            if clean_line != raw_line:
+                redacted_line_count += 1
+            line_bytes = len(clean_line.encode("utf-8")) + 1
+            if used + line_bytes > cap:
+                if out:
+                    stop = number - 1
+                    break
+                # Single line exceeds cap: clip at UTF-8 boundary and mark truncated/non-lossless.
+                clipped = clean_line.encode("utf-8")[:max(1, cap - 1)].decode("utf-8", errors="ignore")
+                out.append({"n": number, "text": clipped})
+                stop = number
+                line_truncated = True
                 break
-            out.append({"n": number, "text": line})
-        return {**base, "binary": False, "total_lines": total, "start_line": start_line, "end_line": stop if out else start_line - 1,
-                "lines": out, "complete": stop >= total and start_line == 1,
-                "next_start_line": stop + 1 if stop < total else None, "ends_with_newline": text.endswith("\n")}
+            used += line_bytes
+            out.append({"n": number, "text": clean_line})
+        complete = (stop >= total and start_line == 1 and not line_truncated)
+        truncated = (not complete) or line_truncated
+        redacted = redacted_line_count > 0
+        redaction_count = full_hits if (complete and redacted) else redacted_line_count
+        lossless = complete and not redacted and not truncated
+        rep_text = "\n".join(item["text"] for item in out)
+        if out and text.endswith("\n") and stop >= total and not line_truncated:
+            rep_text += "\n"
+        rep_sha256 = hashlib.sha256(rep_text.encode("utf-8")).hexdigest()
+        res: dict[str, Any] = {
+            **base, "binary": False, "total_lines": total, "start_line": start_line,
+            "end_line": stop if out else start_line - 1, "lines": out,
+            "representation_sha256": rep_sha256,
+            "complete": complete, "truncated": truncated,
+            "redacted": redacted, "redaction_count": redaction_count, "lossless": lossless,
+            "next_start_line": stop + 1 if stop < total else None,
+            "ends_with_newline": text.endswith("\n"),
+        }
+        if not lossless:
+            res["reconstruction_warning"] = (
+                "Returned file view is not a lossless full-file representation (partial, truncated, or redacted). "
+                "Prefer workspace_edit(operation='replace') or operation='patch' to preserve untouched regions."
+            )
+        return res
 
     def batch_read(self, ws_id: str, owner: str, *, paths: list[str], max_files: int = 20) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="read")
@@ -424,7 +469,13 @@ class WorkspaceService:
                 results[clean_p] = self.read(ws_id, owner, path=clean_p)
             except Exception as err:
                 results[clean_p] = {"error": str(err), "path": clean_p}
-        return {**self._ident(record), "files": results, "count": len(results)}
+        valid = [v for v in results.values() if isinstance(v, dict) and "error" not in v]
+        return {
+            **self._ident(record), "files": results, "count": len(results),
+            "any_redacted": any(v.get("redacted") is True for v in valid),
+            "any_truncated": any(v.get("truncated") is True for v in valid),
+            "all_lossless": bool(valid) and all(v.get("lossless") is True for v in valid) and len(valid) == len(results),
+        }
 
     def search(self, ws_id: str, owner: str, *, pattern: str, path: str = "", fixed: bool = True, ignore_case: bool = False,
                max_results: int = SEARCH_MAX_RESULTS) -> dict[str, Any]:
@@ -614,7 +665,8 @@ class WorkspaceService:
             raise ValidationError(f"{path}: content exceeds the {self.cfg.max_file_bytes}-byte file limit.", {"stage": "limits"})
         return data
 
-    def write_file(self, ws_id: str, owner: str, *, expected_version: int, path: str, content: str, create: bool = True) -> dict[str, Any]:
+    def write_file(self, ws_id: str, owner: str, *, expected_version: int, path: str, content: str, create: bool = True,
+                   allow_lossy_markers: bool = False) -> dict[str, Any]:
         path = _write_path(path)
         data = self._check_content(path, content)
 
@@ -628,6 +680,16 @@ class WorkspaceService:
             else:
                 if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                     raise ValidationError(f"{path} exists and is not a regular file.", {"stage": "path"})
+                if not allow_lossy_markers:
+                    existing_text = self._blob_text(repository, path, entry)
+                    introduced = [m for m in REDACTION_MARKERS if content.count(m) > existing_text.count(m)]
+                    if introduced:
+                        raise ValidationError(
+                            f"Refusing to overwrite {path} with content introducing redaction or truncation markers "
+                            f"({', '.join(introduced)}) not present in the original blob. Use operation='replace' or "
+                            f"operation='patch' to preserve untouched regions, or pass allow_lossy_markers=true if intentional.",
+                            {"stage": "source_integrity", "path": path, "introduced_markers": introduced},
+                        )
                 mode = entry[0]
             oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
             repository.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}")

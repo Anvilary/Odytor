@@ -1,4 +1,4 @@
-"""Bounded, credential-redacted diagnostics and truncation integrity."""
+"""Bounded, credential-redacted diagnostics, source integrity, and truncation tracking."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import json
 import os
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 TRUNCATION_MARKER = "\n[output truncated]"
+REDACTION_MARKERS = ("[REDACTED]", "[REDACTED PRIVATE KEY]", "[output truncated]")
 DEFAULT_TEXT_LIMIT = 8192
 DEFAULT_PAYLOAD_LIMIT = 262144
 MIN_PAYLOAD_LIMIT, MAX_PAYLOAD_LIMIT = 16384, 4 * 1024 * 1024
@@ -23,30 +25,143 @@ def set_payload_limit(limit: int) -> None:
         raise ValueError(f"Response limit must be between {MIN_PAYLOAD_LIMIT} and {MAX_PAYLOAD_LIMIT} bytes.")
     _payload_limit = limit
 
+
 _CONTROL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_TOKEN_RE = re.compile(r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+|\bBearer\s+[^\s,;]+", re.I)
+_TOKEN_RE = re.compile(
+    r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+|"
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|"
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|"
+    r"\bBearer\s+[^\s,;]+",
+    re.I,
+)
+_SOURCE_TOKEN_RE = re.compile(
+    r"(?:github_pat_[A-Za-z0-9_]{20,}|"
+    r"gh[pousr]_[A-Za-z0-9_]{20,}|"
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|"
+    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|"
+    r"\bsk-(?:live|test|proj|ant-)?[A-Za-z0-9_-]{20,}\b|"
+    r"\bglpat-[A-Za-z0-9_-]{20,}\b|"
+    r"\bnpm_[A-Za-z0-9]{20,}\b|"
+    r"\bpypi-[A-Za-z0-9_-]{20,}\b|"
+    r"\bAIza[0-9A-Za-z_-]{35}\b)"
+)
+_SOURCE_BEARER_RE = re.compile(r"\b(Bearer\s+)([A-Za-z0-9._~+/-]{20,}=*)")
 _HEADER_RE = re.compile(r"(?im)\b(authorization|proxy-authorization|set-cookie|cookie)\s*:[^\r\n]*")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----|$)"
 )
-_URL_USER_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,32}?://)[^\s/@]+@")
-_URL_QUERY_RE = re.compile(r"https?://[^\s#]+", re.I)
+_URL_USER_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,32}?://)([^\s/@]+)@")
+_URL_WITH_QUERY_RE = re.compile(r"https?://[^\s<>'\"#)\]]+\?[^\s<>'\"#)\]]+", re.I)
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "id_token", "refresh_token", "auth", "sig", "signature",
+    "key", "api_key", "apikey", "secret", "client_secret", "password", "passwd", "pwd",
+    "credential", "session", "session_id", "jwt", "sas", "sv", "se", "sp", "sr",
+    "x-amz-signature", "x-amz-credential", "x-amz-security-token", "private_key",
+})
 _SECRET_RE = re.compile(
     r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|credential|api[_-]?key))"
     r"((?:[\w-]+)[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s&;,]+)"
 )
+_SOURCE_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|passwd|credential|api[_-]?key))"
+    r"((?:[\w-]+)\s*[:=]\s*)"
+    r"([\"'])([^\"'\r\n]{16,})\2"
+)
+
+_PLACEHOLDER_WORDS = (
+    "example", "placeholder", "dummy", "changeme", "replace_with", "your_", "your-",
+    "<your", "redacted", "sample", "fixture", "not-a-secret", "fake_", "test_",
+    "xxxxx", "000000", "1234567890", "abcdef0123",
+)
+
+# Machine-consumed structured identifiers that must never be corrupted by regex redaction.
+_PROTOCOL_PRESERVE_KEYS = frozenset({
+    "base64", "chunk", "data_uri",
+    "approval_token", "confirmation", "confirm",
+    "patch_sha256", "blob_sha", "content_sha256", "representation_sha256",
+    "tree", "source_tree", "base_tree", "effective_tree", "pr_tree", "merge_tree", "head_tree",
+    "head_sha", "base_sha", "expected_head", "expected_base", "new_sha", "old_sha",
+    "current_body_digest", "replacement_body_digest", "sha256", "requirements_sha256",
+    "cache_key", "idempotency_key", "next_cursor", "workspace_id", "run_id", "plan_id",
+    "campaign_id", "artifact_id", "session_id",
+})
 
 
-def redact_text(value: str) -> str:
-    """Normalize Unicode, then redact sensitive credentials and control characters."""
-    text = value.encode("utf-8", errors="replace").decode("utf-8")
+def _looks_like_placeholder(value: str) -> bool:
+    low = value.strip().lower()
+    if not low:
+        return True
+    if low.startswith(("<", "${", "$", "{{", "%(")) or low.endswith((">", "}", ")")):
+        return True
+    if any(word in low for word in _PLACEHOLDER_WORDS):
+        return True
+    if low in {"none", "null", "true", "false", "undefined", "empty", "unset", "secret", "password", "token"}:
+        return True
+    # Repeated single character or tiny alphabet (e.g. "aaaaaaaaaaaaaaaaaaaa")
+    if len(set(low)) <= 3:
+        return True
+    return False
+
+
+def _looks_like_real_secret(value: str) -> bool:
+    if len(value) < 16 or _looks_like_placeholder(value):
+        return False
+    if any(ch.isspace() for ch in value):
+        return False
+    if value.startswith(("http://", "https://", "/", "./", "../")):
+        return False
+    classes = sum((
+        any(c.islower() for c in value),
+        any(c.isupper() for c in value),
+        any(c.isdigit() for c in value),
+        any(not c.isalnum() for c in value),
+    ))
+    is_hex_like = len(value) >= 32 and all(c in "0123456789abcdefABCDEF" for c in value)
+    return classes >= 3 or (classes >= 2 and len(value) >= 24) or is_hex_like
+
+
+def _redact_env_secrets(text: str, *, min_len: int = 4) -> tuple[str, int]:
+    count = 0
     for key, secret in os.environ.items():
-        if len(secret) >= 4 and any(
+        if len(secret) >= min_len and any(
             marker in key.upper()
             for marker in ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY", "API_KEY")
         ):
-            text = text.replace(secret, "[REDACTED]" + "\n" * secret.count("\n"))
+            if secret in text:
+                hits = text.count(secret)
+                count += hits
+                text = text.replace(secret, "[REDACTED]" + "\n" * secret.count("\n"))
+    return text, count
+
+
+def _redact_url_query(url: str, *, source_mode: bool = False) -> tuple[str, int]:
+    base, sep, query = url.partition("?")
+    if not sep or not query:
+        return url, 0
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if not pairs:
+        return url, 0
+    redacted_parts: list[str] = []
+    hits = 0
+    for raw_pair in query.split("&"):
+        k, eq, v = raw_pair.partition("=")
+        k_norm = k.strip().lower()
+        if eq and k_norm in _SENSITIVE_QUERY_KEYS and v:
+            if not source_mode or (len(v) >= 8 and not _looks_like_placeholder(v)):
+                redacted_parts.append(f"{k}=[REDACTED]")
+                hits += 1
+                continue
+        redacted_parts.append(raw_pair)
+    if hits == 0:
+        return url, 0
+    return f"{base}?{'&'.join(redacted_parts)}", hits
+
+
+def redact_text(value: str) -> str:
+    """Normalize Unicode, then redact sensitive credentials and control characters in untrusted evidence."""
+    text = value.encode("utf-8", errors="replace").decode("utf-8")
+    text, _ = _redact_env_secrets(text, min_len=4)
     text = _CONTROL_RE.sub("", text)
     text = _PRIVATE_KEY_RE.sub(
         lambda match: "[REDACTED PRIVATE KEY]" + "\n" * match.group(0).count("\n"),
@@ -55,12 +170,78 @@ def redact_text(value: str) -> str:
     text = _HEADER_RE.sub(lambda m: m.group(1) + ": [REDACTED]", text)
     text = _TOKEN_RE.sub("[REDACTED]", text)
     text = _URL_USER_RE.sub(r"\1[REDACTED]@", text)
-    text = _URL_QUERY_RE.sub(
-        lambda m: m.group(0).partition("?")[0] + "?[REDACTED]" if "?" in m.group(0) else m.group(0),
-        text,
-    )
+    text = _URL_WITH_QUERY_RE.sub(lambda m: _redact_url_query(m.group(0), source_mode=False)[0], text)
     text = _SECRET_RE.sub(r"\1[REDACTED]", text)
     return text
+
+
+def redact_source_text(value: str) -> tuple[str, int]:
+    """Precision secret redaction for repository source files without corrupting code, docs, or benign URLs.
+
+    Returns (sanitized_text, redaction_count). When redaction_count == 0, the returned text is byte-for-byte
+    identical to the UTF-8 normalized source text.
+    """
+    text = value.encode("utf-8", errors="replace").decode("utf-8")
+    total_hits = 0
+
+    text, env_hits = _redact_env_secrets(text, min_len=8)
+    total_hits += env_hits
+
+    def _sub_key(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        total_hits += 1
+        return "[REDACTED PRIVATE KEY]" + "\n" * match.group(0).count("\n")
+
+    text = _PRIVATE_KEY_RE.sub(_sub_key, text)
+
+    def _sub_token(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        if _looks_like_placeholder(match.group(0)):
+            return match.group(0)
+        total_hits += 1
+        return "[REDACTED]"
+
+    text = _SOURCE_TOKEN_RE.sub(_sub_token, text)
+
+    def _sub_bearer(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        token = match.group(2)
+        if not _looks_like_real_secret(token):
+            return match.group(0)
+        total_hits += 1
+        return f"{match.group(1)}[REDACTED]"
+
+    text = _SOURCE_BEARER_RE.sub(_sub_bearer, text)
+
+    def _sub_url_user(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        userinfo = match.group(2)
+        _, sep, password = userinfo.partition(":")
+        if sep and password and not _looks_like_placeholder(password) and password not in {"pass", "password", "***"}:
+            total_hits += 1
+            return f"{match.group(1)}[REDACTED]@"
+        return match.group(0)
+
+    text = _URL_USER_RE.sub(_sub_url_user, text)
+
+    def _sub_url_query(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        cleaned, hits = _redact_url_query(match.group(0), source_mode=True)
+        total_hits += hits
+        return cleaned
+
+    text = _URL_WITH_QUERY_RE.sub(_sub_url_query, text)
+
+    def _sub_secret_assign(match: re.Match[str]) -> str:
+        nonlocal total_hits
+        val = match.group(3)
+        if not _looks_like_real_secret(val):
+            return match.group(0)
+        total_hits += 1
+        return f"{match.group(1)}{match.group(2)}[REDACTED]{match.group(2)}"
+
+    text = _SOURCE_SECRET_ASSIGN_RE.sub(_sub_secret_assign, text)
+    return text, total_hits
 
 
 def safe_text_tracked(
@@ -68,6 +249,8 @@ def safe_text_tracked(
     limit: int | None = DEFAULT_TEXT_LIMIT,
     *,
     max_bytes: int | None = None,
+    source_mode: bool = False,
+    protocol_preserve: bool = False,
 ) -> tuple[str, bool]:
     """Redact secrets and truncate with explicit truncation tracking.
 
@@ -75,7 +258,12 @@ def safe_text_tracked(
     Ensures multi-byte UTF-8 boundaries are preserved and appends TRUNCATION_MARKER
     when truncation occurs.
     """
-    text = redact_text(value)
+    if protocol_preserve:
+        text, _ = _redact_env_secrets(value.encode("utf-8", errors="replace").decode("utf-8"), min_len=8)
+    elif source_mode:
+        text, _ = redact_source_text(value)
+    else:
+        text = redact_text(value)
     char_cut = limit is not None and len(text) > limit
 
     raw_bytes = text.encode("utf-8")
@@ -117,18 +305,17 @@ def safe_payload(
     *,
     max_bytes: int | None = None,
     total_bytes: int | None = None,
+    source_mode: bool = False,
 ) -> Any:
     """Enforce credential redaction and truncation tracking across arbitrary nested structures.
 
     Invariant: Whenever content is truncated, set diff_complete=False, complete=False,
-    and evidence_complete=False. Populate truncated_fields with exact field paths.
+    lossless=False, and evidence_complete=False. Populate truncated_fields with exact field paths.
     """
     if total_bytes is None:
         total_bytes = _payload_limit
     if total_bytes < 512:
         raise ValueError("total_bytes must be at least 512.")
-    # With the default per-string limit, caller-bounded fields (diff, content, patch, log, chunk)
-    # are bounded by their explicit window limits and by the response budget instead of DEFAULT_TEXT_LIMIT.
     exempt = ("diff", "content", "patch", "log", "chunk", "base64", "data_uri") if limit == DEFAULT_TEXT_LIMIT else ()
     result, _, _ = _safe_payload_track(
         payload,
@@ -138,9 +325,9 @@ def safe_payload(
         seen=set(),
         depth=0,
         exempt_keys=exempt,
+        source_mode=source_mode,
     )
     if isinstance(result, dict):
-        # Per-string limits alone do not bound a response containing many records.
         cuts = list(result.get("truncated_fields", []))
         while len(json.dumps(result, ensure_ascii=True).encode()) > total_bytes:
             candidates = [(len(json.dumps(v, ensure_ascii=True)), k) for k, v in result.items()
@@ -151,10 +338,7 @@ def safe_payload(
             _, key = max(candidates)
             value = result[key]
             if isinstance(value, str):
-                # Remove an old marker before cutting again.
                 value = value.removesuffix(TRUNCATION_MARKER)
-                # Cut by the amount actually over budget (JSON-escaped size), not blindly in half, so a very large
-                # field keeps nearly all of the budget instead of about half of it.
                 excess = len(json.dumps(result, ensure_ascii=True).encode()) - total_bytes
                 encoded = len(json.dumps(value, ensure_ascii=True))
                 keep = int(len(value) * (encoded - excess) / encoded * 0.97) if encoded > excess > 0 else len(value) // 2
@@ -182,7 +366,7 @@ def safe_payload(
 def _mark_incomplete(value: Any) -> None:
     if isinstance(value, dict):
         for key in value:
-            if key == "complete" or key.endswith("_complete"):
+            if key in {"complete", "lossless", "all_lossless"} or key.endswith("_complete"):
                 value[key] = False
             else:
                 _mark_incomplete(value[key])
@@ -207,6 +391,8 @@ def _safe_payload_track(
     seen: set[int],
     depth: int,
     exempt_keys: tuple[str, ...] = (),
+    source_mode: bool = False,
+    protocol_preserve: bool = False,
 ) -> tuple[Any, list[str], bool]:
     """Internal recursive payload sanitizer tracking key paths and truncation."""
     if depth > MAX_RECURSION_DEPTH:
@@ -221,13 +407,19 @@ def _safe_payload_track(
         return "[circular reference]", [path], True
 
     if isinstance(value, str):
-        sanitized, was_cut = safe_text_tracked(value, limit=limit, max_bytes=max_bytes)
+        sanitized, was_cut = safe_text_tracked(
+            value, limit=limit, max_bytes=max_bytes,
+            source_mode=source_mode, protocol_preserve=protocol_preserve,
+        )
         paths = [key_path] if (was_cut and key_path) else ([] if not was_cut else ["<root>"])
         return sanitized, paths, was_cut
 
     if isinstance(value, (bytes, bytearray)):
         decoded = value.decode("utf-8", errors="replace")
-        sanitized, was_cut = safe_text_tracked(decoded, limit=limit, max_bytes=max_bytes)
+        sanitized, was_cut = safe_text_tracked(
+            decoded, limit=limit, max_bytes=max_bytes,
+            source_mode=source_mode, protocol_preserve=protocol_preserve,
+        )
         paths = [key_path] if (was_cut and key_path) else ([] if not was_cut else ["<root>"])
         return sanitized, paths, was_cut
 
@@ -243,6 +435,7 @@ def _safe_payload_track(
             max_bytes=max_bytes,
             seen=seen,
             depth=depth,
+            source_mode=source_mode,
         )
 
     if isinstance(value, dict):
@@ -254,13 +447,18 @@ def _safe_payload_track(
             evidence_incomplete = False
 
             for k, v in value.items():
-                child_key, key_cut = safe_text_tracked(str(k), limit=limit, max_bytes=max_bytes)
+                k_str = str(k)
+                child_key, key_cut = safe_text_tracked(
+                    k_str, limit=limit, max_bytes=max_bytes,
+                    protocol_preserve=(k_str in _PROTOCOL_PRESERVE_KEYS),
+                )
                 base_key = child_key
                 collision = 1
                 while child_key in result_dict:
                     collision += 1
                     child_key = f"{base_key} [duplicate {collision}]"
                 child_path = f"{key_path}.{child_key}" if key_path else child_key
+                child_preserve = protocol_preserve or (k_str in _PROTOCOL_PRESERVE_KEYS)
                 child_val, child_cuts, child_incomplete = _safe_payload_track(
                     v,
                     child_path,
@@ -268,6 +466,8 @@ def _safe_payload_track(
                     max_bytes=max_bytes,
                     seen=seen,
                     depth=depth + 1,
+                    source_mode=source_mode,
+                    protocol_preserve=child_preserve,
                 )
                 if key_cut or collision > 1:
                     child_cuts.append(child_path)
@@ -326,6 +526,8 @@ def _safe_payload_track(
                     max_bytes=max_bytes,
                     seen=seen,
                     depth=depth + 1,
+                    source_mode=source_mode,
+                    protocol_preserve=protocol_preserve,
                 )
                 result_list.append(child_val)
                 all_truncated.extend(child_cuts)

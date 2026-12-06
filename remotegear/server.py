@@ -237,7 +237,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
     workspaces = WorkspaceService(cfg.workspaces) if cfg.workspaces else None
     mcp.workspace_service = workspaces
 
-    def invoke_ws(workspace_id, call, *, limit=None):
+    def invoke_ws(workspace_id, call, *, limit=None, source_mode: bool = False):
         """Bind a workspace call to the authenticated caller; unknown, foreign and expired ids look identical."""
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
@@ -248,7 +248,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 raise ValidationError("Unknown workspace_id.")
             if not cfg.is_repo_allowed(record["repo"]):
                 raise SecurityError("This workspace's repository is no longer permitted by RemoteGear configuration.")
-            return safe_payload(call(owner), **({"limit": limit} if limit else {}))
+            return safe_payload(call(owner), **({"limit": limit} if limit else {}), source_mode=source_mode)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
@@ -285,7 +285,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             if mode == "file":
                 return workspaces.read(workspace_id, owner, path=path, start_line=start_line, end_line=end_line)
             return workspaces.symbols(workspace_id, owner, path=path)
-        return invoke_ws(workspace_id, call, limit=262144)
+        return invoke_ws(workspace_id, call, limit=262144, source_mode=True)
 
     @tool(annotations={"title": "Search Workspace Text", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="Search workspace text with git grep over the exact tree. fixed=true (default) matches the literal string; fixed=false uses an extended regular expression. path limits the search to a directory or file. Returns at most 100 matches with file, line and a clipped line of text, and says whether the result is complete.")
@@ -333,7 +333,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         # The patch window is bounded by max_lines and the response budget, so it gets a string limit to match
         # (the default 8 KiB per string would cut it mid-hunk).
         return invoke_ws(workspace_id, lambda owner: workspaces.diff(workspace_id, owner, against=against, path=path, max_lines=max_lines, offset=offset),
-                         limit=262144)
+                         limit=262144, source_mode=True)
 
     @tool(annotations={"title": "Run Workspace Tests", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
           description="Queue an isolated test run on the exact current tree of a workspace (expected_version must match, so you test what you last saw). profile is python-pytest (default; selectors are pytest paths or node ids), node-test (node --test; selectors are .mjs/.cjs/.js files or directories), or playwright-spec (selectors are spec paths or spec::title, or pass test_title), each only if the maintainer policy enables it. The tree is snapshotted at submission: later edits never change a running test. Same isolation as test_run: no network, no arbitrary commands or flags. Browser scenarios use browser_run. Poll test_result with the returned run_id; the result names the workspace version and tree that was tested. Requires a configured runner and a maintainer test policy for the repository.")
@@ -737,7 +737,8 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 policy_status = {"state": "invalid", "message": err.message}
             capabilities = describe_capabilities(cfg, policies=policies, service=service, remote=remote, principal=principal,
                                                  repo=repo, probe=probe_runner, runner_facts=facts,
-                                                 operations=tuple(registered), workspaces_enabled=workspaces is not None)
+                                                 operations=tuple(registered), workspaces_enabled=workspaces is not None,
+                                                 detailed=detailed)
             capabilities["policy_reload"] = policy_status
             return safe_payload(capabilities)
         except GitPlusError as err:

@@ -1,0 +1,17 @@
+# Maintainer execution policy for RemoteGear self-validation (RG-205).
+# Do not deploy to live production without explicit maintainer review and authorization.
+
+[repos."Anvilary/RemoteGear"]
+profile = "python-pytest"
+test_dirs = ["tests"]
+requirements = "remotegear-self.requirements.txt"
+profiles = ["python-pytest", "python-lint", "python-build"]
+
+[repos."Anvilary/RemoteGear".publish]
+exempt_paths = [
+    "remotegear/auth.py",
+    "remotegear/authorization.py",
+    "tests/test_auth.py",
+    "tests/test_auth_generic.py",
+    "tests/test_pat_routing.py",
+]

@@ -438,15 +438,32 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
     result["report"] = _parse_report(outcome.stdout)
 
 
+_TOOLS_PROBE_VERSION = 2
+_KNOWN_TOOL_KEYS = frozenset({
+    "python", "ruff", "mypy", "python-build",
+    "node", "npm", "npx", "pnpm", "eslint", "tsc",
+    "playwright", "playwright-test", "chromium",
+    "cmake", "make", "ctest", "compiler", "clang",
+})
+
 _TOOLS_SCRIPT = (
-    "import glob,json,os,shutil\n"
-    "out={'python':True,'node':bool(shutil.which('node'))}\n"
-    "try:\n import playwright\n out['playwright']=True\n"
-    "except Exception:\n out['playwright']=False\n"
+    "import glob,importlib.util,json,os,shutil\n"
+    "out={'python':True}\n"
+    "out['ruff']=bool(shutil.which('ruff') or importlib.util.find_spec('ruff'))\n"
+    "out['mypy']=bool(shutil.which('mypy') or importlib.util.find_spec('mypy'))\n"
+    "out['python-build']=bool(importlib.util.find_spec('build'))\n"
+    "out['node']=bool(shutil.which('node'))\n"
+    "out['npm']=bool(shutil.which('npm'))\n"
+    "out['npx']=bool(shutil.which('npx'))\n"
+    "out['pnpm']=bool(shutil.which('pnpm'))\n"
+    "out['eslint']=bool(shutil.which('eslint'))\n"
+    "out['tsc']=bool(shutil.which('tsc'))\n"
+    "out['playwright']=bool(importlib.util.find_spec('playwright'))\n"
     "out['playwright-test']=os.path.isfile('/usr/local/lib/node_modules/@playwright/test/package.json')\n"
     "out['chromium']=bool(glob.glob(os.environ.get('PLAYWRIGHT_BROWSERS_PATH','/ms-playwright')+'/chromium-*'))\n"
     "out['cmake']=bool(shutil.which('cmake'))\n"
     "out['make']=bool(shutil.which('make'))\n"
+    "out['ctest']=bool(shutil.which('ctest'))\n"
     "out['compiler']=bool(shutil.which('gcc') or shutil.which('clang') or shutil.which('cc'))\n"
     "out['clang']=bool(shutil.which('clang'))\n"
     "print(json.dumps(out))\n")
@@ -454,10 +471,10 @@ _TOOLS_SCRIPT = (
 
 def image_tools(cfg: RunnerConfig, image: ImageInfo) -> dict:
     """What the pinned image can actually run (observed once per image, then cached); never guessed from configuration."""
-    cache = cfg.root / f"image-{image.image_id}-tools.json"
+    cache = cfg.root / f"image-{image.image_id}-tools-v{_TOOLS_PROBE_VERSION}.json"
     try:
         observed = json.loads(cache.read_text())
-        if isinstance(observed, dict) and "playwright-test" in observed:
+        if isinstance(observed, dict) and _KNOWN_TOOL_KEYS <= set(observed):
             return observed
     except (OSError, ValueError):
         pass
@@ -468,17 +485,28 @@ def image_tools(cfg: RunnerConfig, image: ImageInfo) -> dict:
         tools = json.loads(probe_run.stdout.decode().strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"python": True, "node": False, "playwright": False, "chromium": False, "observed": False}
-    tools = {k: bool(v) for k, v in tools.items()
-             if k in {"python", "node", "playwright", "playwright-test", "chromium", "cmake", "make", "compiler", "clang"}}
+    tools = {k: bool(v) for k, v in tools.items() if k in _KNOWN_TOOL_KEYS}
     cfg.root.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(tools))
     return tools
 
 
 def profile_availability(tools: dict) -> dict:
-    return {name: {"version": spec.version, "kind": spec.kind,
-                   "installed": all(tools.get(t) for t in spec.tools), "missing_tools": [t for t in spec.tools if not tools.get(t)]}
-            for name, spec in REGISTRY.items()}
+    result: dict = {}
+    for name, spec in REGISTRY.items():
+        unobserved = [t for t in spec.tools if t not in tools]
+        missing = [t for t in spec.tools if t in tools and not tools[t]]
+        if missing:
+            installed: bool | None = False
+        elif unobserved:
+            installed = None
+        else:
+            installed = True
+        row: dict = {"version": spec.version, "kind": spec.kind, "installed": installed, "missing_tools": missing}
+        if unobserved:
+            row["unobserved_tools"] = unobserved
+        result[name] = row
+    return result
 
 
 def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job_dir: Path, result: dict,

@@ -1,0 +1,4 @@
+# Approved pinned requirements for Anvilary/RemoteGear self-validation.
+fastmcp==4.2.7
+pytest==9.2.0
+requests==2.34.2

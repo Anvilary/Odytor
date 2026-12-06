@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from remotegear.authorization import AUTHORIZATION_MODEL, mutation_authorization_metadata, require_user_authorization
 from remotegear.diagnostics import safe_text
 from remotegear.errors import APIError, GitOperationError, GitPlusError, RevisionMismatchError, SecurityError, ValidationError
 from remotegear.git_workspace import pr_context
@@ -306,8 +307,10 @@ def public_plan(plan: dict[str, Any], patch: bytes | None = None) -> dict[str, A
     out.update(created_at=_iso(plan["created_at"]), expires_at=_iso(plan["expires_at"]), github_mutations="none until publish_apply succeeds",
                required_authorization={"user_authorized": True, "confirm": plan["confirmation"],
                                        "approval_token": plan.get("approval_token"),
+                                       "agent_flag_is_independent_human_proof": False,
                                        "note": "Show this plan to the user. Call publish_apply only with their explicit approval, passing "
-                                               "user_authorized=true and the confirm text or approval_token above."})
+                                               "user_authorized=true and the confirm text or approval_token above. Agent-supplied flags are "
+                                               "policy gates, not independently verifiable proof of human consent."})
     if plan.get("result"):
         out["result"] = plan["result"]
     if patch is not None:
@@ -352,9 +355,7 @@ def apply_publication(client: Any, repo: str, plan_id: str, confirm: str, user_a
         raise ValidationError("Unknown plan_id.")
     if plan["state"] == "applied":
         return {**public_plan(plan), "idempotent_replay": True, "note": "This plan was already applied; nothing was written again."}
-    if user_authorized is not True:
-        raise SecurityError("Publishing writes to GitHub and needs explicit user approval. Pass user_authorized=true only after the user "
-                            "approved this exact plan.", {"required": "user_authorized"})
+    require_user_authorization(user_authorized, operation="Publishing")
     token_valid = False
     if approval_token:
         token_valid = verify_approval_token(plans.signing_key(), approval_token, plan_id, owner, plan["repo"],
@@ -581,11 +582,7 @@ def apply_pr_body(
             "idempotent_replay": True,
             "note": "This plan was already applied; nothing was written again.",
         }
-    if user_authorized is not True:
-        raise SecurityError(
-            "Updating the PR body writes to GitHub and needs explicit user approval. Pass user_authorized=true only after the user approved this exact plan.",
-            {"required": "user_authorized"},
-        )
+    require_user_authorization(user_authorized, operation="Updating the PR body")
     if not isinstance(confirm, str) or confirm != plan["confirmation"]:
         raise SecurityError(
             "The confirmation does not match this plan. It must quote the plan's confirmation text exactly.",

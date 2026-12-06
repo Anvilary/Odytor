@@ -49,26 +49,26 @@ REGISTRY: dict[str, ProfileSpec] = {
         PROFILE_NAME, PROFILE_VERSION, "pytest", "python", "pytest on an exact tree with maintainer-approved pinned requirements",
         ("python",), needs_env=True, commands=("pytest",)),
     PYTHON_LINT_PROFILE: ProfileSpec(
-        PYTHON_LINT_PROFILE, "1", "linter", "python", "Python code analysis and linting (ruff check or flake8)",
-        ("python",), commands=("ruff", "lint")),
+        PYTHON_LINT_PROFILE, "1", "linter", "python", "Python code analysis and linting (ruff check)",
+        ("python", "ruff"), commands=("ruff", "lint")),
     PYTHON_TYPECHECK_PROFILE: ProfileSpec(
         PYTHON_TYPECHECK_PROFILE, "1", "typechecker", "python", "Python static type checking (mypy)",
-        ("python",), commands=("mypy", "typecheck")),
+        ("python", "mypy"), commands=("mypy", "typecheck")),
     PYTHON_BUILD_PROFILE: ProfileSpec(
         PYTHON_BUILD_PROFILE, "1", "builder", "python", "Python package build verification (python -m build)",
-        ("python",), commands=("build",)),
+        ("python", "python-build"), commands=("build",)),
     NODE_PROFILE: ProfileSpec(
         NODE_PROFILE, "1", "node_test", "node", "node --test (TAP) on repository test files, no dependency installation",
         ("node",), commands=("node --test",)),
     NODE_LINT_PROFILE: ProfileSpec(
         NODE_LINT_PROFILE, "1", "linter", "node", "JavaScript/TypeScript code analysis (eslint)",
-        ("node",), commands=("eslint", "lint")),
+        ("node", "npx", "eslint"), commands=("eslint", "lint")),
     NODE_TYPECHECK_PROFILE: ProfileSpec(
         NODE_TYPECHECK_PROFILE, "1", "typechecker", "node", "TypeScript static type checking (tsc --noEmit)",
-        ("node",), commands=("tsc", "typecheck")),
+        ("node", "npx", "tsc"), commands=("tsc", "typecheck")),
     NODE_BUILD_PROFILE: ProfileSpec(
         NODE_BUILD_PROFILE, "1", "builder", "node", "Node/JavaScript build verification (npm run build)",
-        ("node",), commands=("build",)),
+        ("node", "npm"), commands=("build",)),
     CMAKE_BUILD_PROFILE: ProfileSpec(
         CMAKE_BUILD_PROFILE, "1", "builder", "c", "C/C++ CMake configuration and build",
         ("cmake", "make", "compiler"), commands=("cmake", "make")),
@@ -77,7 +77,7 @@ REGISTRY: dict[str, ProfileSpec] = {
         ("make", "compiler"), commands=("make",)),
     C_TEST_PROFILE: ProfileSpec(
         C_TEST_PROFILE, "1", "c_test", "c", "C/C++ test execution (ctest or make test)",
-        ("make", "compiler"), commands=("ctest", "test")),
+        ("make", "compiler", "ctest"), commands=("ctest", "test")),
     BROWSER_PROFILE: ProfileSpec(
         BROWSER_PROFILE, "1", "browser", "browser", "Chromium against an application served inside the sandbox; scripted steps, assertions, screenshots, traces",
         ("python", "playwright", "chromium"), produces_artifacts=True,
