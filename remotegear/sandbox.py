@@ -205,11 +205,36 @@ def _write(path: Path, data: bytes | str, mode: int = 0o644) -> None:
     os.chmod(path, mode)
 
 
+def _effective_limits(cfg: RunnerConfig, job: dict) -> dict:
+    """Profile-specific container resource limits (RG-306), strictly capped by runner host ceilings."""
+    kind = job.get("kind", "pytest")
+    if kind in {"syntax", "linter", "docs_validate"}:
+        mem = min(cfg.memory_mib, 512)
+        cpus = min(cfg.cpus, 1.0)
+        pids = min(cfg.pids, 128)
+        work = min(cfg.work_mib, 512)
+        tier = "lightweight"
+    elif kind in {"builder", "c_test", "browser", "playwright_spec"}:
+        mem, cpus, pids, work = cfg.memory_mib, cfg.cpus, cfg.pids, cfg.work_mib
+        tier = "heavy"
+    else:
+        mem = min(cfg.memory_mib, 1536) if cfg.memory_mib >= 1536 else cfg.memory_mib
+        cpus, pids, work = cfg.cpus, cfg.pids, cfg.work_mib
+        tier = "standard"
+    requested_mem = job.get("memory_mib")
+    if type(requested_mem) is int and 128 <= requested_mem <= cfg.memory_mib:
+        mem = requested_mem
+    return {"tier": tier, "memory_mib": mem, "cpus": cpus, "pids": pids, "work_mib": work, "tmp_mib": cfg.tmp_mib}
+
+
 def _container_args(cfg: RunnerConfig, name: str, image: ImageInfo, *, test: bool, mounts: list[str], workspace: str,
-                    timeout: int, memory_mib: int, tmpfs: list[str], env: dict[str, str], command: list[str]) -> list[str]:
+                    timeout: int, memory_mib: int, tmpfs: list[str], env: dict[str, str], command: list[str],
+                    cpus: float | None = None, pids: int | None = None) -> list[str]:
+    eff_cpus = cfg.cpus if cpus is None else min(cpus, cfg.cpus)
+    eff_pids = cfg.pids if pids is None else min(pids, cfg.pids)
     args = [cfg.engine, "run", "--rm", "--name", name, "--pull=never", "--read-only", "--cap-drop=ALL",
-            "--security-opt=no-new-privileges", f"--pids-limit={cfg.pids}", f"--memory={memory_mib}m",
-            f"--memory-swap={memory_mib}m", f"--cpus={cfg.cpus}", "--ulimit=nofile=4096:4096", "--ulimit=core=0",
+            "--security-opt=no-new-privileges", f"--pids-limit={eff_pids}", f"--memory={memory_mib}m",
+            f"--memory-swap={memory_mib}m", f"--cpus={eff_cpus}", "--ulimit=nofile=4096:4096", "--ulimit=core=0",
             f"--timeout={timeout}", f"--label={LABEL_ROOT}={_root_tag(cfg.root)}", f"--label={LABEL_WORKSPACE}={workspace}",
             "--entrypoint", "python", "--workdir", WORK_DIR if test else "/tmp"]
     if test:
@@ -290,6 +315,40 @@ def _prepare(cfg: RunnerConfig, job_id: str, image: ImageInfo, requirements: str
     return build
 
 
+def _prepare_node(cfg: RunnerConfig, job_id: str, image: ImageInfo, node_deps: dict, job_dir: Path):
+    def build(tmp: Path) -> dict:
+        sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "preparing_dependencies", "message": f"Preparing {node_deps['manager']} dependency environment"}) + "\n")
+        sys.stderr.flush()
+        prep = job_dir / "prep-node"
+        prep.mkdir(mode=0o755)
+        os.chmod(prep, 0o755)
+        _write(prep / "package.json", node_deps["package_json"])
+        _write(prep / node_deps["lockfile_name"], node_deps["lockfile"])
+        _write(prep / "job.json", json.dumps({
+            "timeout": cfg.prep_timeout,
+            "manager": node_deps["manager"],
+            "lockfile_name": node_deps["lockfile_name"],
+            "allow_lifecycle_scripts": bool(node_deps.get("allow_lifecycle_scripts", False)),
+            "registry_url": node_deps.get("registry_url"),
+        }))
+        _write(prep / "harness.py", Path(__file__).with_name("harness.py").read_bytes())
+        name = f"rg-prep-{job_dir.name[4:]}"
+        args = _container_args(cfg, name, image, test=False, workspace=job_dir.name,
+                               mounts=[f"{prep}:{INPUT_DIR}:ro", f"{tmp}:{ENV_DIR}:rw"],
+                               timeout=cfg.prep_timeout + 60, memory_mib=cfg.memory_mib, env={},
+                               tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
+                               command=[f"{INPUT_DIR}/harness.py", "prep-node"])
+        result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
+        report = _parse_report(result.stdout)
+        if result.timed_out or report is None or report.get("exit") != 0:
+            raise dep_cache.EnvPreparationError(
+                f"Node ({node_deps['manager']}) dependency preparation failed.",
+                {"exit": (report or {}).get("exit"), "timed_out": bool(result.timed_out or (report or {}).get("timed_out")),
+                 "output_tail": str((report or {}).get("output_tail", result.stderr_tail.decode("utf-8", "replace")))[-2048:]})
+        return {"node": report.get("node"), "manager": node_deps["manager"], "machine": report.get("machine")}
+    return build
+
+
 class FdReader:
     """Blocking reads from a pipe with one overall deadline, so a stalled client cannot hold a workspace."""
 
@@ -337,6 +396,39 @@ def read_job(stream, cfg: RunnerConfig, source: Path) -> dict:
             handle.write(chunk)
             remaining -= len(chunk)
     return header
+
+
+def _validate_node_deps_header(raw: object) -> dict | None:
+    if raw is None:
+        return None
+    from remotegear.profile import MAX_NODE_LOCKFILE_BYTES
+    if not isinstance(raw, dict):
+        raise ProfileError("Invalid node_deps specification.")
+    mgr = raw.get("manager")
+    if mgr not in {"npm", "pnpm"}:
+        raise ProfileError("node_deps.manager must be 'npm' or 'pnpm'.")
+    pkg = raw.get("package_json")
+    lock = raw.get("lockfile")
+    if not isinstance(pkg, str) or not pkg or not isinstance(lock, str) or not lock:
+        raise ProfileError("node_deps requires package_json and lockfile strings.")
+    if len(pkg.encode("utf-8", errors="replace")) > 262144 or len(lock.encode("utf-8", errors="replace")) > MAX_NODE_LOCKFILE_BYTES:
+        raise ProfileError("node_deps files exceed size limits.")
+    allow_scripts = bool(raw.get("allow_lifecycle_scripts", False))
+    reg_url = raw.get("registry_url")
+    if reg_url is not None and (not isinstance(reg_url, str) or not reg_url.startswith("https://")):
+        raise ProfileError("node_deps.registry_url must be HTTPS.")
+    lockfile_name = "pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json"
+    digest_material = f"{mgr}\0{int(allow_scripts)}\0{pkg}\0{lock}"
+    sha = hashlib.sha256(digest_material.encode("utf-8")).hexdigest()
+    return {
+        "manager": mgr,
+        "package_json": pkg,
+        "lockfile": lock,
+        "lockfile_name": lockfile_name,
+        "allow_lifecycle_scripts": allow_scripts,
+        "registry_url": reg_url,
+        "sha256": sha,
+    }
 
 
 def validate_header(cfg: RunnerConfig, header: object) -> dict:
@@ -391,10 +483,42 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             job["requirements"] = validate_requirements(req) if req else ""
             job["overlay_paths"] = ()
             return job
-        if spec.kind in ("linter", "typechecker", "builder", "c_test"):
+        if spec.kind in ("linter", "typechecker", "builder", "c_test", "syntax", "docs_validate"):
             from remotegear.profile import validate_path_selectors
             job["selectors"] = validate_path_selectors(header.get("selectors"))
-            job["requirements"], job["overlay_paths"] = "", ()
+            req = header.get("requirements")
+            job["requirements"] = validate_requirements(req) if req else ""
+            job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
+            job["overlay_paths"] = ()
+            return job
+        if spec.kind in ("repo_task", "sandbox_exec"):
+            from remotegear.profile import MAX_INLINE_SCRIPT_BYTES, validate_argv_list, validate_repo_path
+            job["argv"] = list(validate_argv_list(header.get("argv")))
+            cwd = header.get("cwd", ".")
+            job["cwd"] = "." if cwd in {"", "."} else validate_repo_path(cwd)
+            if spec.kind == "repo_task":
+                tname = header.get("task_name")
+                if not isinstance(tname, str) or not tname:
+                    raise ProfileError("repo-task requires task_name.")
+                job["task_name"] = tname[:64]
+                mem = header.get("memory_mib")
+                if mem is not None:
+                    if type(mem) is not int or not 128 <= mem <= cfg.memory_mib:
+                        raise ProfileError("Task memory_mib exceeds runner limit.")
+                    job["memory_mib"] = mem
+            else:
+                script = header.get("script")
+                if script is not None:
+                    if (not isinstance(script, dict) or script.get("language") not in {"python", "node"}
+                            or not isinstance(script.get("content"), str) or "\0" in script["content"]
+                            or len(script["content"].encode("utf-8", errors="replace")) > MAX_INLINE_SCRIPT_BYTES):
+                        raise ProfileError("Invalid inline script in sandbox-exec header.")
+                    job["script"] = script
+            req = header.get("requirements")
+            job["requirements"] = validate_requirements(req) if req else ""
+            job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
+            job["selectors"] = ()
+            job["overlay_paths"] = ()
             return job
         selectors = validate_selectors(header.get("selectors"), tuple(dirs))
         requirements = validate_requirements(header.get("requirements"))
@@ -529,6 +653,23 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
         spec = {"kind": "playwright_spec", "profile": job["profile"], "timeout": job["timeout"], "limits": limits,
                 "selectors": list(job.get("selectors") or ()), "playwright_spec": job.get("playwright_spec", {})}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
+    elif job["kind"] == "syntax":
+        spec = {"kind": "syntax", "profile": job["profile"], "selectors": list(job.get("selectors") or ()),
+                "timeout": job["timeout"], "limits": limits}
+        scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
+    elif job["kind"] == "docs_validate":
+        spec = {"kind": "docs_validate", "profile": job["profile"], "selectors": list(job.get("selectors") or ()),
+                "timeout": job["timeout"], "limits": limits}
+        scripts, command, ceiling = ("harness.py", "docs_validate.py"), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
+    elif job["kind"] in {"repo_task", "sandbox_exec"}:
+        spec = {"kind": job["kind"], "profile": job["profile"], "argv": list(job["argv"]), "cwd": job.get("cwd", "."),
+                "timeout": job["timeout"], "limits": limits}
+        if job.get("task_name"):
+            spec["task_name"] = job["task_name"]
+        if job.get("script"):
+            ext = ".py" if job["script"]["language"] == "python" else ".mjs"
+            _write(run / f"repro_script{ext}", job["script"]["content"])
+        scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     else:
         from remotegear.profile import build_profile_argv
         argv = build_profile_argv(job["profile"], tuple(job.get("selectors") or ()))
@@ -538,22 +679,24 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
     _write(run / "job.json", json.dumps(spec))
     for name in scripts:
         _write(run / name, Path(__file__).with_name(name).read_bytes())
-    name = f"gp-run-{job_dir.name[4:]}"
+    eff = _effective_limits(cfg, job)
+    name = f"rg-run-{job_dir.name[4:]}"
     mounts = [f"{run}:{INPUT_DIR}:ro"]
     if env is not None:
         mounts.append(f"{env.path}:{ENV_DIR}:ro")
     args = _container_args(
         cfg, name, image, test=True, workspace=job_dir.name, mounts=mounts, timeout=job["timeout"] + 60,
-        memory_mib=cfg.memory_mib, env={}, tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib}m",
-                                                  f"{WORK_DIR}:rw,nosuid,nodev,exec,size={cfg.work_mib}m"], command=command)
+        memory_mib=eff["memory_mib"], cpus=eff["cpus"], pids=eff["pids"], env={},
+        tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={eff['tmp_mib']}m",
+               f"{WORK_DIR}:rw,nosuid,nodev,exec,size={eff['work_mib']}m"], command=command)
     sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
     sys.stderr.flush()
     outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
     result["sandbox"] = {
         "engine_exit_code": outcome.returncode, "timed_out": outcome.timed_out, "output_overflow": outcome.overflowed,
         "container_seconds": seconds, "engine_stderr_tail": outcome.stderr_tail.decode("utf-8", "replace")[-1024:],
-        "limits": {"cpus": cfg.cpus, "memory_mib": cfg.memory_mib, "pids": cfg.pids, "network": "none",
-                   "work_tmpfs_mib": cfg.work_mib, "tmp_tmpfs_mib": cfg.tmp_mib, "timeout_seconds": job["timeout"],
+        "limits": {"tier": eff["tier"], "cpus": eff["cpus"], "memory_mib": eff["memory_mib"], "pids": eff["pids"], "network": "none",
+                   "work_tmpfs_mib": eff["work_mib"], "tmp_tmpfs_mib": eff["tmp_mib"], "timeout_seconds": job["timeout"],
                    "user": "65534:65534", "root_filesystem": "read-only", "capabilities": "none"}}
     result["report"] = _parse_report(outcome.stdout)
 
@@ -570,6 +713,35 @@ def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
     result: dict = {"schema": SCHEMA, "job_id": job["job_id"],
                     "runner": {"image": image.ref, "image_id": image.image_id, "image_digest": image.digest,
                                "platform": image.platform, "python": image.python, "engine": cfg.engine}}
+    node_deps = job.get("node_deps")
+    if node_deps and not job.get("requirements"):
+        mgr = node_deps["manager"]
+        if not tools.get(mgr):
+            raise SetupError("profile_unavailable", f"The runner image lacks '{mgr}' for Node dependency preparation.",
+                             {"missing_tools": [mgr]})
+        spec_sha = node_deps["sha256"]
+        identity = dep_cache.EnvIdentity(job["repo"], spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform,
+                                         ecosystem="node", manager=mgr)
+        try:
+            result["storage"] = dep_cache.collect(cfg.root, ttl_seconds=cfg.env_ttl_days * 86400,
+                                                  budget_bytes=cfg.env_budget_bytes, min_free_bytes=cfg.min_free_bytes,
+                                                  keep=frozenset({identity.key()}))
+        except dep_cache.ResourceUnavailable as exc:
+            raise SetupError("resources", exc.args[0], exc.detail) from exc
+        try:
+            with dep_cache.acquire(cfg.root, identity, _prepare_node(cfg, job["job_id"], image, node_deps, job_dir)) as env:
+                stats = dep_cache.bump_stats(cfg.root, **{"misses" if env.cache_status == "miss" else "hits": 1})
+                result["environment"] = {"cache_key": env.key, "cache_status": env.cache_status,
+                                         "requirements_sha256": spec_sha, "ecosystem": "node", "manager": mgr,
+                                         "lifecycle_scripts_allowed": bool(node_deps.get("allow_lifecycle_scripts", False)),
+                                         "prepare_seconds": env.prepare_seconds, "prepared_at": env.prepared_at,
+                                         "size_bytes": env.size_bytes}
+                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
+                _run_plain(cfg, job, image, source, job_dir, result, env=env)
+        except dep_cache.EnvPreparationError as exc:
+            dep_cache.bump_stats(cfg.root, prepare_failures=1)
+            raise SetupError("prepare", exc.args[0], exc.detail) from exc
+        return result
     if not job.get("requirements"):
         _run_plain(cfg, job, image, source, job_dir, result)
         return result

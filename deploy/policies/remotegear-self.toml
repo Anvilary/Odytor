@@ -5,7 +5,12 @@
 profile = "python-pytest"
 test_dirs = ["tests"]
 requirements = "remotegear-self.requirements.txt"
-profiles = ["python-pytest", "python-lint", "python-build"]
+profiles = ["python-pytest", "python-lint", "python-syntax", "python-build", "docs-validate"]
+
+[repos."Anvilary/RemoteGear".tasks.compileall]
+argv = ["python3", "-m", "compileall", "-q", "remotegear"]
+timeout_seconds = 60
+description = "Byte-compile RemoteGear package modules"
 
 [repos."Anvilary/RemoteGear".publish]
 exempt_paths = [

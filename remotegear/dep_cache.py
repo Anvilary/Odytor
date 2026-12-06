@@ -29,10 +29,15 @@ class EnvIdentity:
     image_id: str
     profile_version: str
     platform: str
+    ecosystem: str = "python"
+    manager: str = "pip"
 
     def key(self) -> str:
-        material = json.dumps([self.repo.casefold(), self.requirements_sha256, self.python, self.image_id,
-                               self.profile_version, self.platform], separators=(",", ":"))
+        items = [self.repo.casefold(), self.requirements_sha256, self.python, self.image_id,
+                 self.profile_version, self.platform]
+        if self.ecosystem != "python" or self.manager != "pip":
+            items.extend([self.ecosystem, self.manager])
+        material = json.dumps(items, separators=(",", ":"))
         return hashlib.sha256(material.encode()).hexdigest()[:40]
 
 
@@ -68,7 +73,8 @@ def is_ready(path: Path, identity: EnvIdentity) -> dict | None:
         meta = json.loads((path / READY).read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(meta, dict) or meta.get("key") != identity.key() or not (path / "site").is_dir():
+    expected_dir = "node_modules" if identity.ecosystem == "node" else "site"
+    if not isinstance(meta, dict) or meta.get("key") != identity.key() or not (path / expected_dir).is_dir():
         return None
     return meta
 
@@ -119,8 +125,9 @@ def acquire(root: Path, identity: EnvIdentity, prepare: Callable[[Path], dict]) 
                     shutil.rmtree(tmp, ignore_errors=True)  # stale leftover; we hold the preparation lock
                     tmp.mkdir(mode=0o755)
                     os.chmod(tmp, 0o755)  # the unprivileged test user must traverse the mount root
-                    (tmp / "site").mkdir(mode=0o755)
-                    os.chmod(tmp / "site", 0o755)
+                    subdir = "node_modules" if identity.ecosystem == "node" else "site"
+                    (tmp / subdir).mkdir(mode=0o755)
+                    os.chmod(tmp / subdir, 0o755)
                     started = time.monotonic()
                     try:
                         detail = prepare(tmp)

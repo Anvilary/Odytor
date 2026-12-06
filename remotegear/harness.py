@@ -604,6 +604,170 @@ def _parse_diagnostics(text, max_items=50):
     return items
 
 
+def _prep_node(spec):
+    report = {"harness": 1, "kind": "prep_node", "manager": spec.get("manager", "npm"), "machine": platform.machine()}
+    os.makedirs("/tmp/home", exist_ok=True)
+    work = "/tmp/node-prep"
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work, exist_ok=True)
+    mgr = spec.get("manager", "npm")
+    lock_name = spec.get("lockfile_name") or ("pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json")
+    shutil.copyfile(os.path.join(INPUT, "package.json"), os.path.join(work, "package.json"))
+    shutil.copyfile(os.path.join(INPUT, lock_name), os.path.join(work, lock_name))
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG"}}
+    env.update(HOME="/tmp/home", TMPDIR="/tmp", CI="1", npm_config_cache="/tmp/npm-cache",
+               npm_config_update_notifier="false", npm_config_fund="false", npm_config_audit="false")
+    if spec.get("registry_url"):
+        env["npm_config_registry"] = spec["registry_url"]
+    allow_scripts = bool(spec.get("allow_lifecycle_scripts", False))
+    if mgr == "pnpm":
+        argv = ["pnpm", "install", "--frozen-lockfile"]
+        if not allow_scripts:
+            argv.append("--ignore-scripts")
+    else:
+        argv = ["npm", "ci", "--no-audit", "--no-fund"]
+        if not allow_scripts:
+            argv.append("--ignore-scripts")
+    output = b""
+    try:
+        result = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=spec["timeout"])
+        output, code = result.stdout, result.returncode
+        src_nm = os.path.join(work, "node_modules")
+        dst_nm = "/opt/env/node_modules"
+        if code == 0 and os.path.isdir(src_nm):
+            if os.path.exists(dst_nm):
+                shutil.rmtree(dst_nm, ignore_errors=True)
+            shutil.copytree(src_nm, dst_nm, symlinks=True)
+        elif code == 0:
+            os.makedirs(dst_nm, exist_ok=True)
+        node_ver = subprocess.run(["node", "--version"], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        report["node"] = node_ver.stdout.decode("utf-8", "replace").strip() if node_ver.returncode == 0 else "unknown"
+        report["exit"] = code
+    except OSError as exc:
+        report["exit"] = 127
+        output = str(exc).encode("utf-8", "replace")
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or b""
+        report["exit"], report["timed_out"] = None, True
+    report["output_tail"] = output[-4096:].decode("utf-8", "replace")
+    return report
+
+
+def _run_syntax(spec):
+    import py_compile
+    profile = spec.get("profile", "python-syntax")
+    report = {"harness": 1, "kind": "syntax", "profile": profile, "extract": {"ok": False}}
+    os.makedirs("/tmp/gp", exist_ok=True)
+    os.makedirs("/tmp/home", exist_ok=True)
+    try:
+        files, size, skipped = _extract(spec["limits"]["files"], spec["limits"]["bytes"])
+        report["extract"] = {"ok": True, "members": files, "bytes": size, "skipped_unsafe_links": skipped[:20],
+                             "skipped_unsafe_link_count": len(skipped)}
+    except Exception as exc:
+        report["error"] = {"stage": "extract", "message": f"{type(exc).__name__}: {exc}"[:400]}
+        return report
+
+    started = time.monotonic()
+    selectors = spec.get("selectors") or []
+    is_node = profile == "node-syntax"
+    exts = (".js", ".mjs", ".cjs") if is_node else (".py",)
+    targets = []
+    roots = [os.path.join(WORK, s) for s in selectors] if selectors else [WORK]
+    for r in roots:
+        if os.path.isfile(r):
+            if r.endswith(exts):
+                targets.append(r)
+        elif os.path.isdir(r):
+            for dirpath, dirnames, filenames in os.walk(r):
+                dirnames[:] = sorted(d for d in dirnames if d not in {".git", "node_modules", ".venv", "__pycache__"})
+                for fn in sorted(filenames):
+                    if fn.endswith(exts):
+                        targets.append(os.path.join(dirpath, fn))
+    targets = sorted(dict.fromkeys(targets))[:1000]
+    diagnostics = []
+    log = _Log()
+    deadline = started + spec["timeout"]
+    timed_out = False
+    for path in targets:
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
+        rel = os.path.relpath(path, WORK)
+        if not is_node:
+            try:
+                py_compile.compile(path, cfile="/tmp/gp/check.pyc", doraise=True)
+            except py_compile.PyCompileError as exc:
+                msg = str(exc.msg)[:200]
+                lineno = getattr(exc.exc_value, "lineno", 1) or 1
+                diagnostics.append({"file": rel, "line": int(lineno), "col": getattr(exc.exc_value, "offset", None),
+                                    "severity": "error", "code": "SyntaxError", "message": msg})
+                log.feed(f"{rel}:{lineno}: error: {msg}\n".encode("utf-8", "replace"))
+        else:
+            env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+            try:
+                rem = max(1.0, deadline - time.monotonic())
+                res = subprocess.run(["node", "--check", path], cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=rem)
+                if res.returncode != 0:
+                    out_txt = res.stdout.decode("utf-8", "replace")
+                    log.feed(res.stdout)
+                    diagnostics.append({"file": rel, "line": 1, "col": None, "severity": "error",
+                                        "code": "SyntaxError", "message": out_txt.strip().splitlines()[-1][:200] if out_txt.strip() else "Syntax error"})
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                break
+            except OSError as exc:
+                report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
+                return report
+    exit_code = 0 if (targets and not diagnostics and not timed_out) else (2 if not targets else 1)
+    report.update({
+        "argv": ["node", "--check"] if is_node else ["python", "-m", "py_compile"],
+        "exit": exit_code,
+        "timed_out": timed_out,
+        "targets_checked": len(targets),
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "log": log.render(),
+        "diagnostics": diagnostics[:50],
+        "diagnostics_count": len(diagnostics),
+    })
+    return report
+
+
+def _run_docs_validate(spec):
+    report = {"harness": 1, "kind": "docs_validate", "profile": "docs-validate", "extract": {"ok": False}}
+    os.makedirs("/tmp/home", exist_ok=True)
+    try:
+        files, size, skipped = _extract(spec["limits"]["files"], spec["limits"]["bytes"])
+        report["extract"] = {"ok": True, "members": files, "bytes": size, "skipped_unsafe_links": skipped[:20],
+                             "skipped_unsafe_link_count": len(skipped)}
+    except Exception as exc:
+        report["error"] = {"stage": "extract", "message": f"{type(exc).__name__}: {exc}"[:400]}
+        return report
+    started = time.monotonic()
+    sys.path.insert(0, INPUT)
+    import docs_validate
+    from pathlib import Path as _Path
+    selectors = tuple(spec.get("selectors") or ())
+    res = docs_validate.validate_markdown_tree(_Path(WORK), selectors)
+    diags = [{"file": e["file"], "line": e["line"], "col": None, "severity": "error", "code": e["code"], "message": e["message"]}
+             for e in res["errors"][:50]]
+    exit_code = 0 if (res["files_checked"] > 0 and res["errors_count"] == 0) else (2 if res["files_checked"] == 0 else 1)
+    report.update({
+        "argv": ["python", "-m", "remotegear.docs_validate", *selectors],
+        "exit": exit_code,
+        "timed_out": False,
+        "targets_checked": res["files_checked"],
+        "duration_seconds": round(time.monotonic() - started, 3),
+        "docs_validation": res,
+        "diagnostics": diags,
+        "diagnostics_count": res["errors_count"],
+        "log": {"head": "", "tail": "", "total_bytes": 0, "truncated": False},
+    })
+    return report
+
+
 def _run_cmd(spec):
     report = {"harness": 1, "kind": spec.get("kind", "command"), "profile": spec.get("profile", ""), "extract": {"ok": False}}
     os.makedirs("/tmp/home", exist_ok=True)
@@ -616,15 +780,39 @@ def _run_cmd(spec):
         return report
 
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
-           "LANG": "C.UTF-8", "CI": "1", "NO_COLOR": "1"}
-    if os.path.exists(ENV_SITE):
-        env["PYTHONPATH"] = ENV_SITE
+           "LANG": "C.UTF-8", "CI": "1", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
+    if os.path.isdir(ENV_SITE):
+        env["PYTHONPATH"] = f"{ENV_SITE}:{WORK}"
+    else:
+        env["PYTHONPATH"] = WORK
+    env_nm = "/opt/env/node_modules"
+    if os.path.isdir(env_nm):
+        env["NODE_PATH"] = env_nm
+        env["PATH"] = f"{env_nm}/.bin:" + env["PATH"]
+        work_nm = os.path.join(WORK, "node_modules")
+        if not os.path.exists(work_nm):
+            try:
+                os.symlink(env_nm, work_nm)
+            except OSError:
+                pass
+
+    rel_cwd = spec.get("cwd") or "."
+    run_cwd = os.path.realpath(os.path.join(WORK, rel_cwd))
+    work_real = os.path.realpath(WORK)
+    if run_cwd != work_real and not run_cwd.startswith(work_real + os.sep):
+        report["error"] = {"stage": "validation", "message": "Working directory escapes workspace root."}
+        return report
+    if not os.path.isdir(run_cwd):
+        report["error"] = {"stage": "startup", "message": f"Working directory does not exist in tree: {rel_cwd}"}
+        return report
 
     argv = spec["argv"]
     log, started = _Log(), time.monotonic()
     report["argv"] = argv
+    report["cwd"] = rel_cwd
+    _emit_progress(type="phase", phase="executing", message=f"Running {spec.get('profile') or 'command'}")
     try:
-        proc = subprocess.Popen(argv, cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(argv, cwd=run_cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
         report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
@@ -930,11 +1118,17 @@ def main(argv):
         spec = json.load(handle)
     if argv[1:2] == ["prep"]:
         report = _prep(spec)
+    elif argv[1:2] == ["prep-node"]:
+        report = _prep_node(spec)
     elif spec.get("kind") == "node_test":
         report = _run_node(spec)
     elif spec.get("kind") == "playwright_spec":
         report = _run_playwright_spec(spec)
-    elif spec.get("kind") in {"linter", "typechecker", "builder", "c_test"}:
+    elif spec.get("kind") == "syntax":
+        report = _run_syntax(spec)
+    elif spec.get("kind") == "docs_validate":
+        report = _run_docs_validate(spec)
+    elif spec.get("kind") in {"linter", "typechecker", "builder", "c_test", "repo_task", "sandbox_exec"}:
         report = _run_cmd(spec)
     else:
         report = _run_tests(spec)

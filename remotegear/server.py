@@ -190,13 +190,17 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Run Isolated PR Tests", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-              description="Queue an isolated pytest run against an exact PR head (mode=head) or a disposable merge with an exact target-branch tip (mode=prospective_merge, requires expected_base). Optional test_overlay is a bounded test-only unified diff applied to a disposable tree; nothing is committed, pushed or posted. Profile and selectors are validated; no arbitrary commands or pytest flags. Poll test_result with the returned run_id. Requires a configured isolated runner; without one it returns instructions for enabling it.")
+              description="Queue an isolated test run against an exact PR head (mode=head) or a disposable merge with an exact target-branch tip (mode=prospective_merge, requires expected_base). Optional test_overlay is a bounded test-only unified diff applied to a disposable tree; nothing is committed, pushed or posted. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') lets fast runs return their final result directly while longer runs return a durable run_id. Optional idempotency_key prevents duplicate submissions after interrupted responses. Requires a configured isolated runner.")
     def test_run(repo: str, number: Number, expected_head: SHA, profile: str = PROFILE_NAME,
                  selectors: list[str] | None = None, mode: str = "head", expected_base: SHA | None = None,
-                 test_overlay: str | None = None) -> dict[str, Any]:
+                 test_overlay: str | None = None,
+                 wait_seconds: Annotated[float, Field(ge=0.0, le=45.0)] = 0.0,
+                 wait_mode: Literal["completion", "progress"] = "completion",
+                 idempotency_key: Annotated[str | None, Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")] = None) -> dict[str, Any]:
         try:
             return invoke_runs(repo, submit_test_run, number, expected_head, cfg=runs, policies=current_policies(), profile=profile,
-                               selectors=selectors, mode=mode, expected_base=expected_base, test_overlay=test_overlay)
+                               selectors=selectors, mode=mode, expected_base=expected_base, test_overlay=test_overlay,
+                               wait_seconds=wait_seconds, wait_mode=wait_mode, idempotency_key=idempotency_key)
         except ValidationError as err:
             return safe_payload(err.to_dict())
 
@@ -214,6 +218,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         after_event_id: Annotated[int, Field(ge=0)] = 0,
         max_events: Annotated[int, Field(ge=1, le=200)] = 50,
         max_log_bytes: Annotated[int, Field(ge=1024, le=262144)] = 65536,
+        wait_mode: Literal["progress", "completion"] = "progress",
     ) -> dict[str, Any]:
         if service is None:
             return safe_payload(runner_not_configured())
@@ -230,7 +235,8 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                     return safe_payload(SecurityError("This run's repository is no longer permitted by RemoteGear configuration.").to_dict())
                 return safe_payload(fetch_test_result(client, record["repo"], run_id, service=service, owner=owner, workspaces=workspaces,
                                                       wait_seconds=wait_seconds, after_event_id=after_event_id,
-                                                      max_events=max_events, max_log_bytes=max_log_bytes), limit=262144)
+                                                      max_events=max_events, max_log_bytes=max_log_bytes,
+                                                      wait_mode=wait_mode), limit=262144)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
@@ -335,16 +341,29 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         return invoke_ws(workspace_id, lambda owner: workspaces.diff(workspace_id, owner, against=against, path=path, max_lines=max_lines, offset=offset),
                          limit=262144, source_mode=True)
 
-    @tool(annotations={"title": "Run Workspace Tests", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Queue an isolated test run on the exact current tree of a workspace (expected_version must match, so you test what you last saw). profile is python-pytest (default; selectors are pytest paths or node ids), node-test (node --test; selectors are .mjs/.cjs/.js files or directories), or playwright-spec (selectors are spec paths or spec::title, or pass test_title), each only if the maintainer policy enables it. The tree is snapshotted at submission: later edits never change a running test. Same isolation as test_run: no network, no arbitrary commands or flags. Browser scenarios use browser_run. Poll test_result with the returned run_id; the result names the workspace version and tree that was tested. Requires a configured runner and a maintainer test policy for the repository.")
+    @tool(annotations={"title": "Run Workspace Execution", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+          description="Execute an isolated test, analysis, docs validation, maintainer-defined task (profile='repo-task', task='...'), or policy-enabled reproducer command/script (profile='sandbox-exec', command=[...] or script='...') on the exact current tree of a workspace (expected_version must match). The tree is snapshotted at submission so later edits never change a running job. Runs in a rootless, network-isolated container with no credentials. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') returns fast results immediately while longer runs return a durable run_id. Optional idempotency_key prevents duplicate runs on retries. Requires a configured runner and maintainer execution policy.")
     def workspace_run(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], profile: str = PROFILE_NAME,
                       selectors: list[str] | None = None,
-                      test_title: str | None = None) -> dict[str, Any]:
+                      test_title: str | None = None,
+                      task: str | None = None,
+                      extra_args: list[str] | None = None,
+                      command: list[str] | None = None,
+                      cwd: str | None = None,
+                      script: str | None = None,
+                      script_language: Literal["python", "node"] | None = None,
+                      timeout_seconds: Annotated[int | None, Field(ge=1, le=600)] = None,
+                      wait_seconds: Annotated[float, Field(ge=0.0, le=45.0)] = 0.0,
+                      wait_mode: Literal["completion", "progress"] = "completion",
+                      idempotency_key: Annotated[str | None, Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")] = None) -> dict[str, Any]:
         if service is None:
             return safe_payload(runner_not_configured())
         return invoke_ws(workspace_id, lambda owner: submit_workspace_run(
             workspaces.peek(workspace_id, owner)["repo"], workspace_id, expected_version, workspaces=workspaces, service=service,
-            policies=current_policies(), owner=owner, cfg=runs, profile=profile, selectors=selectors, test_title=test_title), limit=262144)
+            policies=current_policies(), owner=owner, cfg=runs, profile=profile, selectors=selectors, test_title=test_title,
+            task=task, extra_args=extra_args, command=command, cwd=cwd, script=script, script_language=script_language,
+            timeout_seconds=timeout_seconds, wait_seconds=wait_seconds, wait_mode=wait_mode,
+            idempotency_key=idempotency_key), limit=262144)
 
     @tool(annotations={"title": "List Open Workspaces", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="List your open workspaces with their IDs, repositories, PR numbers, versions, trees, and expiration times. Only your own workspaces on permitted repositories are returned. Read-only; requires no write confirmation.")

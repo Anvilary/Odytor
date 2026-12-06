@@ -16,12 +16,17 @@ PLAYWRIGHT_SPEC_PROFILE = "playwright-spec"
 PYTHON_LINT_PROFILE = "python-lint"
 PYTHON_TYPECHECK_PROFILE = "python-typecheck"
 PYTHON_BUILD_PROFILE = "python-build"
+PYTHON_SYNTAX_PROFILE = "python-syntax"
 NODE_LINT_PROFILE = "node-lint"
 NODE_TYPECHECK_PROFILE = "node-typecheck"
 NODE_BUILD_PROFILE = "node-build"
+NODE_SYNTAX_PROFILE = "node-syntax"
 CMAKE_BUILD_PROFILE = "cmake-build"
 MAKE_BUILD_PROFILE = "make-build"
 C_TEST_PROFILE = "c-test"
+DOCS_VALIDATE_PROFILE = "docs-validate"
+REPO_TASK_PROFILE = "repo-task"
+SANDBOX_EXEC_PROFILE = "sandbox-exec"
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,9 @@ REGISTRY: dict[str, ProfileSpec] = {
     PYTHON_BUILD_PROFILE: ProfileSpec(
         PYTHON_BUILD_PROFILE, "1", "builder", "python", "Python package build verification (python -m build)",
         ("python", "python-build"), commands=("build",)),
+    PYTHON_SYNTAX_PROFILE: ProfileSpec(
+        PYTHON_SYNTAX_PROFILE, "1", "syntax", "python", "Lightweight Python syntax check (py_compile; executes no repo code)",
+        ("python",), commands=("py_compile",)),
     NODE_PROFILE: ProfileSpec(
         NODE_PROFILE, "1", "node_test", "node", "node --test (TAP) on repository test files, no dependency installation",
         ("node",), commands=("node --test",)),
@@ -69,6 +77,9 @@ REGISTRY: dict[str, ProfileSpec] = {
     NODE_BUILD_PROFILE: ProfileSpec(
         NODE_BUILD_PROFILE, "1", "builder", "node", "Node/JavaScript build verification (npm run build)",
         ("node", "npm"), commands=("build",)),
+    NODE_SYNTAX_PROFILE: ProfileSpec(
+        NODE_SYNTAX_PROFILE, "1", "syntax", "node", "Lightweight JavaScript syntax check (node --check; executes no repo code)",
+        ("node",), commands=("node --check",)),
     CMAKE_BUILD_PROFILE: ProfileSpec(
         CMAKE_BUILD_PROFILE, "1", "builder", "c", "C/C++ CMake configuration and build",
         ("cmake", "make", "compiler"), commands=("cmake", "make")),
@@ -78,6 +89,18 @@ REGISTRY: dict[str, ProfileSpec] = {
     C_TEST_PROFILE: ProfileSpec(
         C_TEST_PROFILE, "1", "c_test", "c", "C/C++ test execution (ctest or make test)",
         ("make", "compiler", "ctest"), commands=("ctest", "test")),
+    DOCS_VALIDATE_PROFILE: ProfileSpec(
+        DOCS_VALIDATE_PROFILE, "1", "docs_validate", "python",
+        "Deterministic Markdown structural validation (fences, relative links, local assets, GitHub alerts, collapsible sections, heading anchors)",
+        ("python",), commands=("docs-validate",)),
+    REPO_TASK_PROFILE: ProfileSpec(
+        REPO_TASK_PROFILE, "1", "repo_task", "polyglot",
+        "Maintainer-defined repository execution task with typed argv and bounded resources",
+        ("python",), commands=("task",)),
+    SANDBOX_EXEC_PROFILE: ProfileSpec(
+        SANDBOX_EXEC_PROFILE, "1", "sandbox_exec", "polyglot",
+        "Policy-enabled isolated sandbox command or reproducer script execution (disabled unless explicitly enabled)",
+        ("python",), commands=("exec",)),
     BROWSER_PROFILE: ProfileSpec(
         BROWSER_PROFILE, "1", "browser", "browser", "Chromium against an application served inside the sandbox; scripted steps, assertions, screenshots, traces",
         ("python", "playwright", "chromium"), produces_artifacts=True,
@@ -313,6 +336,128 @@ def validate_path_selectors(selectors: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(cleaned))
 
 
+_TASK_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+_EXEC_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+_ARG_DISALLOWED = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+MAX_TASK_ARGV = 40
+MAX_EXTRA_ARGS = 20
+MAX_ARG_BYTES = 512
+MAX_INLINE_SCRIPT_BYTES = 32768
+MAX_NODE_LOCKFILE_BYTES = 4 * 1024 * 1024
+
+
+def validate_argv_list(argv: object, *, max_items: int = MAX_TASK_ARGV) -> tuple[str, ...]:
+    if not isinstance(argv, (list, tuple)) or not argv or len(argv) > max_items:
+        raise ProfileError(f"argv must be a non-empty list of at most {max_items} strings.")
+    cleaned: list[str] = []
+    for idx, item in enumerate(argv):
+        if not isinstance(item, str) or not item:
+            raise ProfileError("Every argv element must be a non-empty string.")
+        if len(item.encode("utf-8", errors="replace")) > MAX_ARG_BYTES or _ARG_DISALLOWED.search(item):
+            raise ProfileError("argv element contains invalid characters or exceeds the length limit.")
+        if idx == 0 and not _EXEC_NAME.fullmatch(item):
+            raise ProfileError(f"Executable name must be a plain command name without path separators: {item!r}")
+        cleaned.append(item)
+    return tuple(cleaned)
+
+
+def validate_task_request(policy: RepoPolicy, task_name: object, extra_args: object = None,
+                          *, max_timeout: int = 600) -> dict:
+    """Validate a maintainer-defined task execution request against the trusted policy."""
+    tasks = policy.extra.get("tasks") if isinstance(policy.extra.get("tasks"), dict) else {}
+    if not tasks:
+        raise ProfileError("This repository policy defines no execution tasks.")
+    if not isinstance(task_name, str) or task_name not in tasks:
+        raise ProfileError(f"Unknown task {task_name!r}. Defined tasks: {', '.join(sorted(tasks))}.")
+    cfg = tasks[task_name]
+    argv = list(cfg["argv"])
+    if extra_args is not None:
+        if not cfg.get("allow_extra_args"):
+            raise ProfileError(f"Task '{task_name}' does not accept extra arguments.")
+        if not isinstance(extra_args, (list, tuple)) or len(extra_args) > cfg.get("max_extra_args", MAX_EXTRA_ARGS):
+            raise ProfileError(f"Task '{task_name}' accepts at most {cfg.get('max_extra_args', MAX_EXTRA_ARGS)} extra arguments.")
+        for arg in extra_args:
+            if not isinstance(arg, str) or not arg or len(arg.encode("utf-8", errors="replace")) > MAX_ARG_BYTES or _ARG_DISALLOWED.search(arg):
+                raise ProfileError("Invalid extra argument for repository task.")
+            argv.append(arg)
+    timeout = min(int(cfg.get("timeout_seconds") or max_timeout), max_timeout)
+    return {
+        "name": task_name,
+        "argv": argv,
+        "cwd": cfg.get("cwd", "."),
+        "timeout_seconds": timeout,
+        "memory_mib": cfg.get("memory_mib"),
+        "needs_env": bool(cfg.get("needs_env")),
+        "needs_node_env": bool(cfg.get("needs_node_env")),
+        "description": cfg.get("description", ""),
+    }
+
+
+def validate_sandbox_exec_request(
+    policy: RepoPolicy,
+    command: object = None,
+    *,
+    cwd: object = None,
+    script: object = None,
+    script_language: object = None,
+    timeout_seconds: object = None,
+    max_runner_timeout: int = 600,
+) -> dict:
+    """Validate a policy-enabled general isolated execution request (RG-303)."""
+    cfg = policy.extra.get(SANDBOX_EXEC_PROFILE)
+    if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
+        raise ProfileError("General isolated execution (sandbox-exec) is disabled by maintainer policy for this repository.")
+    allowed_execs = tuple(cfg.get("allowed_executables") or ())
+    if not allowed_execs:
+        raise ProfileError("sandbox-exec policy defines no allowed executables.")
+    max_t = min(int(cfg.get("max_timeout_seconds", 120)), max_runner_timeout)
+    if timeout_seconds is None:
+        timeout = max_t
+    else:
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= max_t:
+            raise ProfileError(f"timeout_seconds for sandbox-exec must be an integer between 1 and {max_t}.")
+        timeout = timeout_seconds
+
+    rel_cwd = "."
+    if cwd is not None and cwd != "" and cwd != ".":
+        rel_cwd = validate_repo_path(cwd)
+
+    inline_script: dict | None = None
+    if script is not None:
+        if not cfg.get("allow_inline_script", True):
+            raise ProfileError("Inline reproducer scripts are disabled by policy for this repository.")
+        if not isinstance(script, str) or not script.strip() or "\0" in script:
+            raise ProfileError("script must be non-empty UTF-8 text without NUL bytes.")
+        if len(script.encode("utf-8", errors="replace")) > MAX_INLINE_SCRIPT_BYTES:
+            raise ProfileError(f"Inline script exceeds the {MAX_INLINE_SCRIPT_BYTES}-byte limit.")
+        lang = (script_language or "python").strip().lower() if isinstance(script_language, str) else "python"
+        if lang not in {"python", "node"}:
+            raise ProfileError("script_language must be 'python' or 'node'.")
+        exe = "python3" if lang == "python" else "node"
+        if exe not in allowed_execs and (lang == "python" and "python" not in allowed_execs):
+            raise ProfileError(f"Executable '{exe}' is not permitted by sandbox-exec policy.")
+        if exe not in allowed_execs and lang == "python":
+            exe = "python"
+        if command is not None:
+            raise ProfileError("Provide either command or script, not both.")
+        argv = [exe, f"{INPUT_DIR}/repro_script" + (".py" if lang == "python" else ".mjs")]
+        inline_script = {"language": lang, "content": script}
+    else:
+        argv_t = validate_argv_list(command, max_items=MAX_TASK_ARGV)
+        if argv_t[0] not in allowed_execs:
+            raise ProfileError(f"Executable {argv_t[0]!r} is not permitted by sandbox-exec policy. Allowed: {', '.join(allowed_execs)}.")
+        argv = list(argv_t)
+
+    return {
+        "argv": argv,
+        "cwd": rel_cwd,
+        "timeout_seconds": timeout,
+        "script": inline_script,
+        "needs_env": bool(cfg.get("needs_env")),
+        "needs_node_env": bool(cfg.get("needs_node_env")),
+    }
+
+
 def build_profile_argv(profile: str, selectors: tuple[str, ...]) -> list[str]:
     """Build the command argv for a given profile and validated selectors."""
     if profile == PROFILE_NAME:
@@ -463,10 +608,10 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
         if not isinstance(enabled, list) or any(not isinstance(p, str) or p not in PROFILES for p in enabled):
             raise ProfileError(f"Invalid enabled profiles for {repo}.")
         for p in enabled:
-            if p != profile:
+            if p != profile and p not in {SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE}:
                 extra.setdefault(p, {})
         for p_name in PROFILES:
-            if p_name in entry and p_name not in {NODE_PROFILE, BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE} and p_name != profile:
+            if p_name in entry and p_name not in {NODE_PROFILE, BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE} and p_name != profile:
                 val = entry[p_name]
                 extra[p_name] = val if isinstance(val, dict) else {}
         if NODE_PROFILE in entry:
@@ -521,8 +666,8 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
                 raise ProfileError(f"Invalid {PLAYWRIGHT_SPEC_PROFILE} settings for {repo}: {exc}.") from exc
         if "publish" in entry:
             pub = entry["publish"]
-            if not isinstance(pub, dict) or set(pub) - {"exempt_paths", "allowed_paths"} or len(pub) > 1:
-                raise ProfileError(f"Invalid publish policy for {repo}. Use only 'exempt_paths'.")
+            if not isinstance(pub, dict) or set(pub) - {"exempt_paths", "allowed_paths", "max_files", "max_changed_lines", "max_patch_bytes", "allow_new_branch_publish", "allow_draft_pr", "allow_sensitive_categories"}:
+                raise ProfileError(f"Invalid publish policy for {repo}.")
             exemptions = pub.get("exempt_paths", pub.get("allowed_paths", []))
             if not isinstance(exemptions, list) or len(exemptions) > 100:
                 raise ProfileError(f"Publish exemptions for {repo} must be a list of up to 100 exact paths.")
@@ -530,6 +675,118 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
                 paths = tuple(validate_repo_path(path) for path in exemptions)
             except ProfileError as exc:
                 raise ProfileError(f"Invalid publish exemption path for {repo}.") from exc
-            extra["publish"] = {"exempt_paths": paths}
+            pub_policy: dict = {"exempt_paths": paths}
+            for key, ceiling in (("max_files", 200), ("max_changed_lines", 20000), ("max_patch_bytes", 4 * 1024 * 1024)):
+                if key in pub:
+                    val = pub[key]
+                    if type(val) is not int or not 1 <= val <= ceiling:
+                        raise ProfileError(f"Invalid publish.{key} for {repo}: must be 1..{ceiling}.")
+                    pub_policy[key] = val
+            for flag in ("allow_new_branch_publish", "allow_draft_pr"):
+                if flag in pub:
+                    if type(pub[flag]) is not bool:
+                        raise ProfileError(f"Invalid publish.{flag} for {repo}: must be boolean.")
+                    pub_policy[flag] = pub[flag]
+            if "allow_sensitive_categories" in pub:
+                cats = pub["allow_sensitive_categories"]
+                valid_cats = {"dependency_manifests", "build_config", "ci_workflows", "deployment_scripts", "executable_files"}
+                if not isinstance(cats, list) or any(not isinstance(c, str) or c not in valid_cats for c in cats):
+                    raise ProfileError(f"Invalid publish.allow_sensitive_categories for {repo}.")
+                pub_policy["allow_sensitive_categories"] = tuple(dict.fromkeys(cats))
+            extra["publish"] = pub_policy
+        if "tasks" in entry:
+            raw_tasks = entry["tasks"]
+            if not isinstance(raw_tasks, dict) or not raw_tasks:
+                raise ProfileError(f"Invalid tasks table for {repo}.")
+            parsed_tasks: dict[str, dict] = {}
+            for t_name, t_cfg in raw_tasks.items():
+                if not isinstance(t_name, str) or not _TASK_NAME.fullmatch(t_name) or not isinstance(t_cfg, dict):
+                    raise ProfileError(f"Invalid task definition '{t_name}' for {repo}.")
+                argv = validate_argv_list(t_cfg.get("argv"))
+                cwd_val = t_cfg.get("cwd", ".")
+                if cwd_val != ".":
+                    cwd_val = validate_repo_path(cwd_val)
+                allow_extra = bool(t_cfg.get("allow_extra_args", False))
+                max_extra = int(t_cfg.get("max_extra_args", MAX_EXTRA_ARGS))
+                if not 0 <= max_extra <= MAX_EXTRA_ARGS:
+                    raise ProfileError(f"Invalid max_extra_args for task '{t_name}' in {repo}.")
+                t_timeout = t_cfg.get("timeout_seconds")
+                if t_timeout is not None and (type(t_timeout) is not int or not 10 <= t_timeout <= 3600):
+                    raise ProfileError(f"Invalid timeout_seconds for task '{t_name}' in {repo}.")
+                t_mem = t_cfg.get("memory_mib")
+                if t_mem is not None and (type(t_mem) is not int or not 128 <= t_mem <= 65536):
+                    raise ProfileError(f"Invalid memory_mib for task '{t_name}' in {repo}.")
+                parsed_tasks[t_name] = {
+                    "argv": argv,
+                    "cwd": cwd_val,
+                    "allow_extra_args": allow_extra,
+                    "max_extra_args": max_extra,
+                    "timeout_seconds": t_timeout,
+                    "memory_mib": t_mem,
+                    "needs_env": bool(t_cfg.get("needs_env", False)),
+                    "needs_node_env": bool(t_cfg.get("needs_node_env", False)),
+                    "description": str(t_cfg.get("description", ""))[:200],
+                }
+            extra["tasks"] = parsed_tasks
+            extra.setdefault(REPO_TASK_PROFILE, {"tasks": tuple(sorted(parsed_tasks))})
+        if SANDBOX_EXEC_PROFILE in entry:
+            se = entry[SANDBOX_EXEC_PROFILE]
+            if not isinstance(se, dict):
+                raise ProfileError(f"Invalid {SANDBOX_EXEC_PROFILE} settings for {repo}.")
+            se_enabled = se.get("enabled", False) is True
+            raw_execs = se.get("allowed_executables", ["python3", "python", "node"])
+            if not isinstance(raw_execs, list) or not raw_execs or any(not isinstance(e, str) or not _EXEC_NAME.fullmatch(e) for e in raw_execs):
+                raise ProfileError(f"Invalid allowed_executables for {SANDBOX_EXEC_PROFILE} in {repo}.")
+            se_timeout = se.get("max_timeout_seconds", 120)
+            if type(se_timeout) is not int or not 10 <= se_timeout <= 600:
+                raise ProfileError(f"Invalid max_timeout_seconds for {SANDBOX_EXEC_PROFILE} in {repo}.")
+            if se_enabled:
+                extra[SANDBOX_EXEC_PROFILE] = {
+                    "enabled": True,
+                    "allowed_executables": tuple(dict.fromkeys(raw_execs)),
+                    "max_timeout_seconds": se_timeout,
+                    "allow_inline_script": bool(se.get("allow_inline_script", True)),
+                    "needs_env": bool(se.get("needs_env", False)),
+                    "needs_node_env": bool(se.get("needs_node_env", False)),
+                }
+            else:
+                extra.pop(SANDBOX_EXEC_PROFILE, None)
+        if "node-deps" in entry:
+            nd = entry["node-deps"]
+            if not isinstance(nd, dict):
+                raise ProfileError(f"Invalid node-deps policy for {repo}.")
+            mgr = nd.get("manager", "npm")
+            if mgr not in {"npm", "pnpm"}:
+                raise ProfileError(f"node-deps.manager for {repo} must be 'npm' or 'pnpm'.")
+            pkg_name = nd.get("package_json")
+            lock_name = nd.get("lockfile")
+            if not isinstance(pkg_name, str) or not pkg_name or not isinstance(lock_name, str) or not lock_name:
+                raise ProfileError(f"node-deps for {repo} requires approved 'package_json' and 'lockfile' files beside policy.toml.")
+            pkg_path = (file.parent / pkg_name).resolve()
+            lock_path = (file.parent / lock_name).resolve()
+            if file.parent.resolve() not in pkg_path.parents or file.parent.resolve() not in lock_path.parents:
+                raise ProfileError("node-deps files must live beside the policy file.")
+            try:
+                pkg_text = pkg_path.read_text(encoding="utf-8")
+                lock_text = lock_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise ProfileError(f"Cannot load approved node-deps files for {repo}: {type(exc).__name__}") from exc
+            if len(lock_text.encode("utf-8")) > MAX_NODE_LOCKFILE_BYTES or len(pkg_text.encode("utf-8")) > 262144:
+                raise ProfileError(f"Approved node-deps files for {repo} exceed size limits.")
+            allow_scripts = bool(nd.get("allow_lifecycle_scripts", False))
+            reg_url = nd.get("registry_url")
+            if reg_url is not None:
+                if not isinstance(reg_url, str) or not reg_url.startswith("https://"):
+                    raise ProfileError(f"node-deps.registry_url for {repo} must be an HTTPS URL.")
+            digest_material = f"{mgr}\0{int(allow_scripts)}\0{pkg_text}\0{lock_text}"
+            extra["node-deps"] = {
+                "manager": mgr,
+                "package_json": pkg_text,
+                "lockfile": lock_text,
+                "lockfile_name": "pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json",
+                "allow_lifecycle_scripts": allow_scripts,
+                "registry_url": reg_url,
+                "sha256": hashlib.sha256(digest_material.encode("utf-8")).hexdigest(),
+            }
         policies[repo.casefold()] = RepoPolicy(repo, profile, tuple(roots), text, requirements_digest(text), extra)
     return policies

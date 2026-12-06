@@ -6,7 +6,10 @@ artifact. Only that artifact and a validated job description cross to the isolat
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +20,51 @@ from remotegear.github import GitHubClient, validate_repo, validate_sha
 from remotegear.jobs import TERMINAL, JobService, QueuedJob, new_run_id
 from remotegear.overlay import apply_overlay, validate_overlay
 from remotegear.pr_conflicts import inspect_merge
-from remotegear.profile import (NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY, ProfileError, RepoPolicy, validate_node_selectors,
-                            validate_playwright_spec_selectors, validate_selectors)
+from remotegear.profile import (NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY,
+                                REPO_TASK_PROFILE, SANDBOX_EXEC_PROFILE, ProfileError, RepoPolicy,
+                                validate_node_selectors, validate_playwright_spec_selectors,
+                                validate_sandbox_exec_request, validate_selectors, validate_task_request)
 
 MODES = ("head", "prospective_merge")
 SCHEMA = 1
+MAX_SUBMIT_WAIT_SECONDS = 45.0
+
+
+def run_request_digest(**fields: Any) -> str:
+    payload = json.dumps(fields, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _wait_after_submit(service: JobService, record: dict[str, Any], owner: str, *,
+                       wait_seconds: float, wait_mode: str, workspaces: Any | None = None,
+                       idempotent_replay: bool = False) -> dict[str, Any]:
+    capped = max(0.0, min(float(wait_seconds or 0.0), MAX_SUBMIT_WAIT_SECONDS))
+    progress = None
+    waited = 0.0
+    if capped > 0.0 and record.get("status") not in TERMINAL:
+        started = time.monotonic()
+        fresh, progress = service.get_progress_or_wait(
+            record["run_id"], owner, wait_seconds=capped, after_event_id=0, max_events=50, wait_mode=wait_mode,
+        )
+        waited = round(time.monotonic() - started, 3)
+        if fresh is not None:
+            record = fresh
+    currency = (
+        _workspace_currency(record, workspaces)
+        if (capped > 0.0 and workspaces is not None and hasattr(workspaces, "peek") and record.get("kind") in {"workspace", "browser"})
+        else None
+    )
+    view = public_view(record, currency=currency, progress=progress)
+    if capped > 0.0:
+        view["wait"] = {
+            "requested_seconds": capped,
+            "mode": wait_mode,
+            "waited_seconds": waited,
+            "reached_terminal": record.get("status") in TERMINAL,
+        }
+    if idempotent_replay:
+        view["idempotent_replay"] = True
+    return view
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -66,7 +109,9 @@ def _require_pull_access(client: GitHubClient, repo: str) -> None:
 def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head: str, *,
                     service: JobService, policies: dict[str, RepoPolicy], owner: str, cfg: RunSettings,
                     profile: str = PROFILE_NAME, selectors: Any = None, mode: str = "head",
-                    expected_base: str | None = None, test_overlay: str | None = None) -> dict[str, Any]:
+                    expected_base: str | None = None, test_overlay: str | None = None,
+                    wait_seconds: float = 0.0, wait_mode: str = "completion",
+                    idempotency_key: str | None = None) -> dict[str, Any]:
     policy = policies.get(repo.strip().casefold())
     profile, selected = _validate_request(repo, number, expected_head, profile, selectors, mode, expected_base, policy)
     summary = None
@@ -74,6 +119,20 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
         summary = validate_overlay(test_overlay, policy.test_dirs, max_bytes=cfg.max_overlay_bytes)
     expected_head = validate_sha(expected_head)
     expected_base = validate_sha(expected_base) if expected_base else None
+    req_digest = run_request_digest(
+        kind="test_run", repo=repo.strip().casefold(), number=number, expected_head=expected_head,
+        expected_base=expected_base, profile=profile, selectors=list(selected), mode=mode,
+        overlay_sha256=summary.sha256 if summary else None,
+    )
+    if idempotency_key:
+        existing = service.find_by_idempotency_key(owner, repo, idempotency_key)
+        if existing is not None:
+            if existing.get("request_digest") != req_digest:
+                raise ValidationError(
+                    "This idempotency_key was already used for a different test_run request; use a new key.",
+                    {"run_id": existing["run_id"], "classification": "idempotency_key_conflict"},
+                )
+            return _wait_after_submit(service, existing, owner, wait_seconds=wait_seconds, wait_mode=wait_mode, idempotent_replay=True)
     _require_pull_access(client, repo)
     context = pr_context(client, repo, number, expected_head)
     if context["state"] != "open" or context["merged"]:
@@ -114,6 +173,7 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
                 "revisions": revisions, "trees": trees, "overlay": overlay, "selectors": list(selected),
                 "test_dirs": list(policy.test_dirs), "timeout_seconds": cfg.default_timeout,
                 "requirements_sha256": policy.requirements_sha256,
+                "idempotency_key": idempotency_key, "request_digest": req_digest,
                 "timestamps": {"created_at": now, "started_at": None, "finished_at": None},
                 "expires_at": now + cfg.retention_hours * 3600, "result": None}
             if conflict:
@@ -143,7 +203,7 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
                   "requirements": policy.requirements, "timeout_seconds": cfg.default_timeout}
         service.enqueue(record, QueuedJob(run_id, spool, header, cfg.default_timeout))
         reserved = False
-        return public_view(record)
+        return _wait_after_submit(service, record, owner, wait_seconds=wait_seconds, wait_mode=wait_mode)
     finally:
         if reserved:
             if spool is not None:
@@ -184,8 +244,14 @@ def list_test_runs(client: GitHubClient, repo: str, number: int, expected_head: 
 
 def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *, workspaces: Any, service: JobService,
                          policies: dict[str, RepoPolicy], owner: str, cfg: RunSettings, profile: str = PROFILE_NAME,
-                         selectors: Any = None, test_title: str | None = None, admitted_campaign: bool = False) -> dict[str, Any]:
-    """Queue an isolated pytest run on the exact current tree of a workspace.
+                         selectors: Any = None, test_title: str | None = None, admitted_campaign: bool = False,
+                         task: str | None = None, extra_args: list[str] | None = None,
+                         command: list[str] | None = None, cwd: str | None = None,
+                         script: str | None = None, script_language: str | None = None,
+                         timeout_seconds: int | None = None,
+                         wait_seconds: float = 0.0, wait_mode: str = "completion",
+                         idempotency_key: str | None = None) -> dict[str, Any]:
+    """Queue an isolated run on the exact current tree of a workspace.
 
     The tree is exported while the workspace lock is held and the job carries only that tar, so a later edit can
     never change what runs. Nothing is fetched, committed, pushed or posted.
@@ -193,14 +259,17 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
     validate_repo(repo)
     policy = policies.get(repo.strip().casefold())
     if policy is None:
-        raise SecurityError("This repository has no maintainer test policy and cannot be tested.")
+        raise SecurityError("This repository has no maintainer execution policy and cannot be executed.")
     if profile not in PROFILES:
-        raise ValidationError(f"Unknown test profile '{profile}'. Available: {', '.join(PROFILES)}.")
+        raise ValidationError(f"Unknown execution profile '{profile}'. Available: {', '.join(PROFILES)}.")
     spec = REGISTRY[profile]
     if spec.kind == "browser":
         raise ValidationError("Browser scenarios run through browser_run, not workspace_run.")
     if profile not in policy.profiles:
         raise ValidationError(f"The maintainer policy for this repository enables: {', '.join(policy.profiles)}.")
+    task_spec: dict[str, Any] | None = None
+    exec_spec: dict[str, Any] | None = None
+    run_timeout = cfg.default_timeout
     try:
         parsed_selectors = []
         if spec.kind == "node_test":
@@ -213,6 +282,19 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
         elif spec.kind == "pytest":
             test_dirs = policy.test_dirs
             selected = validate_selectors(selectors, test_dirs)
+        elif spec.kind == "repo_task":
+            test_dirs = policy.test_dirs
+            task_spec = validate_task_request(policy, task, extra_args, max_timeout=cfg.max_timeout)
+            run_timeout = task_spec["timeout_seconds"]
+            selected = ()
+        elif spec.kind == "sandbox_exec":
+            test_dirs = policy.test_dirs
+            exec_spec = validate_sandbox_exec_request(
+                policy, command, cwd=cwd, script=script, script_language=script_language,
+                timeout_seconds=timeout_seconds, max_runner_timeout=cfg.max_timeout,
+            )
+            run_timeout = exec_spec["timeout_seconds"]
+            selected = ()
         else:
             test_dirs = policy.test_dirs
             from remotegear.profile import validate_path_selectors
@@ -222,6 +304,22 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
     current = workspaces.get(workspace_id, owner, operation="execute")
     if current["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown workspace_id.")
+    req_digest = run_request_digest(
+        kind="workspace_run", repo=repo.strip().casefold(), workspace_id=workspace_id,
+        expected_version=expected_version, profile=profile, selectors=list(selected),
+        test_title=test_title, task=task, extra_args=extra_args, command=command,
+        cwd=cwd, script=script, script_language=script_language, timeout_seconds=timeout_seconds,
+    )
+    if idempotency_key:
+        existing = service.find_by_idempotency_key(owner, repo, idempotency_key)
+        if existing is not None:
+            if existing.get("request_digest") != req_digest:
+                raise ValidationError(
+                    "This idempotency_key was already used for a different workspace_run request; use a new key.",
+                    {"run_id": existing["run_id"], "classification": "idempotency_key_conflict"},
+                )
+            return _wait_after_submit(service, existing, owner, wait_seconds=wait_seconds, wait_mode=wait_mode,
+                                      workspaces=workspaces, idempotent_replay=True)
     service.reserve(admitted_campaign=admitted_campaign)
     run_id = new_run_id()
     reserved = True
@@ -232,6 +330,17 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
                                     max_bytes=cfg.max_source_bytes, attach_run=run_id)
         ws = taken["record"]
         now = service.clock()
+        needs_py_env = bool(spec.needs_env or (task_spec and task_spec["needs_env"]) or (exec_spec and exec_spec["needs_env"]))
+        needs_node_env = bool(
+            (spec.runtime == "node" and "node-deps" in policy.extra)
+            or (task_spec and task_spec["needs_node_env"])
+            or (exec_spec and exec_spec["needs_node_env"])
+        )
+        node_deps_cfg = policy.extra.get("node-deps") if needs_node_env else None
+        if needs_py_env and not policy.requirements:
+            raise ValidationError("This profile or task requires approved Python requirements in the repository policy.")
+        if needs_node_env and not node_deps_cfg:
+            raise ValidationError("This task or command requires an approved [node-deps] table in the repository policy.")
         record: dict[str, Any] = {
             "schema": SCHEMA, "kind": "workspace", "run_id": run_id, "owner": owner, "repo": repo, "pr": ws["pr"], "mode": "workspace",
             "profile": profile, "profile_version": PROFILES[profile], "status": "queued",
@@ -240,13 +349,38 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             "trees": {"source_tree": ws["source_tree"], "effective_tree": ws["tree"]},
             "overlay": {"supplied": False, "applied": False, "sha256": None, "paths": [], "patch_status": "none",
                         "committed": False, "pushed": False},
-            "selectors": list(selected), "test_dirs": list(test_dirs), "timeout_seconds": cfg.default_timeout,
-            "requirements_sha256": policy.requirements_sha256 if spec.needs_env else "", "artifact": taken["artifact"],
+            "selectors": list(selected), "test_dirs": list(test_dirs), "timeout_seconds": run_timeout,
+            "requirements_sha256": policy.requirements_sha256 if needs_py_env else (node_deps_cfg["sha256"] if node_deps_cfg else ""),
+            "artifact": taken["artifact"],
+            "idempotency_key": idempotency_key, "request_digest": req_digest,
             "timestamps": {"created_at": now, "started_at": None, "finished_at": None},
             "expires_at": now + cfg.retention_hours * 3600, "result": None}
-        header = {"schema": 1, "job_id": run_id, "repo": repo, "profile": profile, "profile_version": PROFILES[profile],
-                  "test_dirs": list(test_dirs), "selectors": list(selected), "overlay_paths": [],
-                  "requirements": policy.requirements if spec.needs_env else "", "timeout_seconds": cfg.default_timeout}
+        header: dict[str, Any] = {
+            "schema": 1, "job_id": run_id, "repo": repo, "profile": profile, "profile_version": PROFILES[profile],
+            "test_dirs": list(test_dirs), "selectors": list(selected), "overlay_paths": [],
+            "requirements": policy.requirements if needs_py_env else "", "timeout_seconds": run_timeout,
+        }
+        if node_deps_cfg and not needs_py_env:
+            header["node_deps"] = {
+                "manager": node_deps_cfg["manager"],
+                "package_json": node_deps_cfg["package_json"],
+                "lockfile": node_deps_cfg["lockfile"],
+                "allow_lifecycle_scripts": node_deps_cfg["allow_lifecycle_scripts"],
+                "registry_url": node_deps_cfg.get("registry_url"),
+            }
+        if task_spec is not None:
+            header["task_name"] = task_spec["name"]
+            header["argv"] = task_spec["argv"]
+            header["cwd"] = task_spec["cwd"]
+            if task_spec.get("memory_mib") is not None:
+                header["memory_mib"] = task_spec["memory_mib"]
+            record["task"] = {"name": task_spec["name"], "argv": task_spec["argv"], "cwd": task_spec["cwd"]}
+        if exec_spec is not None:
+            header["argv"] = exec_spec["argv"]
+            header["cwd"] = exec_spec["cwd"]
+            if exec_spec.get("script") is not None:
+                header["script"] = exec_spec["script"]
+            record["sandbox_exec"] = {"argv": exec_spec["argv"], "cwd": exec_spec["cwd"], "has_script": exec_spec.get("script") is not None}
         if spec.kind == "playwright_spec":
             cfg_table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {})
             pw_header = {
@@ -258,9 +392,9 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             }
             header["playwright_spec"] = pw_header
             record["playwright_spec"] = pw_header
-        service.enqueue(record, QueuedJob(run_id, spool, header, cfg.default_timeout))
+        service.enqueue(record, QueuedJob(run_id, spool, header, run_timeout))
         reserved = False
-        return public_view(record)
+        return _wait_after_submit(service, record, owner, wait_seconds=wait_seconds, wait_mode=wait_mode, workspaces=workspaces)
     finally:
         if reserved:
             if spool is not None:
@@ -344,7 +478,8 @@ def public_view(record: dict[str, Any], currency: dict[str, Any] | None = None,
                                                   "selector_coverage", "overlay_coverage", "log", "execution", "runner",
                                                   "environment", "reports", "conflict", "storage", "steps", "steps_total",
                                                   "replayed_steps", "browser", "serve", "console", "page_errors", "page_errors_total",
-                                                  "network", "snapshots", "events", "artifacts", "playwright", "server_log") if k in result})
+                                                  "network", "snapshots", "events", "artifacts", "playwright", "server_log",
+                                                  "diagnostics", "diagnostics_summary", "docs_validation") if k in result})
         if "log" in view and isinstance(view["log"], dict):
             raw_log = view["log"]
             head = (raw_log.get("head") or "").encode("utf-8", "replace")
@@ -393,10 +528,10 @@ def public_view(record: dict[str, Any], currency: dict[str, Any] | None = None,
 
 def fetch_test_result(client: GitHubClient, repo: str, run_id: str, *, service: JobService, owner: str,
                       workspaces: Any | None = None, wait_seconds: float = 0.0, after_event_id: int = 0,
-                      max_events: int = 50, max_log_bytes: int = 65536) -> dict[str, Any]:
+                      max_events: int = 50, max_log_bytes: int = 65536, wait_mode: str = "progress") -> dict[str, Any]:
     record, progress = service.get_progress_or_wait(run_id, owner, wait_seconds=wait_seconds,
                                                     after_event_id=after_event_id,
-                                                    max_events=max_events)
+                                                    max_events=max_events, wait_mode=wait_mode)
     # One indistinguishable error for unknown ids and other callers' runs.
     if record is None or record["owner"] != owner or record["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown run_id.")

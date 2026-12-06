@@ -337,11 +337,20 @@ def _sanitize_runner(raw: Any) -> dict[str, Any]:
 def _sanitize_environment(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     status = raw.get("cache_status") if raw.get("cache_status") in _CACHE_STATUS else "unknown"
-    return {"cache_key": _str(raw.get("cache_key"), 40), "cache_status": status,
-            "cache_hit": status in {"hit", "hit_after_wait"},
-            "requirements_sha256": _str(raw.get("requirements_sha256"), 64),
-            "prepare_seconds": round(_num(raw.get("prepare_seconds"), 1e6), 3),
-            "prepared_at": _num(raw.get("prepared_at")), "size_bytes": _int(raw.get("size_bytes"), 10**13)}
+    out: dict[str, Any] = {
+        "cache_key": _str(raw.get("cache_key"), 40), "cache_status": status,
+        "cache_hit": status in {"hit", "hit_after_wait"},
+        "requirements_sha256": _str(raw.get("requirements_sha256"), 64),
+        "prepare_seconds": round(_num(raw.get("prepare_seconds"), 1e6), 3),
+        "prepared_at": _num(raw.get("prepared_at")), "size_bytes": _int(raw.get("size_bytes"), 10**13),
+    }
+    if isinstance(raw.get("ecosystem"), str):
+        out["ecosystem"] = _str(raw["ecosystem"], 20)
+    if isinstance(raw.get("manager"), str):
+        out["manager"] = _str(raw["manager"], 20)
+    if type(raw.get("lifecycle_scripts_allowed")) is bool:
+        out["lifecycle_scripts_allowed"] = raw["lifecycle_scripts_allowed"]
+    return out
 
 
 def _sanitize_storage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -714,6 +723,8 @@ def classify_browser(payload: dict[str, Any], expected_steps: int, replay: int) 
 def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
     outcome: dict[str, Any] = {
         "runner": _sanitize_runner(payload.get("runner")),
+        "environment": _sanitize_environment(payload.get("environment")),
+        "storage": _sanitize_storage(payload),
         "failure": None, "counts": None, "log": None, "execution": None,
         "diagnostics": [], "diagnostics_summary": {"errors": 0, "warnings": 0, "total": 0},
     }
@@ -741,15 +752,26 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
 
     if isinstance(report.get("error"), dict):
         err = report["error"]
-        return end("setup_error", _str(err.get("stage"), 40) or "sandbox", _str(err.get("message"), 300))
+        stage = _str(err.get("stage"), 40) or "sandbox"
+        msg = _str(err.get("message"), 300)
+        if stage == "spawn" and ("No such file" in msg or "not found" in msg.lower()):
+            return end("setup_error", "missing_executable", msg)
+        return end("setup_error", stage, msg)
 
     outcome["log"] = _sanitize_log(report.get("log"))
+    limits = sandbox.get("limits") if isinstance(sandbox.get("limits"), dict) else {}
     outcome["execution"] = {
         "container_seconds": round(_num(sandbox.get("container_seconds"), 1e6), 3),
         "exit_code": report.get("exit"),
         "duration_seconds": round(_num(report.get("duration_seconds"), 1e6), 3),
-        "argv": report.get("argv") or [],
+        "argv": [_str(a, 300) for a in (report.get("argv") or [])[:60]],
+        "cwd": _str(report.get("cwd"), 200) or ".",
+        "limits": {k: (v if isinstance(v, (int, float, str)) else None) for k, v in limits.items() if isinstance(k, str)},
     }
+    if type(report.get("targets_checked")) is int:
+        outcome["execution"]["targets_checked"] = _int(report.get("targets_checked"))
+    if isinstance(report.get("docs_validation"), dict):
+        outcome["docs_validation"] = report["docs_validation"]
 
     diags = []
     err_count, warn_count = 0, 0
@@ -774,12 +796,46 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
     if report.get("timed_out"):
         return end("timeout", "timeout", f"Execution for profile '{profile}' timed out.")
 
+    kind = report.get("kind", "")
     exit_code = report.get("exit")
+    log_sample = ((outcome["log"] or {}).get("head", "") + "\n" + (outcome["log"] or {}).get("tail", "")).lower()
+
+    if kind in {"syntax", "docs_validate"}:
+        targets = _int(report.get("targets_checked"))
+        outcome["counts"] = {"collected": targets, "executed": targets, "passed": max(targets - err_count, 0) if exit_code == 0 else 0,
+                             "failed": err_count}
+        if targets == 0:
+            return end("no_tests_collected", "no_targets_checked", f"Profile '{profile}' matched no files to validate.")
+        if exit_code == 0:
+            return end("passed")
+        return end("failed", "validation_failed", f"Profile '{profile}' found {max(err_count, 1)} error(s).", exit_code=exit_code)
+
+    if exit_code is None:
+        return end("setup_error", "missing_report", f"Profile '{profile}' reported no exit status.")
+    if exit_code < 0:
+        return end("failed", "killed_by_signal", f"Profile '{profile}' was killed by signal {-exit_code} (possibly a resource limit).", exit_code=exit_code)
+
+    if kind == "sandbox_exec":
+        outcome["execution"]["command_succeeded"] = (exit_code == 0)
+        if exit_code == 0:
+            return end("completed")
+        if exit_code == 127 or "command not found" in log_sample:
+            return end("setup_error", "missing_executable", "Requested executable was not found in the sandbox image.", exit_code=exit_code)
+        return end("failed", "nonzero_exit", f"Isolated command exited with status {exit_code}.", exit_code=exit_code)
+
     if exit_code == 0:
+        if kind == "c_test" and ("no tests were found" in log_sample or "0 tests run" in log_sample):
+            return end("no_tests_collected", "no_tests_collected", "ctest/make test reported no tests were found.")
         return end("passed")
-    else:
-        return end("failed", "nonzero_exit", f"Profile '{profile}' failed with exit code {exit_code}.",
+
+    # Classify missing executables and unavailable dependencies distinctly from genuine code/test failures.
+    if exit_code == 127 or "command not found" in log_sample or "no module named" in log_sample or "cannot find module" in log_sample or "could not determine executable to run" in log_sample:
+        failure_kind = "missing_executable" if (exit_code == 127 or "command not found" in log_sample or "could not determine executable" in log_sample) else "unavailable_dependencies"
+        return end("setup_error", failure_kind, f"Profile '{profile}' could not run because a required tool or dependency is unavailable (exit {exit_code}).",
                    exit_code=exit_code)
+    if kind == "c_test" and ("no rule to make target 'test'" in log_sample or "no tests were found" in log_sample):
+        return end("no_tests_collected", "no_tests_collected", "No test target or tests were found for c-test.", exit_code=exit_code)
+    return end("failed", "nonzero_exit", f"Profile '{profile}' failed with exit code {exit_code}.", exit_code=exit_code)
 
 
 def classify_playwright_spec(payload: dict[str, Any], selectors: tuple[str, ...]) -> dict[str, Any]:
@@ -897,7 +953,7 @@ def classify_job(record: dict[str, Any], payload: dict[str, Any]) -> dict[str, A
         return classify_playwright_spec(payload, tuple(record.get("selectors") or ()))
     if kind == "browser":
         return classify_browser(payload, record["browser"]["steps_total"], record["browser"]["replay"])
-    if kind in {"linter", "typechecker", "builder", "c_test"}:
+    if kind in {"linter", "typechecker", "builder", "c_test", "syntax", "docs_validate", "repo_task", "sandbox_exec"}:
         return classify_command(payload, record.get("profile", ""))
     return classify(payload, tuple(record["selectors"]), record["requirements_sha256"],
                     tuple((record.get("overlay") or {}).get("test_paths", [])))
@@ -1166,8 +1222,25 @@ class JobService:
         outcome["artifacts"] = self._intake_artifacts(record, payload)
         return outcome
 
+    def find_by_idempotency_key(self, owner: str, repo: str, key: str) -> dict[str, Any] | None:
+        """Find a retained non-expired run matching (owner, repo, idempotency_key)."""
+        self.start()
+        self.purge()
+        now = self.clock()
+        matches = [
+            rec for rec in self.store.records()
+            if rec.get("owner") == owner
+            and rec.get("repo", "").casefold() == repo.casefold()
+            and rec.get("idempotency_key") == key
+            and (rec.get("status") not in TERMINAL or rec.get("expires_at", 0) > now)
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda r: (r["timestamps"]["created_at"], r["run_id"]), reverse=True)
+        return matches[0]
+
     def get_progress_or_wait(self, run_id: str, owner: str, wait_seconds: float = 0.0, after_event_id: int = 0,
-                             max_events: int = 50) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                             max_events: int = 50, wait_mode: str = "progress") -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         self.start()
         self.purge()
         record = self.store.load(run_id)
@@ -1186,7 +1259,7 @@ class JobService:
                     deadline = time.monotonic() + wait_seconds
                     try:
                         while not tracker.terminal and time.monotonic() < deadline:
-                            if any(e["event_id"] > after_event_id for e in tracker.events):
+                            if wait_mode != "completion" and any(e["event_id"] > after_event_id for e in tracker.events):
                                 break
                             rem = deadline - time.monotonic()
                             if rem <= 0:
