@@ -32,6 +32,7 @@ READ_ONLY_ALLOWLIST = frozenset({
     "workspace_read",
     "workspace_search",
     "workspace_diff",
+    "workspace_history",
     "workspace_list",
     "workspace_status",
     "campaign_status",
@@ -69,7 +70,9 @@ OPEN_WORLD_ALLOWLIST = frozenset({
     "test_run_list",
     "test_result",
     "workspace_create",
+    "workspace_history",
     "workspace_run",
+    "workspace_manage",
     "test_cancel",
     "browser_run",
     "validation_campaign",
@@ -139,9 +142,9 @@ def test_all_tools_have_strict_boolean_annotations_and_titles(tmp_path) -> None:
 
     tools = asyncio.run(inspect())
     try:
-        assert len(tools) == 31
+        assert len(tools) == 32
         by_name = {t.name: t for t in tools}
-        assert len(by_name) == 31
+        assert len(by_name) == 32
 
         titles: set[str] = set()
         read_only_tools: set[str] = set()
@@ -428,6 +431,7 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
             ("workspace_read", {"workspace_id": ws_id, "mode": "file", "path": "src/foo.py"}),
             ("workspace_search", {"workspace_id": ws_id, "pattern": "feature"}),
             ("workspace_diff", {"workspace_id": ws_id}),
+            ("workspace_history", {"workspace_id": ws_id, "mode": "log"}),
             ("workspace_list", {}),
             ("workspace_status", {"workspace_id": ws_id}),
             ("campaign_status", {"campaign_id": cmp_id}),
@@ -458,6 +462,7 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
         assert results[("workspace_read", None)]["lines"][1]["text"] == "feature line 2"
         assert results[("workspace_search", None)]["matches"][0]["path"] == "src/foo.py"
         assert results[("workspace_diff", None)]["changed"] is True
+        assert results[("workspace_history", None)]["count"] >= 1
         assert [w["workspace_id"] for w in results[("workspace_list", None)]["workspaces"]] == [ws_id]
         assert results[("workspace_status", None)]["version"] == 1
         assert results[("campaign_status", None)]["campaign_id"] == cmp_id

@@ -231,6 +231,9 @@ class Settings:
     quick_fix_max_files: int = 10
     quick_fix_max_changed_lines: int = 1000
     quick_fix_max_patch_bytes: int = 262144
+    publish_max_files: int = 30
+    publish_max_changed_lines: int = 3000
+    publish_max_patch_bytes: int = 1048576
     testing: RunSettings | None = None
     workspaces: WorkspaceSettings | None = None
     artifacts: ArtifactSettings | None = None
@@ -296,6 +299,22 @@ class Settings:
                 raise ValidationError(f"REMOTEGEAR_{name} must be an integer from 1 to {ceiling}.")
             quick_fix_limits.append(value)
 
+        publish_limits = []
+        for name, default, ceiling in (
+            ("PUBLISH_MAX_FILES", 30, 200),
+            ("PUBLISH_MAX_CHANGED_LINES", 3000, 20000),
+            ("PUBLISH_MAX_PATCH_BYTES", 1048576, 4 * 1024 * 1024),
+        ):
+            raw = (_env(name) or "").strip()
+            try:
+                value = int(raw) if raw else default
+            except ValueError:
+                value = 0
+            if not 1 <= value <= ceiling:
+                from remotegear.errors import ValidationError
+                raise ValidationError(f"REMOTEGEAR_{name} must be an integer from 1 to {ceiling}.")
+            publish_limits.append(value)
+
         raw_allowed = (_env("ALLOWED_REPOSITORIES") or "").strip()
         allowed = parse_allowed_repositories(raw_allowed)
         raw_users = (_env("ALLOWED_GITHUB_USERS") or "").strip()
@@ -341,6 +360,9 @@ class Settings:
             quick_fix_max_files=quick_fix_limits[0],
             quick_fix_max_changed_lines=quick_fix_limits[1],
             quick_fix_max_patch_bytes=quick_fix_limits[2],
+            publish_max_files=publish_limits[0],
+            publish_max_changed_lines=publish_limits[1],
+            publish_max_patch_bytes=publish_limits[2],
             testing=RunSettings.load(),
             workspaces=WorkspaceSettings.load(),
             artifacts=ArtifactSettings.load(),

@@ -53,7 +53,7 @@ def runner_not_configured() -> dict[str, Any]:
 Number = Annotated[int, Field(ge=1)]
 SHA = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{40}$")]
 WorkspaceId = Annotated[str, Field(pattern=r"^ws-[0-9a-f]{32}$")]
-EditOperation = Literal["write", "replace", "delete", "rename", "patch", "checkpoint", "reset"]
+EditOperation = Literal["write", "replace", "delete", "rename", "patch", "batch", "checkpoint", "reset"]
 
 
 def create_server(settings: Settings | None = None, *, remote: bool = False) -> FastMCP:
@@ -162,11 +162,16 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                                   f"Correct or restore the policy and its approved requirements. {reason[:350]}",
                                   {"classification": "invalid_policy"}) from exc
 
+    def publication_policy(repo) -> dict[str, Any]:
+        if not runs:
+            return {}
+        policy = current_policies().get(repo.strip().casefold())
+        return dict(policy.extra.get("publish", {})) if policy else {}
+
     def publication_exemptions(repo):
         if not runs:
             return None
-        policy = current_policies().get(repo.strip().casefold())
-        return policy.extra.get("publish", {}).get("exempt_paths", ()) if policy else ()
+        return publication_policy(repo).get("exempt_paths", ())
 
     artifact_store = (ArtifactStore(cfg.artifacts.data_dir, ArtifactLimits(
         max_artifact_bytes=cfg.artifacts.max_artifact_bytes, max_image_delivery_bytes=cfg.artifacts.max_image_delivery_bytes,
@@ -259,10 +264,11 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Create Disposable Workspace", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Create a disposable engineering workspace at an exact revision: source='pr_head' (number + expected_head), 'prospective_merge' (number + expected_head + expected_base, which must be the live target-branch tip) or 'branch' (branch + expected_sha). Nothing is written to GitHub. The result carries workspace_id, version 0, the exact tree and the source revisions; every later workspace call echoes workspace_id, version and tree. Workspaces expire, are bounded in size and count, and belong to the authenticated caller. Optional operations narrows what this workspace may do (read, search, edit, diff, execute, artifacts, manage, publish). A workspace can never publish to GitHub unless 'publish' is listed here explicitly; it is not part of the default scope.")
+          description="Create a disposable engineering workspace at an exact revision: source='pr_head' (number + expected_head), 'prospective_merge' (number + expected_head + expected_base, which must be the live target-branch tip) or 'branch' (branch + expected_sha). Nothing is written to GitHub. Optional label, purpose, and protected help manage multi-repository work. Optional operations narrows what this workspace may do (read, search, edit, diff, execute, artifacts, manage, publish). A workspace can never publish to GitHub unless 'publish' is listed here explicitly; it is not part of the default scope.")
     def workspace_create(repo: str, source: Literal["pr_head", "prospective_merge", "branch"] = "pr_head", number: Number | None = None,
                          expected_head: SHA | None = None, expected_base: SHA | None = None, branch: str | None = None,
-                         expected_sha: SHA | None = None, operations: list[str] | None = None) -> dict[str, Any]:
+                         expected_sha: SHA | None = None, operations: list[str] | None = None,
+                         label: str | None = None, purpose: str | None = None, protected: bool = False) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
         if not cfg.is_repo_allowed(repo):
@@ -272,7 +278,8 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 owner = getattr(client, "principal", None) or ("service" if remote else "local")
                 return safe_payload(open_workspace(client, repo, service=workspaces, owner=owner, source=source, number=number,
                                                    expected_head=expected_head, expected_base=expected_base, branch=branch,
-                                                   expected_sha=expected_sha, operations=operations))
+                                                   expected_sha=expected_sha, operations=operations,
+                                                   label=label, purpose=purpose, protected=protected))
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
@@ -301,15 +308,17 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                                                                      ignore_case=ignore_case, max_results=max_results))
 
     @tool(annotations={"title": "Edit Workspace Files", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-          description="Modify the disposable workspace only; GitHub is never touched. Every call must pass expected_version (from the last workspace result); a stale version changes nothing and returns the current version. operation: write (path, content; creates or replaces a regular UTF-8 text file, keeps its mode), replace (path, old, new, expected_occurrences=1), delete (path, recursive), rename (path, destination, overwrite), patch (a strict unified diff; failures name the stage and line), checkpoint (name), reset (to='source' or a checkpoint name). Regular text files only: no binary content, symlinks, submodules or paths inside .git.")
+          description="Modify the disposable workspace only; GitHub is never touched. Every call must pass expected_version (from the last workspace result); a stale version changes nothing and returns the current version. operation: write (path, content; rejects accidental redaction/truncation markers unless allow_lossy_markers=true), replace (path, old, new, expected_occurrences=1), delete (path, recursive), rename (path, destination, overwrite), patch (a strict unified diff), batch (atomic ordered list of heterogeneous operations: write/replace/delete/rename/patch; zero partial changes on failure), checkpoint (name), reset (to='source' or a checkpoint name). Regular text files only: no binary content, symlinks, submodules or paths inside .git.")
     def workspace_edit(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], operation: EditOperation,
                        path: str | None = None, content: str | None = None, old: str | None = None, new: str | None = None,
                        expected_occurrences: Annotated[int, Field(ge=1, le=1000)] = 1, destination: str | None = None,
                        recursive: bool = False, overwrite: bool = False, create: bool = True, patch: str | None = None,
+                       operations: list[dict[str, Any]] | None = None, allow_lossy_markers: bool = False,
                        name: str | None = None, to: str = "source") -> dict[str, Any]:
         needs = {"write": ("path", "content"), "replace": ("path", "old", "new"), "delete": ("path",), "rename": ("path", "destination"),
-                 "patch": ("patch",), "checkpoint": ("name",), "reset": ()}[operation]
-        values = {"path": path, "content": content, "old": old, "new": new, "destination": destination, "patch": patch, "name": name}
+                 "patch": ("patch",), "batch": ("operations",), "checkpoint": ("name",), "reset": ()}[operation]
+        values = {"path": path, "content": content, "old": old, "new": new, "destination": destination, "patch": patch,
+                  "operations": operations, "name": name}
 
         def call(owner):
             missing = [n for n in needs if values[n] is None]
@@ -317,7 +326,8 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 raise ValidationError(f"operation='{operation}' requires: {', '.join(missing)}.")
             v = expected_version
             if operation == "write":
-                return workspaces.write_file(workspace_id, owner, expected_version=v, path=path, content=content, create=create)
+                return workspaces.write_file(workspace_id, owner, expected_version=v, path=path, content=content, create=create,
+                                             allow_lossy_markers=allow_lossy_markers)
             if operation == "replace":
                 return workspaces.replace_text(workspace_id, owner, expected_version=v, path=path, old=old, new=new,
                                                expected_occurrences=expected_occurrences)
@@ -327,10 +337,44 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 return workspaces.rename_file(workspace_id, owner, expected_version=v, source=path, destination=destination, overwrite=overwrite)
             if operation == "patch":
                 return workspaces.apply_patch(workspace_id, owner, expected_version=v, patch=patch)
+            if operation == "batch":
+                return workspaces.batch_edit(workspace_id, owner, expected_version=v, operations=operations)
             if operation == "checkpoint":
                 return workspaces.checkpoint(workspace_id, owner, expected_version=v, name=name)
             return workspaces.reset(workspace_id, owner, expected_version=v, to=to)
         return invoke_ws(workspace_id, call)
+
+    @tool(annotations={"title": "Inspect Workspace History", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+          description="Inspect bounded Git history for a workspace: mode='log' (commit log, optional path filter), mode='commit' (exact commit metadata and bounded patch by sha), or mode='blame' (bounded line-range blame for a path). Explicitly discloses whether the repository is shallow; pass fetch_depth (1-200) to fetch bounded authorized history on demand into a temporary disposable store without modifying the workspace.")
+    def workspace_history(workspace_id: WorkspaceId, mode: Literal["log", "commit", "blame"] = "log",
+                          path: str = "", sha: SHA | None = None,
+                          limit: Annotated[int, Field(ge=1, le=50)] = 20,
+                          start_line: Annotated[int, Field(ge=1)] = 1,
+                          end_line: Annotated[int | None, Field(ge=1)] = None,
+                          max_lines: Annotated[int, Field(ge=1, le=1000)] = 200,
+                          fetch_depth: Annotated[int | None, Field(ge=1, le=200)] = None) -> dict[str, Any]:
+        if workspaces is None:
+            return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
+        try:
+            owner = caller_principal(cfg, remote)
+            record = workspaces.peek(workspace_id, owner)
+            if record is None:
+                raise ValidationError("Unknown workspace_id.")
+            if not cfg.is_repo_allowed(record["repo"]):
+                raise SecurityError("This workspace's repository is no longer permitted by RemoteGear configuration.")
+            if fetch_depth is not None:
+                with github_client(cfg, remote, repo=record["repo"]) as client:
+                    return safe_payload(workspaces.history(
+                        workspace_id, owner, mode=mode, path=path, sha=sha, limit=limit,
+                        start_line=start_line, end_line=end_line, max_lines=max_lines,
+                        fetch_depth=fetch_depth, client=client,
+                    ), limit=262144, source_mode=True)
+            return safe_payload(workspaces.history(
+                workspace_id, owner, mode=mode, path=path, sha=sha, limit=limit,
+                start_line=start_line, end_line=end_line, max_lines=max_lines,
+            ), limit=262144, source_mode=True)
+        except GitPlusError as err:
+            return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Diff Workspace Changes", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
           description="Show the workspace's complete effective change against its source revision (against='source') or a checkpoint: per-file status and line counts, the patch in pageable windows (diff_offset via offset, max_lines), and patch_sha256 / patch_bytes covering the whole patch. The result names the base tree and current tree, so the exact change is identified.")
@@ -366,40 +410,71 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             idempotency_key=idempotency_key), limit=262144)
 
     @tool(annotations={"title": "List Open Workspaces", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="List your open workspaces with their IDs, repositories, PR numbers, versions, trees, and expiration times. Only your own workspaces on permitted repositories are returned. Read-only; requires no write confirmation.")
-    def workspace_list() -> dict[str, Any]:
+          description="List your open workspaces with their IDs, repositories, labels, purposes, versions, trees, expiration countdowns, and quota usage. Optional repo, label, and purpose filters help manage multi-repository work. Read-only; requires no write confirmation.")
+    def workspace_list(repo: str | None = None, label: str | None = None, purpose: str | None = None) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
         try:
             owner = caller_principal(cfg, remote)
-            return safe_payload({"workspaces": [workspaces.summary(r) for r in workspaces.list_for(owner) if cfg.is_repo_allowed(r["repo"])]})
+            items = [workspaces.summary(r) for r in workspaces.list_for(owner, repo=repo, label=label, purpose=purpose)
+                     if cfg.is_repo_allowed(r["repo"])]
+            return safe_payload({"workspaces": items, "count": len(items), "quota": workspaces.owner_quota(owner)})
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Get Workspace Status", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Retrieve detailed status and metadata for a workspace you own: version, tree, source revision, expiry, checkpoints, and whether uncommitted changes exist. Read-only; requires no write confirmation.")
+          description="Retrieve detailed status and metadata for a workspace you own: version, tree, source revision, expiry, checkpoints, labels, and whether uncommitted changes exist. Read-only; requires no write confirmation.")
     def workspace_status(workspace_id: WorkspaceId) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
         return invoke_ws(workspace_id, lambda owner: workspaces.summary(workspaces.get(workspace_id, owner, operation="manage")))
 
-    @tool(annotations={"title": "Manage Workspace Lifecycle", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
-          description="Manage workspaces. action='extend' (hours, capped by the maximum lifetime) or 'close' (deletes the workspace and its unpublished changes). For read-only inspection, prefer workspace_list and workspace_status, which require no write approval. Expired workspaces are removed automatically; nothing here touches GitHub.")
-    def workspace_manage(action: Literal["list", "status", "extend", "close"], workspace_id: WorkspaceId | None = None,
-                         hours: Annotated[float, Field(gt=0)] = 24.0) -> dict[str, Any]:
+    @tool(annotations={"title": "Manage Workspace Lifecycle", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+          description="Manage workspaces: action='extend' (hours), 'close' (deletes workspace; pass force=true for protected workspaces), 'label' (update label/purpose/protected), 'export_patch' (persist recoverable patch artifact), 'reconcile_preview' (check if source branch/PR advanced and preview 3-way merge conflicts), 'reconcile' (create a NEW candidate workspace on the newer source revision while preserving the original workspace untouched and invalidating stale runs). For read-only inspection, prefer workspace_list and workspace_status.")
+    def workspace_manage(action: Literal["list", "status", "extend", "close", "label", "export_patch", "reconcile_preview", "reconcile"],
+                         workspace_id: WorkspaceId | None = None,
+                         hours: Annotated[float, Field(gt=0)] = 24.0,
+                         label: str | None = None,
+                         purpose: str | None = None,
+                         protected: bool | None = None,
+                         force: bool = False) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
         if action == "list":
             try:
                 owner = caller_principal(cfg, remote)
-                return safe_payload({"workspaces": [workspaces.summary(r) for r in workspaces.list_for(owner) if cfg.is_repo_allowed(r["repo"])]})
+                items = [workspaces.summary(r) for r in workspaces.list_for(owner) if cfg.is_repo_allowed(r["repo"])]
+                return safe_payload({"workspaces": items, "count": len(items), "quota": workspaces.owner_quota(owner)})
             except GitPlusError as err:
                 return safe_payload(err.to_dict())
         if workspace_id is None:
             return safe_payload(ValidationError(f"workspace_id is required for action='{action}'.").to_dict())
-        handlers = {"status": lambda owner: workspaces.summary(workspaces.get(workspace_id, owner, operation="manage")),
-                    "extend": lambda owner: workspaces.summary(workspaces.extend(workspace_id, owner, hours)),
-                    "close": lambda owner: workspaces.close(workspace_id, owner)}
+        if action in {"reconcile_preview", "reconcile"}:
+            try:
+                owner = caller_principal(cfg, remote)
+                rec = workspaces.peek(workspace_id, owner)
+                if rec is None:
+                    raise ValidationError("Unknown workspace_id.")
+                if not cfg.is_repo_allowed(rec["repo"]):
+                    raise SecurityError("This workspace's repository is no longer permitted by RemoteGear configuration.")
+                with github_client(cfg, remote, repo=rec["repo"]) as client:
+                    return safe_payload(workspaces.reconcile_workspace(
+                        workspace_id, owner, client=client, preview=(action == "reconcile_preview"), new_label=label,
+                    ))
+            except GitPlusError as err:
+                return safe_payload(err.to_dict())
+        handlers = {
+            "status": lambda owner: workspaces.summary(workspaces.get(workspace_id, owner, operation="manage")),
+            "extend": lambda owner: workspaces.summary(workspaces.extend(workspace_id, owner, hours)),
+            "close": lambda owner: workspaces.close(workspace_id, owner, force=force),
+            "label": lambda owner: workspaces.summary(workspaces.set_metadata(
+                workspace_id, owner,
+                label=... if label is None else label,
+                purpose=... if purpose is None else purpose,
+                protected=protected,
+            )),
+            "export_patch": lambda owner: workspaces.export_patch_artifact(workspace_id, owner, artifacts=artifact_store),
+        }
         return invoke_ws(workspace_id, handlers[action])
 
     @tool(annotations={"title": "Cancel Test or Campaign Run", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
@@ -667,8 +742,10 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         return as_result(delivered, [image] if image else None, limit=70000)
 
     @tool(annotations={"title": "Plan Workspace Publication", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Prepare, without performing, the publication of a workspace's changes as ONE additive commit on its PR's head branch. Requires a workspace opened with source='pr_head' and the 'publish' operation in its scope. Binds the exact workspace version and tree, the complete patch (patch_sha256, inline when small), the expected remote head, your commit message, the validation runs recorded for that very tree and the known limitations. Changed paths must pass the same write policy as quick_fix (no CI or workflow files, dependency manifests, scripts, key material, sensitive names). Nothing is written to GitHub. Show the plan to the user; apply it only with publish_apply after their explicit approval.")
-    def publish_plan(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], commit_message: str) -> dict[str, Any]:
+          description="Prepare, without performing, the publication of a workspace's changes. For source='pr_head', plans ONE additive commit on the PR head branch. For source='branch', requires a brand-new target_branch (never overwrites existing or default branches) and optionally create_draft_pr=true with pr_title/pr_body to open a draft PR. Requires 'publish' in the workspace scope. Binds exact workspace version, tree, complete patch digest, target branch/PR metadata, validation evidence, and limitations. Nothing is written to GitHub until publish_apply succeeds with explicit approval.")
+    def publish_plan(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], commit_message: str,
+                     target_branch: str | None = None, create_draft_pr: bool = False,
+                     pr_title: str | None = None, pr_body: str | None = None) -> dict[str, Any]:
         if workspaces is None or plans is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server.").to_dict())
         try:
@@ -678,17 +755,26 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 raise ValidationError("Unknown workspace_id.")
             if not cfg.is_repo_allowed(record["repo"]):
                 raise SecurityError("This workspace's repository is no longer permitted by RemoteGear configuration.")
+            pub_pol = publication_policy(record["repo"])
             with github_client(cfg, remote, repo=record["repo"]) as client:
-                return safe_payload(plan_publication(client, record["repo"], workspace_id, expected_version, commit_message, workspaces=workspaces,
-                                                     plans=plans, jobs=service, owner=owner, max_files=cfg.quick_fix_max_files,
-                                                     max_changed_lines=cfg.quick_fix_max_changed_lines, max_patch_bytes=cfg.quick_fix_max_patch_bytes,
-                                                     path_exemptions=publication_exemptions(record["repo"])),
-                                    limit=70000)
+                return safe_payload(plan_publication(
+                    client, record["repo"], workspace_id, expected_version, commit_message, workspaces=workspaces,
+                    plans=plans, jobs=service, owner=owner,
+                    max_files=pub_pol.get("max_files", cfg.publish_max_files),
+                    max_changed_lines=pub_pol.get("max_changed_lines", cfg.publish_max_changed_lines),
+                    max_patch_bytes=pub_pol.get("max_patch_bytes", cfg.publish_max_patch_bytes),
+                    path_exemptions=publication_exemptions(record["repo"]),
+                    allowed_categories=pub_pol.get("allow_sensitive_categories", ()),
+                    target_branch=target_branch, create_draft_pr=create_draft_pr,
+                    pr_title=pr_title, pr_body=pr_body,
+                    allow_new_branch_publish=pub_pol.get("allow_new_branch_publish", True),
+                    allow_draft_pr=pub_pol.get("allow_draft_pr", True),
+                ), limit=70000)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Apply Workspace Publication", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-          description="The only tool that writes workspace changes to GitHub: appends the planned commit to the PR head branch. Needs user_authorized=true (only after the user explicitly approved this exact plan) and confirm equal to the plan's confirmation text (or cryptographic approval_token). Refuses if the workspace changed since planning, the recomputed patch differs, or the PR head moved. Same-repository branches use GitHub's atomic expected-head check; contributor forks use a leased fast-forward push with the authenticated user's attribution and GitHub-confirmed maintainer access. Never force-pushes, merges, approves or comments. A plan applies at most once: repeats return the earlier result, and after an uncertain outcome calling this again reconciles against the real remote before writing anything.")
+          description="The only tool that writes workspace changes to GitHub: appends the planned commit to a PR head branch, or creates the planned new branch, additive commit, and optional draft PR. Needs user_authorized=true (policy gate; not independent human proof) and confirm equal to the plan's confirmation text (or cryptographic approval_token). Refuses if workspace changed, patch differs, or remote moved. Persists completed steps and reconciles uncertain outcomes without duplicating branches, commits, or PRs.")
     def publish_apply(plan_id: Annotated[str, Field(pattern=r"^pp-[0-9a-f]{32}$")], confirm: str, user_authorized: bool = False,
                       approval_token: str | None = None) -> dict[str, Any]:
         if workspaces is None or plans is None:
@@ -702,10 +788,14 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             plan = plans.get(plan_id, owner)
             if not cfg.is_repo_allowed(plan["repo"]):
                 raise SecurityError("This plan's repository is no longer permitted by RemoteGear configuration.")
+            pub_pol = publication_policy(plan["repo"])
             with github_client(cfg, remote, repo=plan["repo"]) as client:
-                return safe_payload(apply_publication(client, plan["repo"], plan_id, confirm, user_authorized, approval_token=approval_token,
-                                                      workspaces=workspaces, plans=plans, jobs=service, owner=owner,
-                                                      path_exemptions=publication_exemptions(plan["repo"])), limit=70000)
+                return safe_payload(apply_publication(
+                    client, plan["repo"], plan_id, confirm, user_authorized, approval_token=approval_token,
+                    workspaces=workspaces, plans=plans, jobs=service, owner=owner,
+                    path_exemptions=publication_exemptions(plan["repo"]),
+                    allowed_categories=pub_pol.get("allow_sensitive_categories", ()),
+                ), limit=70000)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 

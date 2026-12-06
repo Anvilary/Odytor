@@ -39,6 +39,11 @@ SCHEMA = 1
 POLICY_VERSION = 1
 WS_ID = re.compile(r"ws-[0-9a-f]{32}")
 CHECKPOINT_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$")
+MAX_BATCH_OPS = 50
+MAX_HISTORY_LIMIT = 50
+MAX_BLAME_LINES = 200
+MAX_FETCH_DEPTH = 200
 ALL_OPERATIONS = ("read", "search", "edit", "diff", "execute", "artifacts", "manage", "publish")
 # "publish" is the only operation that can lead to a GitHub write, so a workspace never has it unless the creator asks for it by name.
 DEFAULT_OPERATIONS = tuple(op for op in ALL_OPERATIONS if op != "publish")
@@ -202,9 +207,28 @@ class WorkspaceService:
         return record
 
     # --- lifecycle -------------------------------------------------------------------------
+    @staticmethod
+    def _validate_label(label: Any) -> str | None:
+        if label is None or label == "":
+            return None
+        if not isinstance(label, str) or not LABEL_RE.fullmatch(label.strip()):
+            raise ValidationError("label must be 1-64 characters of letters, digits, '.', '_', ':', '/', or '-'.")
+        return label.strip()
+
+    @staticmethod
+    def _validate_purpose(purpose: Any) -> str | None:
+        if purpose is None or purpose == "":
+            return None
+        if not isinstance(purpose, str) or "\0" in purpose or len(purpose.strip()) > 160:
+            raise ValidationError("purpose must be a string of at most 160 characters.")
+        return purpose.strip()
+
     def create(self, *, owner: str, repo: str, source: dict[str, Any], populate: Callable[[WorkspaceRepo], str],
-               pr: int | None, operations: tuple[str, ...] | None = None) -> dict[str, Any]:
+               pr: int | None, operations: tuple[str, ...] | None = None,
+               label: str | None = None, purpose: str | None = None, protected: bool = False) -> dict[str, Any]:
         """Reserve space, let `populate` fetch the objects, and record the workspace atomically (state.json last)."""
+        clean_label = self._validate_label(label)
+        clean_purpose = self._validate_purpose(purpose)
         self.start()
         self.purge(force=True)
         live = self.records()
@@ -236,6 +260,7 @@ class WorkspaceService:
                       "source_tree": tree, "tree": tree, "version": 0, "checkpoints": {}, "history": [],
                       "created_at": now, "updated_at": now, "expires_at": now + self.cfg.ttl_hours * 3600,
                       "bytes": size, "files": files, "runs": [], "artifacts": [],
+                      "label": clean_label, "purpose": clean_purpose, "protected": bool(protected),
                       "limits": self.limits(), "scope": {"operations": list(scope), "policy_version": POLICY_VERSION}}
             self._save(record)
             return record
@@ -249,12 +274,31 @@ class WorkspaceService:
                 "max_file_bytes": c.max_file_bytes, "max_changed_files": c.max_changed_files, "max_checkpoints": c.max_checkpoints, "max_runs": c.max_runs,
                 "read_max_lines": READ_MAX_LINES, "read_max_bytes": READ_MAX_BYTES, "search_max_results": SEARCH_MAX_RESULTS}
 
-    def close(self, ws_id: str, owner: str) -> dict[str, Any]:
+    def close(self, ws_id: str, owner: str, *, force: bool = False) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="manage")
+        if record.get("protected") and not force:
+            raise ValidationError(
+                "This workspace is marked protected; pass force=true or clear protected first before closing.",
+                {"stage": "protected", "workspace_id": ws_id},
+            )
         with self._exclusive(ws_id):
             shutil.rmtree(self._dir(ws_id), ignore_errors=True)
         return {"workspace_id": ws_id, "closed": True, "repo": record["repo"], "final_version": record["version"],
                 "final_tree": record["tree"], "unpublished_changes": record["tree"] != record["source_tree"]}
+
+    def set_metadata(self, ws_id: str, owner: str, *, label: Any = ..., purpose: Any = ..., protected: bool | None = None) -> dict[str, Any]:
+        record = self.get(ws_id, owner, operation="manage")
+        new_label = record.get("label") if label is ... else self._validate_label(label)
+        new_purpose = record.get("purpose") if purpose is ... else self._validate_purpose(purpose)
+        with self._exclusive(ws_id):
+            record = self._load(ws_id) or record
+            record["label"] = new_label
+            record["purpose"] = new_purpose
+            if protected is not None:
+                record["protected"] = bool(protected)
+            record["updated_at"] = self.clock()
+            self._save(record)
+        return record
 
     def extend(self, ws_id: str, owner: str, hours: float) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="manage")
@@ -272,10 +316,37 @@ class WorkspaceService:
         record = self._load(ws_id) if isinstance(ws_id, str) and WS_ID.fullmatch(ws_id) else None
         return record if record and record["owner"] == owner and record["expires_at"] > self.clock() else None
 
-    def list_for(self, owner: str) -> list[dict[str, Any]]:
+    def list_for(self, owner: str, *, repo: str | None = None, label: str | None = None,
+                 purpose: str | None = None) -> list[dict[str, Any]]:
         self.start()
         self.purge()
-        return [r for r in self.records() if r["owner"] == owner and r["expires_at"] > self.clock()]
+        items = [r for r in self.records() if r["owner"] == owner and r["expires_at"] > self.clock()]
+        if repo:
+            rf = repo.strip().casefold()
+            if rf.endswith("/*"):
+                prefix = rf[:-1]
+                items = [r for r in items if r["repo"].casefold().startswith(prefix)]
+            else:
+                items = [r for r in items if r["repo"].casefold() == rf]
+        if label:
+            lf = label.strip().casefold()
+            items = [r for r in items if (r.get("label") or "").casefold() == lf]
+        if purpose:
+            pf = purpose.strip().casefold()
+            items = [r for r in items if pf in (r.get("purpose") or "").casefold()]
+        items.sort(key=lambda r: r.get("updated_at", 0.0), reverse=True)
+        return items
+
+    def owner_quota(self, owner: str) -> dict[str, Any]:
+        mine = self.list_for(owner)
+        return {
+            "open_workspaces": len(mine),
+            "max_per_owner": self.cfg.max_per_owner,
+            "remaining_slots": max(self.cfg.max_per_owner - len(mine), 0),
+            "owner_storage_bytes": sum(r.get("bytes", 0) for r in mine),
+            "max_total_bytes": self.cfg.max_total_bytes,
+            "protected_count": sum(1 for r in mine if r.get("protected")),
+        }
 
     def purge(self, *, force: bool = False) -> int:
         """Remove expired workspaces and half-created debris; cheap enough to run lazily every minute."""
@@ -337,12 +408,19 @@ class WorkspaceService:
 
     # --- reads -----------------------------------------------------------------------------
     def summary(self, record: dict[str, Any]) -> dict[str, Any]:
-        return {"workspace_id": record["workspace_id"], "repo": record["repo"], "pr": record["pr"], "source": record["source"],
-                "version": record["version"], "tree": record["tree"], "source_tree": record["source_tree"],
-                "modified": record["tree"] != record["source_tree"], "checkpoints": sorted(record["checkpoints"]),
-                "created_at": _iso(record["created_at"]), "updated_at": _iso(record["updated_at"]),
-                "expires_at": _iso(record["expires_at"]), "files": record.get("files"),
-                "storage_bytes": record.get("bytes"), "limits": record["limits"], "scope": record["scope"]}
+        now = self.clock()
+        out = {"workspace_id": record["workspace_id"], "repo": record["repo"], "pr": record["pr"], "source": record["source"],
+               "version": record["version"], "tree": record["tree"], "source_tree": record["source_tree"],
+               "modified": record["tree"] != record["source_tree"], "checkpoints": sorted(record["checkpoints"]),
+               "created_at": _iso(record["created_at"]), "updated_at": _iso(record["updated_at"]),
+               "expires_at": _iso(record["expires_at"]), "expires_in_seconds": max(int(record["expires_at"] - now), 0),
+               "files": record.get("files"), "storage_bytes": record.get("bytes"),
+               "runs_count": len(record.get("runs") or ()),
+               "label": record.get("label"), "purpose": record.get("purpose"), "protected": bool(record.get("protected", False)),
+               "limits": record["limits"], "scope": record["scope"]}
+        if record.get("reconciled_from"):
+            out["reconciled_from"] = record["reconciled_from"]
+        return out
 
     def tree(self, ws_id: str, owner: str, *, path: str = "", recursive: bool = False,
              max_entries: int = TREE_MAX_ENTRIES) -> dict[str, Any]:
@@ -803,6 +881,167 @@ class WorkspaceService:
             return repository.git("write-tree").decode().strip(), list(summary.files)
         return self.edit(ws_id, owner, expected_version=expected_version, operation="apply_patch", mutate=mutate)
 
+    def batch_edit(self, ws_id: str, owner: str, *, expected_version: int, operations: list[dict[str, Any]]) -> dict[str, Any]:
+        """Apply an ordered list of heterogeneous edits atomically under one expected_version (RG-401).
+
+        If any operation fails, nothing is committed to the workspace tree or version and exact
+        per-operation diagnostics (operation_index, operation, stage) are returned.
+        """
+        if not isinstance(operations, list) or not operations:
+            raise ValidationError("operations must be a non-empty list of edit operations.", {"stage": "batch"})
+        if len(operations) > MAX_BATCH_OPS:
+            raise ValidationError(f"At most {MAX_BATCH_OPS} operations are allowed in one atomic batch.", {"stage": "batch"})
+        allowed_ops = {"write", "replace", "delete", "rename", "patch"}
+        for idx, spec in enumerate(operations):
+            if not isinstance(spec, dict) or spec.get("op") not in allowed_ops:
+                raise ValidationError(
+                    f"Batch operation {idx}: 'op' must be one of {', '.join(sorted(allowed_ops))}.",
+                    {"stage": "batch", "operation_index": idx},
+                )
+
+        op_results: list[dict[str, Any]] = []
+
+        def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
+            current_tree = record["tree"]
+            touched_paths: list[str] = []
+
+            for idx, spec in enumerate(operations):
+                op = spec["op"]
+                try:
+                    if op == "write":
+                        path = _write_path(spec.get("path", ""))
+                        content = spec.get("content")
+                        create = bool(spec.get("create", True))
+                        allow_lossy = bool(spec.get("allow_lossy_markers", False))
+                        data = self._check_content(path, content)
+                        entry = self._entry(repository, current_tree, path)
+                        if entry is None:
+                            if not create:
+                                raise ValidationError(f"{path} does not exist and create=false.", {"stage": "path"})
+                            self._require_parents_are_directories(repository, current_tree, path)
+                            mode = "100644"
+                        else:
+                            if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
+                                raise ValidationError(f"{path} exists and is not a regular file.", {"stage": "path"})
+                            if not allow_lossy:
+                                existing_text = self._blob_text(repository, path, entry)
+                                introduced = [m for m in REDACTION_MARKERS if content.count(m) > existing_text.count(m)]
+                                if introduced:
+                                    raise ValidationError(
+                                        f"Refusing to overwrite {path} with content introducing redaction or truncation markers.",
+                                        {"stage": "source_integrity", "path": path, "introduced_markers": introduced},
+                                    )
+                            mode = entry[0]
+                        oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
+                        repository.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}")
+                        paths_here = [path]
+                    elif op == "replace":
+                        path = _write_path(spec.get("path", ""))
+                        old = spec.get("old")
+                        new = spec.get("new")
+                        expected_occ = spec.get("expected_occurrences", 1)
+                        if not isinstance(old, str) or not old or not isinstance(new, str):
+                            raise ValidationError("old must be a non-empty string and new a string.", {"stage": "content"})
+                        if type(expected_occ) is not int or expected_occ < 1:
+                            raise ValidationError("expected_occurrences must be a positive integer.", {"stage": "content"})
+                        entry = self._entry(repository, current_tree, path)
+                        if entry is None:
+                            raise ValidationError(f"No such file in the workspace: {path}", {"stage": "path"})
+                        text = self._blob_text(repository, path, entry)
+                        count = text.count(old)
+                        if count != expected_occ:
+                            where = [text.count("\n", 0, m.start()) + 1 for m in re.finditer(re.escape(old), text)][:5]
+                            raise ValidationError(
+                                f"Expected {expected_occ} occurrence(s) in {path} but found {count}.",
+                                {"stage": "match", "found": count, "expected": expected_occ, "at_lines": where},
+                            )
+                        data = self._check_content(path, text.replace(old, new))
+                        oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
+                        repository.git("update-index", "--cacheinfo", f"{entry[0]},{oid},{path}")
+                        paths_here = [path]
+                    elif op == "delete":
+                        path = _write_path(spec.get("path", ""))
+                        recursive = bool(spec.get("recursive", False))
+                        entry = self._entry(repository, current_tree, path)
+                        if entry is None:
+                            raise ValidationError(f"No such path in the workspace: {path}", {"stage": "path"})
+                        if entry[1] == "tree":
+                            if not recursive:
+                                raise ValidationError(f"{path} is a directory; set recursive=true to delete it.", {"stage": "path"})
+                            names = [n.decode("utf-8", errors="replace") for n in repository.git("ls-tree", "-r", "-z", "--name-only", current_tree, "--", path + "/").split(b"\0") if n]
+                            if len(names) > 1000:
+                                raise ValidationError("Refusing to delete more than 1000 files at once.", {"stage": "limits", "files": len(names)})
+                        else:
+                            names = [path]
+                        for name in names:
+                            repository.git("update-index", "--force-remove", "--", name)
+                        paths_here = names[:50]
+                    elif op == "rename":
+                        src_p = _write_path(spec.get("path") or spec.get("source") or "")
+                        dst_p = _write_path(spec.get("destination", ""))
+                        overwrite = bool(spec.get("overwrite", False))
+                        if src_p == dst_p:
+                            raise ValidationError("source and destination are the same path.", {"stage": "path"})
+                        entry = self._entry(repository, current_tree, src_p)
+                        if entry is None or entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
+                            raise ValidationError(f"{src_p} is not an existing regular file.", {"stage": "path"})
+                        if self._entry(repository, current_tree, dst_p) is not None and not overwrite:
+                            raise ValidationError(f"{dst_p} already exists; set overwrite=true to replace it.", {"stage": "path"})
+                        self._require_parents_are_directories(repository, current_tree, dst_p)
+                        repository.git("update-index", "--force-remove", "--", src_p)
+                        repository.git("update-index", "--add", "--cacheinfo", f"{entry[0]},{entry[2]},{dst_p}")
+                        paths_here = [src_p, dst_p]
+                    else:  # patch
+                        patch_text = spec.get("patch")
+                        if not isinstance(patch_text, str):
+                            raise ValidationError("patch must be a string.", {"stage": "apply"})
+                        summary = parse_patch(patch_text, check_path=_write_path, max_bytes=self.cfg.max_file_bytes * 2,
+                                              allow_delete=True, modes=("100644", "100755"),
+                                              max_files=self.cfg.max_changed_files, max_changed_lines=MAX_CHANGED_LINES * 5)
+                        for p in summary.files:
+                            entry = self._entry(repository, current_tree, p)
+                            if p in summary.new_files:
+                                if entry is not None:
+                                    raise ValidationError(f"The patch creates {p}, which already exists.", {"stage": "apply", "path": p})
+                                self._require_parents_are_directories(repository, current_tree, p)
+                            elif entry is None or entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
+                                raise ValidationError(f"The patch targets {p}, which is not an existing regular file.", {"stage": "apply", "path": p})
+                        data = summary.canonical.encode("utf-8")
+                        try:
+                            repository.git("apply", "--cached", "--check", "--whitespace=nowarn", "-", input=data)
+                            repository.git("apply", "--cached", "--whitespace=nowarn", "-", input=data)
+                        except GitOperationError as exc:
+                            raise ValidationError(f"The patch does not apply cleanly: {exc.message}", {"stage": "apply"}) from exc
+                        for p in summary.files:
+                            if p in summary.deleted_files:
+                                continue
+                            blob = repository.git("show", ":" + p)
+                            if len(blob) > self.cfg.max_file_bytes or b"\0" in blob:
+                                raise ValidationError(f"The result for {p} is binary or too large.", {"stage": "content"})
+                            try:
+                                blob.decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                raise ValidationError(f"The result for {p} is not UTF-8 text.", {"stage": "content"}) from exc
+                        paths_here = list(summary.files)
+                    next_tree = repository.git("write-tree").decode().strip()
+                    op_results.append({
+                        "index": idx, "op": op, "paths": paths_here, "changed": next_tree != current_tree,
+                    })
+                    current_tree = next_tree
+                    touched_paths.extend(paths_here)
+                except GitPlusError as exc:
+                    diag = {**(exc.diagnostic or {}), "batch_aborted": True, "operation_index": idx, "operation": op}
+                    if isinstance(exc, SecurityError):
+                        raise SecurityError(f"Atomic batch failed at operation {idx} ({op}): {exc.message}", diag) from exc
+                    raise ValidationError(f"Atomic batch failed at operation {idx} ({op}): {exc.message}", diag) from exc
+
+            return current_tree, list(dict.fromkeys(touched_paths))[:50]
+
+        res = self.edit(ws_id, owner, expected_version=expected_version, operation="batch", mutate=mutate)
+        res["operation_results"] = op_results
+        res["operations_applied"] = len(op_results)
+        return res
+
     def reset(self, ws_id: str, owner: str, *, expected_version: int, to: str = "source") -> dict[str, Any]:
         """Return the working tree to the source revision or a checkpoint. History is kept; the version still advances."""
         def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
@@ -854,6 +1093,372 @@ class WorkspaceService:
                 record["runs"] = (record["runs"] + [run_id])[-100:]
                 self._save(record)
 
+    # --- history (RG-402) ------------------------------------------------------------------
+    def history(
+        self,
+        ws_id: str,
+        owner: str,
+        *,
+        mode: str = "log",
+        path: str = "",
+        sha: str | None = None,
+        limit: int = 20,
+        start_line: int = 1,
+        end_line: int | None = None,
+        max_lines: int = 200,
+        fetch_depth: int | None = None,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Bounded repository history inspection (log, commit, blame) with explicit shallowness disclosure.
+
+        Never mutates workspace state: if fetch_depth is requested on a shallow workspace, fetches bounded
+        authorized history into a temporary disposable GitWorkspace.
+        """
+        record = self.get(ws_id, owner, operation="read")
+        if mode not in {"log", "commit", "blame"}:
+            raise ValidationError("mode must be one of: log, commit, blame.")
+        if path:
+            validate_path(path)
+        if sha is not None:
+            sha = validate_sha(sha, "sha")
+        if fetch_depth is not None and (type(fetch_depth) is not int or not 1 <= fetch_depth <= MAX_FETCH_DEPTH):
+            raise ValidationError(f"fetch_depth must be between 1 and {MAX_FETCH_DEPTH}.")
+
+        source = record["source"]
+        head_sha = source.get("head_sha")
+
+        def run_on(git_repo: GitWorkspace, target_ref: str) -> dict[str, Any]:
+            is_shallow = git_repo.git("rev-parse", "--is-shallow-repository").decode().strip().lower() == "true"
+            base_meta: dict[str, Any] = {
+                **self._ident(record),
+                "mode": mode,
+                "source_head_sha": head_sha,
+                "shallow": is_shallow,
+                "fetched_depth": fetch_depth,
+            }
+            if is_shallow:
+                base_meta["shallow_warning"] = (
+                    "This repository history is shallow (truncated at fetch boundary). Pass fetch_depth (up to 200) "
+                    "to retrieve deeper authorized history on demand."
+                )
+
+            if mode == "log":
+                cap = min(max(int(limit), 1), MAX_HISTORY_LIMIT)
+                fmt = "%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1e"
+                args = ["log", f"--max-count={cap + 1}", f"--format={fmt}", target_ref]
+                if path:
+                    args += ["--", path]
+                raw = git_repo.git(*args).decode("utf-8", errors="replace")
+                commits = []
+                for entry in raw.split("\x1e"):
+                    entry = entry.strip()
+                    if not entry:
+                        continue
+                    fields = entry.split("\x1f")
+                    if len(fields) != 6:
+                        continue
+                    commits.append({
+                        "sha": fields[0],
+                        "parents": fields[1].split() if fields[1] else [],
+                        "author_name": fields[2],
+                        "author_email": fields[3],
+                        "authored_at": fields[4],
+                        "subject": fields[5][:240],
+                    })
+                has_more = len(commits) > cap
+                commits = commits[:cap]
+                return {
+                    **base_meta,
+                    "path": path or None,
+                    "commits": commits,
+                    "count": len(commits),
+                    "has_more": has_more,
+                    "history_complete": (not is_shallow) and (not has_more),
+                }
+
+            if mode == "commit":
+                target = sha or target_ref
+                try:
+                    meta_raw = git_repo.git(
+                        "show", "-s", "--format=%H%x1f%T%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%s%x1f%b", target
+                    ).decode("utf-8", errors="replace")
+                except GitOperationError as exc:
+                    raise ValidationError(
+                        f"Commit {target} is not present in the currently fetched history"
+                        + (" (repository is shallow; pass fetch_depth to fetch deeper history)." if is_shallow else "."),
+                        {"stage": "history", "shallow": is_shallow},
+                    ) from exc
+                parts = meta_raw.split("\x1f", 10)
+                if len(parts) < 11:
+                    raise GitOperationError("Could not parse commit metadata.")
+                stat_raw = git_repo.git("show", "--format=", "--numstat", "-z", target).split(b"\0")
+                files_stat = []
+                for item in filter(None, stat_raw):
+                    cols = item.decode("utf-8", errors="replace").split("\t", 2)
+                    if len(cols) == 3:
+                        a, r, fname = cols
+                        files_stat.append({"path": fname, "added": None if a == "-" else int(a), "removed": None if r == "-" else int(r)})
+                patch_bytes = git_repo.git("show", "--format=", "--no-color", "--no-ext-diff", "--no-textconv", target)
+                patch_lines = patch_bytes.decode("utf-8", errors="replace").splitlines()
+                win = min(max(int(max_lines), 1), 1000)
+                return {
+                    **base_meta,
+                    "commit": {
+                        "sha": parts[0], "tree": parts[1], "parents": parts[2].split() if parts[2] else [],
+                        "author_name": parts[3], "author_email": parts[4], "authored_at": parts[5],
+                        "committer_name": parts[6], "committer_email": parts[7], "committed_at": parts[8],
+                        "subject": parts[9][:240], "body": parts[10].strip()[:4000],
+                    },
+                    "files": files_stat[:200],
+                    "files_total": len(files_stat),
+                    "patch": "\n".join(patch_lines[:win]) + ("\n" if patch_lines[:win] else ""),
+                    "patch_lines_total": len(patch_lines),
+                    "patch_truncated": len(patch_lines) > win,
+                    "history_complete": not is_shallow,
+                }
+
+            # blame
+            if not path:
+                raise ValidationError("path is required for mode='blame'.")
+            if start_line < 1 or (end_line is not None and end_line < start_line):
+                raise ValidationError("start_line must be >= 1 and end_line >= start_line.")
+            stop_line = min(end_line or (start_line + MAX_BLAME_LINES - 1), start_line + MAX_BLAME_LINES - 1)
+            try:
+                raw_blame = git_repo.git(
+                    "blame", "--porcelain", f"-L{start_line},{stop_line}", target_ref, "--", path
+                ).decode("utf-8", errors="replace")
+            except GitOperationError as exc:
+                raise ValidationError(f"git blame failed for {path}: {exc.message}", {"stage": "blame"}) from exc
+            entries = []
+            commit_meta: dict[str, dict[str, Any]] = {}
+            cur_sha = ""
+            cur_line = 0
+            for raw_ln in raw_blame.splitlines():
+                if raw_ln.startswith("\t"):
+                    meta = commit_meta.get(cur_sha, {})
+                    entries.append({
+                        "line": cur_line,
+                        "sha": cur_sha,
+                        "author": meta.get("author", ""),
+                        "author_time": meta.get("author-time"),
+                        "summary": meta.get("summary", "")[:160],
+                        "boundary": meta.get("boundary", False),
+                        "text": raw_ln[1:][:300],
+                    })
+                elif len(raw_ln) >= 40 and all(c in "0123456789abcdef" for c in raw_ln[:40]):
+                    toks = raw_ln.split()
+                    cur_sha = toks[0]
+                    cur_line = int(toks[2]) if len(toks) >= 3 and toks[2].isdigit() else (cur_line + 1)
+                    commit_meta.setdefault(cur_sha, {})
+                elif cur_sha:
+                    k, _, v = raw_ln.partition(" ")
+                    if k in {"author", "summary"}:
+                        commit_meta[cur_sha][k] = v
+                    elif k == "author-time" and v.isdigit():
+                        commit_meta[cur_sha][k] = int(v)
+                    elif k == "boundary":
+                        commit_meta[cur_sha]["boundary"] = True
+            return {
+                **base_meta,
+                "path": path,
+                "start_line": start_line,
+                "end_line": entries[-1]["line"] if entries else start_line - 1,
+                "lines": entries,
+                "history_complete": not is_shallow,
+            }
+
+        if fetch_depth is not None:
+            if client is None:
+                raise ValidationError("On-demand history fetch requires an authenticated GitHub client.")
+            head_repo = source.get("head_repo") or record["repo"]
+            head_ref = source.get("branch") or source.get("head_ref")
+            if not head_ref or not head_sha:
+                raise ValidationError("Workspace source does not identify a fetchable branch revision.")
+            with GitWorkspace(client) as temp_repo:
+                temp_repo.fetch(head_repo, head_ref, head_sha, "head", depth=fetch_depth)
+                return run_on(temp_repo, head_sha)
+
+        repository = self._repo(ws_id)
+        if not head_sha:
+            raise ValidationError("Workspace source has no commit SHA to inspect history from.")
+        return run_on(repository, head_sha)
+
+    # --- recovery & reconciliation (RG-405) ------------------------------------------------
+    def export_patch_artifact(self, ws_id: str, owner: str, *, artifacts: Any) -> dict[str, Any]:
+        """Store the workspace's complete canonical patch as a durable, recoverable artifact."""
+        if artifacts is None:
+            raise ValidationError("Artifact storage is disabled on this server (REMOTEGEAR_ARTIFACTS=off).")
+        record = self.get(ws_id, owner, operation="diff")
+        patch_bytes = self.canonical_patch(ws_id, record["source_tree"], record["tree"])
+        patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+        meta = artifacts.put(
+            owner=owner,
+            repo=record["repo"],
+            kind="patch",
+            name=f"{ws_id}-v{record['version']}.patch",
+            data=patch_bytes,
+            context={
+                "workspace_id": ws_id,
+                "workspace_version": record["version"],
+                "source_tree": record["source_tree"],
+                "tree": record["tree"],
+                "patch_sha256": patch_sha,
+            },
+        )
+        with self._exclusive(ws_id):
+            fresh = self._load(ws_id)
+            if fresh is not None:
+                fresh["artifacts"] = (fresh.get("artifacts", []) + [meta["artifact_id"]])[-50:]
+                self._save(fresh)
+        return {
+            **self._ident(record),
+            "patch_sha256": patch_sha,
+            "patch_bytes": len(patch_bytes),
+            "artifact": artifacts.public(meta),
+        }
+
+    def reconcile_workspace(
+        self,
+        ws_id: str,
+        owner: str,
+        *,
+        client: Any,
+        preview: bool = True,
+        new_label: str | None = None,
+    ) -> dict[str, Any]:
+        """Check whether the workspace's source branch/PR head advanced and preview or create a reconciled candidate.
+
+        Always preserves the original workspace untouched. When preview=False and the source advanced with a
+        conflict-free 3-way merge, creates a NEW candidate workspace at the newer revision carrying the changes
+        with fresh (empty) validation run history so stale validation evidence is invalidated.
+        """
+        from remotegear.git_workspace import pr_context
+        from remotegear.pr_conflicts import inspect_merge
+
+        record = self.get(ws_id, owner, operation="manage")
+        source = record["source"]
+        kind = source.get("kind")
+        if kind not in {"branch", "pr_head"}:
+            raise ValidationError(f"Reconciliation supports 'branch' and 'pr_head' workspaces (got {kind!r}).")
+        old_sha = source["head_sha"]
+        head_repo = source.get("head_repo") or record["repo"]
+        head_ref = source["branch"] if kind == "branch" else source["head_ref"]
+
+        if kind == "pr_head":
+            pr_data = client.get_pr(record["repo"], record["pr"])
+            live_sha = validate_sha(((pr_data.get("head") or {}).get("sha") or ""), "live PR head SHA")
+            if pr_data.get("state") != "open" or pr_data.get("merged"):
+                raise ValidationError("The pull request is no longer open.")
+        else:
+            ref_data = client.request("GET", f"repos/{head_repo}/git/ref/heads/{head_ref}").json()
+            live_sha = validate_sha(((ref_data.get("object") or {}).get("sha") or ""), "live branch tip SHA")
+
+        if live_sha == old_sha:
+            return {
+                **self._ident(record),
+                "source_advanced": False,
+                "old_source_sha": old_sha,
+                "live_source_sha": live_sha,
+                "preview_only": preview,
+                "note": "The source revision has not advanced; no reconciliation needed.",
+            }
+
+        ws_repo = self._repo(ws_id)
+        has_changes = record["tree"] != record["source_tree"]
+        patch_bytes = self.canonical_patch(ws_id, record["source_tree"], record["tree"]) if has_changes else b""
+        patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+
+        with GitWorkspace(client) as temp:
+            temp.fetch(head_repo, head_ref, live_sha, "head")
+            # Build synthetic commit on old_sha carrying the workspace's working tree
+            ws_tree_oid = record["tree"]
+            # Copy local objects from ws_repo into temp so merge-tree can perform an exact 3-way merge
+            if has_changes:
+                # Apply canonical patch onto old_sha inside temp (or fetch old_sha and recreate commit)
+                try:
+                    temp.git("cat-file", "-e", f"{old_sha}^{{commit}}")
+                except GitOperationError:
+                    temp.git("fetch", "--quiet", "--no-tags", "--", temp.url(head_repo), old_sha, network=True, credential_repo=head_repo)
+                temp.git("read-tree", f"{old_sha}^{{tree}}")
+                temp.git("apply", "--cached", "--whitespace=nowarn", "-", input=patch_bytes)
+                rebuilt_tree = temp.git("write-tree").decode().strip()
+                work_commit = temp.git("commit-tree", rebuilt_tree, "-p", old_sha, "-m", "workspace snapshot").decode().strip()
+                merge = inspect_merge(temp, live_sha, work_commit, max_paths=50)
+                conflicting = bool(merge["conflicting"])
+                merged_tree = None if conflicting else merge["merge_tree_sha"]
+                conflicts = merge["conflicts"] if conflicting else []
+                total_conflicts = merge["total_conflicting_paths"] if conflicting else 0
+            else:
+                conflicting = False
+                merged_tree = temp.git("rev-parse", f"{live_sha}^{{tree}}").decode().strip()
+                conflicts = []
+                total_conflicts = 0
+
+            result: dict[str, Any] = {
+                **self._ident(record),
+                "source_advanced": True,
+                "old_source_sha": old_sha,
+                "live_source_sha": live_sha,
+                "has_local_changes": has_changes,
+                "original_patch_sha256": patch_sha,
+                "conflicting": conflicting,
+                "total_conflicting_paths": total_conflicts,
+                "conflicts": conflicts,
+                "preview_only": preview,
+                "original_workspace_preserved": True,
+                "stale_validation_invalidated": True,
+            }
+            if preview or conflicting:
+                if conflicting:
+                    result["note"] = "Reconciliation conflicts with the advancing source revision; original workspace is untouched."
+                return result
+
+            # Compute canonical patch from live_sha^{tree} to merged_tree so we can populate a clean candidate workspace
+            reconciled_patch = temp.git(
+                "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index",
+                "--src-prefix=a/", "--dst-prefix=b/", "-U3", f"{live_sha}^{{tree}}", merged_tree,
+            )
+
+        new_source = {**source, "head_sha": live_sha}
+        if kind == "pr_head":
+            new_source["head_tree"] = ""
+
+        def populate_candidate(cand_repo: WorkspaceRepo) -> str:
+            cand_repo.client = client
+            cand_repo.fetch(head_repo, head_ref, live_sha, "head", depth=1)
+            base_tree = cand_repo.git("rev-parse", f"{live_sha}^{{tree}}").decode().strip()
+            if kind == "pr_head":
+                new_source["head_tree"] = base_tree
+            return base_tree
+
+        cand_label = new_label or (f"{record['label']}-reconciled"[:64] if record.get("label") else None)
+        cand = self.create(
+            owner=owner,
+            repo=record["repo"],
+            source=new_source,
+            populate=populate_candidate,
+            pr=record["pr"],
+            operations=tuple(record["scope"]["operations"]),
+            label=cand_label,
+            purpose=record.get("purpose"),
+            protected=False,
+        )
+        if reconciled_patch:
+            self.apply_patch(cand["workspace_id"], owner, expected_version=0, patch=reconciled_patch.decode("utf-8"))
+        with self._exclusive(cand["workspace_id"]):
+            cand_rec = self._load(cand["workspace_id"]) or cand
+            cand_rec["reconciled_from"] = {
+                "workspace_id": ws_id,
+                "version": record["version"],
+                "tree": record["tree"],
+                "old_source_sha": old_sha,
+            }
+            cand_rec["runs"] = []  # explicitly invalidate stale validation evidence
+            self._save(cand_rec)
+            cand = cand_rec
+        result["candidate_workspace"] = self.summary(cand)
+        return result
+
 
 # --- creation from GitHub ------------------------------------------------------------------------------------
 
@@ -863,7 +1468,8 @@ SOURCES = ("pr_head", "prospective_merge", "branch")
 def open_workspace(client: Any, repo: str, *, service: WorkspaceService, owner: str, source: str = "pr_head",
                    number: int | None = None, expected_head: str | None = None, expected_base: str | None = None,
                    branch: str | None = None, expected_sha: str | None = None,
-                   operations: list[str] | None = None) -> dict[str, Any]:
+                   operations: list[str] | None = None,
+                   label: str | None = None, purpose: str | None = None, protected: bool = False) -> dict[str, Any]:
     """Create a workspace at an exact revision. Every revision is verified against what was actually fetched."""
     from remotegear.errors import RevisionMismatchError
     from remotegear.git_workspace import pr_context, validate_ref, verify_context
@@ -923,5 +1529,6 @@ def open_workspace(client: Any, repo: str, *, service: WorkspaceService, owner: 
         return tree
 
     record = service.create(owner=owner, repo=repo, source=descriptor, populate=populate, pr=number,
-                            operations=tuple(operations) if operations else None)
+                            operations=tuple(operations) if operations else None,
+                            label=label, purpose=purpose, protected=protected)
     return service.summary(record)

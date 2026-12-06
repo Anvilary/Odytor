@@ -100,8 +100,20 @@ class PatchSummary:
     patch_bytes: int
 
 
-def _validate_path(path_str: str, repo: str | None = None, *, path_exemptions: tuple[str, ...] | None = None) -> str:
-    """Enforce security policies on a file path in a patch."""
+def _validate_path(
+    path_str: str,
+    repo: str | None = None,
+    *,
+    path_exemptions: tuple[str, ...] | None = None,
+    allowed_categories: tuple[str, ...] = (),
+) -> str:
+    """Enforce security policies on a file path in a patch.
+
+    `allowed_categories` is an explicit maintainer-policy opt-in for workspace publication
+    (never enabled by default). Traversal, .git metadata, keys/certs, and .env files are
+    always forbidden regardless of policy.
+    """
+    allowed = set(allowed_categories or ())
     if not path_str or not path_str.strip():
         raise ValidationError("File path cannot be empty.")
     if "\0" in path_str or "\\" in path_str:
@@ -122,25 +134,33 @@ def _validate_path(path_str: str, repo: str | None = None, *, path_exemptions: t
         raise ValidationError(f"Path '{path_str}' has empty components.")
     if any(p in (".", "..") for p in parts):
         raise SecurityError(f"Directory traversal is forbidden: '{path_str}'.")
+    deploy_dirs = {"deploy", "deployment", "deployments", "k8s", "kubernetes", "terraform", "ansible", "helm", "helm-charts"}
+    script_dirs = {"bin", "scripts", "script"}
     for p in parts:
         if p.split(".")[0].upper() in _WINDOWS_DEVICE_NAMES:
             raise SecurityError(f"Windows reserved device name in path: '{path_str}'.")
         if p.lower() == ".github":
-            raise SecurityError(f"github config paths are forbidden: '{path_str}'.")
+            if "ci_workflows" not in allowed:
+                raise SecurityError(f"github config paths are forbidden: '{path_str}'.")
+            continue
         if p.lower().startswith(".git"):
             raise SecurityError(f"git metadata paths are forbidden: '{path_str}'.")
-        if p == ".github":
-            raise SecurityError(f"GitHub config paths are forbidden: '{path_str}'.")
         if p.lower() in _PROHIBITED_DIRS:
+            if p.lower() in deploy_dirs and "deployment_scripts" in allowed:
+                continue
+            if p.lower() in script_dirs and ("deployment_scripts" in allowed or "executable_files" in allowed):
+                continue
             raise SecurityError(f"Restricted directory '{p}' in path: '{path_str}'.")
 
     filename = parts[-1].lower()
     _, ext = os.path.splitext(filename)
 
     if filename == "dockerfile" or filename.startswith("dockerfile.") or filename.endswith(".dockerfile"):
-        raise SecurityError(f"Container definitions are not permitted: '{path_str}'.")
+        if "build_config" not in allowed and "deployment_scripts" not in allowed:
+            raise SecurityError(f"Container definitions are not permitted: '{path_str}'.")
     if re.match(r"^(docker-)?compose.*\.ya?ml$", filename):
-        raise SecurityError(f"Docker Compose definitions are not permitted: '{path_str}'.")
+        if "deployment_scripts" not in allowed:
+            raise SecurityError(f"Docker Compose definitions are not permitted: '{path_str}'.")
 
     repo_exemptions = path_exemptions if path_exemptions is not None else _REPO_PATH_KEYWORD_EXEMPTIONS.get((repo or "").casefold(), ())
     if path_str not in repo_exemptions:
@@ -151,8 +171,10 @@ def _validate_path(path_str: str, repo: str | None = None, *, path_exemptions: t
 
     if ext in _KEY_AND_CERT_EXTENSIONS:
         raise SecurityError(f"Cryptographic key/cert files are not permitted: '{path_str}'.")
+    script_exts = {".sh", ".bash", ".zsh", ".fish", ".bat", ".cmd", ".ps1", ".psm1"}
     if ext in _SCRIPT_AND_BINARY_EXTENSIONS:
-        raise SecurityError(f"Executable script/binary files are not permitted: '{path_str}'.")
+        if not (ext in script_exts and ("executable_files" in allowed or "deployment_scripts" in allowed)):
+            raise SecurityError(f"Executable script/binary files are not permitted: '{path_str}'.")
     if any(filename.startswith(prefix) for prefix in ("id_rsa", "id_ecdsa", "id_ed25519", "id_dsa", ".env")):
         raise SecurityError(f"Sensitive identity/environment files are not permitted: '{path_str}'.")
     if filename in _SENSITIVE_EXACT_FILES:
@@ -163,7 +185,9 @@ def _validate_path(path_str: str, repo: str | None = None, *, path_exemptions: t
         or filename.startswith("build.gradle")
         or filename.startswith("settings.gradle")
     ):
-        raise SecurityError(f"Dependency manifests and lockfiles are not permitted: '{path_str}'.")
+        is_build_manifest = filename in {"pyproject.toml", "setup.py", "setup.cfg", "cargo.toml", "package.json", "pom.xml"} or filename.startswith(("build.gradle", "settings.gradle"))
+        if not ("dependency_manifests" in allowed or (is_build_manifest and "build_config" in allowed)):
+            raise SecurityError(f"Dependency manifests and lockfiles are not permitted: '{path_str}'.")
 
     return path_str
 
