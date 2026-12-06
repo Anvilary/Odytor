@@ -658,10 +658,11 @@ def validate_node_deps_spec(
 
         _walk_lock(lock_obj)
     else:
+        bad_pnpm_re = re.compile(r"(?<![A-Za-z0-9_-])(?:file:|link:|portal:|git\+|ssh://|git://|http://)", re.I)
         for line in lock_text.splitlines():
             stripped = line.strip()
             low = stripped.lower()
-            if any(token in low for token in ("file:", "link:", "portal:", "git+", "ssh://", "git://", "http://")):
+            if bad_pnpm_re.search(stripped):
                 raise ProfileError(f"Forbidden dependency source in pnpm-lock.yaml: '{stripped[:100]}'.")
             if "tarball:" in low or "directory:" in low:
                 if ".." in stripped:

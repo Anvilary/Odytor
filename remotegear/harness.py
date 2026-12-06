@@ -624,10 +624,15 @@ def _prep_node(spec):
     lock_name = spec.get("lockfile_name") or ("pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json")
     shutil.copyfile(os.path.join(INPUT, "package.json"), os.path.join(work, "package.json"))
     shutil.copyfile(os.path.join(INPUT, lock_name), os.path.join(work, lock_name))
+    user_rc = "/tmp/npm-empty-user.rc"
+    global_rc = "/tmp/npm-empty-global.rc"
+    for rc_path in (user_rc, global_rc):
+        with open(rc_path, "w", encoding="utf-8"):
+            pass
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "LANG"}}
     env.update(
         HOME="/tmp/home", TMPDIR="/tmp", CI="1", npm_config_cache="/tmp/npm-cache",
-        npm_config_userconfig="/dev/null", npm_config_globalconfig="/dev/null",
+        npm_config_userconfig=user_rc, npm_config_globalconfig=global_rc,
         npm_config_update_notifier="false", npm_config_fund="false", npm_config_audit="false",
     )
     if spec.get("registry_url"):
