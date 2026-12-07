@@ -79,8 +79,8 @@ Recommended SSH command (no secrets on the command line: the key is a file, the 
 runner command names, nothing is forwarded, a half-open connection is dropped within about 45 s):
 
 ```json
-["ssh","-T","-i","/etc/odytor/runner_key","-o","IdentitiesOnly=yes","-o","BatchMode=yes",
- "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/etc/odytor/runner_known_hosts",
+["ssh","-T","-i","/etc/remotegear/runner/runner_key","-o","IdentitiesOnly=yes","-o","BatchMode=yes",
+ "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/etc/remotegear/runner/known_hosts",
  "-o","ConnectTimeout=10","-o","ServerAliveInterval=15","-o","ServerAliveCountMax=3",
  "-o","ClearAllForwardings=yes","-o","ForwardAgent=no","gp-runner@runner-host"]
 ```
@@ -169,7 +169,7 @@ whole host on Debian 13 and is idempotent; it was developed against and re-run o
 ```text
 sudo env GP_RUNNER_IMAGE=docker.io/library/python@sha256:<digest> \
          GP_AUTHORIZED_KEY_FILE=/root/git-plus-runner.pub \
-         GP_WHEEL=/root/odytor-0.1.0-py3-none-any.whl \
+         GP_WHEEL=/root/remotegear-0.1.0-py3-none-any.whl \
          GP_ALLOW_FROM=<address of the RemoteGear host> \
          bash deploy/runner/provision.sh
 ```

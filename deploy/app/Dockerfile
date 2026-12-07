@@ -42,6 +42,7 @@ ARG REMOTEGEAR_BUILD_TIME=""
 ARG ODYTOR_BUILD_TIME=""
 
 LABEL org.opencontainers.image.revision="${REMOTEGEAR_BUILD_REVISION:-${ODYTOR_BUILD_REVISION}}" \
+      org.opencontainers.image.source="https://github.com/Anvilary/RemoteGear" \
       org.opencontainers.image.title="RemoteGear control plane"
 
 ENV PYTHONUNBUFFERED=1 \

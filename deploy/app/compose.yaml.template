@@ -1,9 +1,10 @@
-name: git-plus   # legacy Compose project name: renaming it would create new, empty volumes and networks
+# For new installs. Existing deployments should retain their configured resource names.
+name: remotegear
 
 services:
-  git-plus:
+  remotegear:
     image: remotegear:@COMMIT@
-    container_name: git-plus            # legacy name: the Nginx upstream and the tunnel address the app by it
+    container_name: remotegear
     restart: unless-stopped
     user: "10001:10001"
     group_add: ["1000"]            # read access to the 0640 runner key owned by the host account
@@ -14,15 +15,15 @@ services:
         ["ssh","-F","/dev/null","-T","-i","/etc/remotegear/runner/runner_key","-o","IdentitiesOnly=yes","-o","BatchMode=yes",
         "-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile=/etc/remotegear/runner/known_hosts","-o","ConnectTimeout=10",
         "-o","ServerAliveInterval=15","-o","ServerAliveCountMax=3","-o","ClearAllForwardings=yes","-o","ForwardAgent=no",
-        "-p","2222","gp-runner@git-plus-runner-vm"]
+        "-p","2222","gp-runner@remotegear-runner-vm"]
       REMOTEGEAR_TEST_POLICIES: /etc/remotegear/policies/policy.toml
       REMOTEGEAR_TEST_DATA_DIR: /home/git-plus/test-data
     networks:
       - edge
       - runner
     volumes:
-      - git_plus_data:/home/git-plus/data
-      - git_plus_test_data:/home/git-plus/test-data
+      - remotegear_data:/home/git-plus/data
+      - remotegear_test_data:/home/git-plus/test-data
       - ./runner-ssh:/etc/remotegear/runner:ro
       - ./policies:/etc/remotegear/policies:ro
     tmpfs:
@@ -38,9 +39,9 @@ services:
       retries: 3
       start_period: 15s
 
-  git-plus-tunnel:
+  remotegear-tunnel:
     image: cloudflare/cloudflared:latest
-    container_name: git-plus-tunnel
+    container_name: remotegear-tunnel
     user: "0:0"
     restart: unless-stopped
     command: tunnel --config /etc/cloudflared/config.yml run
@@ -50,10 +51,10 @@ services:
       - edge
 
 volumes:
-  git_plus_data:
-    name: git_plus_data
-  git_plus_test_data:
-    name: git_plus_test_data
+  remotegear_data:
+    name: remotegear_data
+  remotegear_test_data:
+    name: remotegear_test_data
 
 networks:
   edge:

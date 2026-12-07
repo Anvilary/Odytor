@@ -42,12 +42,24 @@ In local `stdio` mode, startup prints a reminder to `stderr` whenever legacy `OD
 
 ## 4. Step-by-Step Upgrade Procedure
 
+For an existing checkout, update its Git remote before fetching:
+
+```bash
+git remote set-url origin https://github.com/Anvilary/RemoteGear.git
+git fetch origin
+```
+
+In the deployed policy, use `Anvilary/RemoteGear` for the self-validation repository and its task and publication tables.
+Keep the existing requirements pins, caller allowlist and PAT scope. If an exact allowlist or PAT scope names the former
+repository, update that exact entry to the canonical slug.
+
 ### Local Stdio Installations
 
-1. Install RemoteGear into your virtual environment:
+1. Install RemoteGear into your virtual environment from the canonical checkout:
    ```bash
-   pip install --upgrade remotegear
-   remotegear --version
+   git switch feat/remotegear-v0.1.0
+   .venv/bin/pip install --upgrade .
+   .venv/bin/remotegear --version
    ```
 2. Install the new local launcher from [deploy/local/anvi-remotegear-mcp](../deploy/local/anvi-remotegear-mcp):
    ```bash

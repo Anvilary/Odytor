@@ -29,7 +29,7 @@ def test_parse_allowed_repositories_semantics():
     # Allowed per requirement table
     assert cfg.is_repo_allowed("maintainer/smoke-test")
     assert cfg.is_repo_allowed("maintainer/webserv")
-    assert cfg.is_repo_allowed("Anvilary/Odytor")
+    assert cfg.is_repo_allowed("Anvilary/RemoteGear")
     assert cfg.is_repo_allowed("Anvilary/RoadForge")
     assert cfg.is_repo_allowed("maintainer/new-future-repository")
 
@@ -47,10 +47,10 @@ def test_case_insensitivity():
         auth_token=None,
         default_max_diff_lines=500,
         default_max_diff_bytes=1048576,
-        allowed_repositories=("maintainer/*", "Anvilary/Odytor"),
+        allowed_repositories=("maintainer/*", "Anvilary/RemoteGear"),
     )
     assert cfg.is_repo_allowed("MAINTAINER/Smoke-Test")
-    assert cfg.is_repo_allowed("anvilary/odytor")
+    assert cfg.is_repo_allowed("anvilary/remotegear")
     assert not cfg.is_repo_allowed("MAINTAINER-EVIL/Repo")
 
 
@@ -127,7 +127,7 @@ def test_pat_routing_with_owner_wildcard():
         allowed_github_users=("maintainer",),
         oauth_client_id="oauth-client",
         oauth_client_secret="oauth-secret",
-        public_base_url="https://odytor.example.com",
+        public_base_url="https://remotegear.example.com",
         oauth_signing_key="x" * 32,
         server_pat="ghp_pat_secret",
         server_pat_login="maintainer",
@@ -154,11 +154,11 @@ def test_pat_routing_with_owner_wildcard():
         with github_client(settings, remote=True, repo="maintainer/smoke-test"):
             pass
         # anvilary repo matches anvilary/* -> PAT also serves it because pat.repository is None (allowlist-wide)
-        with github_client(settings, remote=True, repo="Anvilary/Odytor"):
+        with github_client(settings, remote=True, repo="Anvilary/RemoteGear"):
             pass
 
     assert len(created) == 2
     assert created[0]["token"] == "ghp_pat_secret"
     assert created[0]["restricted_repo"] == "maintainer/smoke-test"
     assert created[1]["token"] == "ghp_pat_secret"
-    assert created[1]["restricted_repo"] == "anvilary/odytor"
+    assert created[1]["restricted_repo"] == "anvilary/remotegear"

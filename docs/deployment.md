@@ -19,7 +19,7 @@ Local stdio mode is the simplest way to run RemoteGear alongside desktop coding 
 
 1. **Clone and install:**
    ```bash
-   git clone https://github.com/Anvilary/RemoteGear.git
+   git clone --branch feat/remotegear-v0.1.0 https://github.com/Anvilary/RemoteGear.git
    cd RemoteGear
    python3 -m venv .venv
    .venv/bin/pip install -e '.[dev]'
@@ -83,12 +83,12 @@ Hosted deployment exposes the Model Context Protocol over HTTP using the Streama
 
 1. Register or update your GitHub OAuth App:
    - **Application Name:** RemoteGear MCP Server
-   - **Homepage URL:** `https://odytor.example.com`
-   - **Authorization callback URL:** `https://odytor.example.com/auth/callback`
+   - **Homepage URL:** `https://remotegear.example.com`
+   - **Authorization callback URL:** `https://remotegear.example.com/auth/callback`
 
 2. Configure environment variables in `.env`:
    ```dotenv
-   REMOTEGEAR_PUBLIC_URL=https://odytor.example.com
+   REMOTEGEAR_PUBLIC_URL=https://remotegear.example.com
    REMOTEGEAR_GITHUB_CLIENT_ID=your_github_client_id
    REMOTEGEAR_GITHUB_CLIENT_SECRET=your_github_client_secret
    REMOTEGEAR_OAUTH_SIGNING_KEY=generate_random_secret_at_least_32_bytes
@@ -108,7 +108,7 @@ Hosted deployment exposes the Model Context Protocol over HTTP using the Streama
 
 5. In ChatGPT:
    - Go to Settings -> Connected apps or Custom MCP servers.
-   - Enter `https://odytor.example.com/mcp`.
+   - Enter `https://remotegear.example.com/mcp`.
    - Select OAuth authentication and complete consent.
 
 ---
@@ -228,8 +228,10 @@ Use `browser_run(workspace_id, expected_version, steps)` for scripted Chromium i
    cpu, memory and pids cgroup limits delegated.
 2. Update the runner wheel on the VM so it understands the probe frame and the new profiles (an older runner keeps
    serving pytest and is reported `probe_unsupported`).
-3. Rebuild the RemoteGear app image with `--build-arg`/`ENV REMOTEGEAR_BUILD_REVISION=<commit>` (the Dockerfile does not stamp
-   it yet) and mount a persistent volume for `REMOTEGEAR_WORKSPACE_DIR` and `REMOTEGEAR_ARTIFACT_DIR`.
+3. Build from the exact commit fetched from `Anvilary/RemoteGear` and pass `--build-arg REMOTEGEAR_BUILD_REVISION=<commit>`.
+   The Dockerfile records the source URL and revision. Mount a persistent volume for `REMOTEGEAR_WORKSPACE_DIR` and
+   `REMOTEGEAR_ARTIFACT_DIR`. The Compose template uses the RemoteGear service and volume names for new installs.
+   When upgrading, keep the installed Compose file's service, network and volume names and the existing public URL.
 4. Add the browser and node tables to the production policy for repositories that should use them; add `publish` only
    where authoritative writes from workspaces are intended.
 5. After starting, call `remotegear_capabilities(probe_runner=true)` and confirm the revision, runner `ok` state and profile
