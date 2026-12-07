@@ -9,6 +9,7 @@ account named vmadmin) and `known_hosts` (the pinned host key). Optional: ODYTOR
 import io
 import json
 import os
+import shlex
 import signal
 import socket
 import subprocess
@@ -51,7 +52,7 @@ def vm(script, timeout=60):
 
 def as_runner(script):
     return vm('cd /; u=$(id -u gp-runner); sudo -u gp-runner env XDG_RUNTIME_DIR=/run/user/$u '
-              'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus HOME=/home/gp-runner sh -c ' + json.dumps(script))
+              'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus HOME=/home/gp-runner sh -c ' + shlex.quote(script))
 
 
 def runner_root():
