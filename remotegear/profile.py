@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import socket
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -566,23 +567,116 @@ _FORBIDDEN_NODE_SCHEMES = (
     "http://", "github:", "gitlab:", "bitbucket:", "exec:", "patch:",
 )
 _NODE_URL_RE = re.compile(r"(?:https?|git\+https?|git\+ssh|ssh|git)://[^\s'\"<>)\]}]+", re.I)
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_FORBIDDEN_HOSTS = frozenset({
+    "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+    "metadata", "metadata.google.internal", "metadata.azure.internal",
+    "instance-data", "wpad", "isatap",
+})
+_FORBIDDEN_HOST_SUFFIXES = (
+    ".local", ".internal", ".localhost", ".localdomain",
+    ".arpa", ".lan", ".home", ".corp", ".intranet",
+)
+_FORBIDDEN_IPV4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv4Network("198.51.100.0/24"),
+    ipaddress.IPv4Network("203.0.113.0/24"),
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+_FORBIDDEN_IPV6_NETS = (
+    ipaddress.IPv6Network("::/128"),
+    ipaddress.IPv6Network("::1/128"),
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0/96"),
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+    ipaddress.IPv6Network("100::/64"),
+    ipaddress.IPv6Network("2001::/32"),
+    ipaddress.IPv6Network("2001:2::/48"),
+    ipaddress.IPv6Network("2001:db8::/32"),
+    ipaddress.IPv6Network("2002::/16"),
+    ipaddress.IPv6Network("fc00::/7"),
+    ipaddress.IPv6Network("fe80::/10"),
+    ipaddress.IPv6Network("fec0::/10"),
+    ipaddress.IPv6Network("ff00::/8"),
+)
+
+
+def is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True for any non-global, loopback, private, link-local, CGNAT, mapped, or NAT64 address."""
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        return True
+    if not ip.is_global:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _FORBIDDEN_IPV4_NETS)
+    if ip.is_site_local:
+        return True
+    if any(ip in net for net in _FORBIDDEN_IPV6_NETS):
+        return True
+    if ip.ipv4_mapped is not None and is_forbidden_ip(ip.ipv4_mapped):
+        return True
+    if ip.sixtofour is not None and is_forbidden_ip(ip.sixtofour):
+        return True
+    if ip.teredo is not None and (is_forbidden_ip(ip.teredo[0]) or is_forbidden_ip(ip.teredo[1])):
+        return True
+    return False
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse canonical IPv4/IPv6 or alternative numeric IPv4 representations (hex, octal, integer, shorthand)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except OSError:
+        return None
 
 
 def _validate_https_host(url: str, *, allowed_hosts: set[str] | None = None, label: str = "URL") -> str:
+    if not isinstance(url, str) or not url or "\\" in url or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in url):
+        raise ProfileError(f"{label} must be a valid https:// URL without whitespace, backslashes, or control characters.")
     parsed = urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ProfileError(f"{label} must use https:// with a valid hostname: {url[:120]}")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ProfileError(f"{label} must not embed credentials: {url[:120]}")
-    host = parsed.hostname.lower().rstrip(".")
-    if host in {"localhost", "metadata.google.internal"} or host.endswith((".local", ".internal", ".localhost")):
-        raise ProfileError(f"{label} targets a forbidden local/internal host '{host}'.")
     try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        port = parsed.port
+    except ValueError as exc:
+        raise ProfileError(f"{label} specifies an invalid port: {url[:120]}") from exc
+    if port not in (None, 443):
+        raise ProfileError(f"{label} must use standard HTTPS port 443: {url[:120]}")
+    host = parsed.hostname.lower().rstrip(".")
+    if not host or "%" in host:
+        raise ProfileError(f"{label} must specify a valid hostname: {url[:120]}")
+    ip = _parse_ip_literal(host)
+    if ip is not None:
+        if is_forbidden_ip(ip):
             raise ProfileError(f"{label} targets a forbidden IP address '{host}'.")
-    except ValueError:
-        pass
+        raise ProfileError(f"{label} must use a trusted DNS hostname rather than an IP address '{host}'.")
+    if host in _FORBIDDEN_HOSTS or host.endswith(_FORBIDDEN_HOST_SUFFIXES):
+        raise ProfileError(f"{label} targets a forbidden local/internal host '{host}'.")
+    labels = host.split(".")
+    if (
+        len(host) > 253
+        or len(labels) < 2
+        or any(_DNS_LABEL_RE.fullmatch(part) is None for part in labels)
+        or not any(ch.isalpha() for ch in labels[-1])
+    ):
+        raise ProfileError(f"{label} host '{host}' is not a valid qualified DNS hostname.")
     if allowed_hosts is not None and host not in allowed_hosts:
         raise ProfileError(f"{label} host '{host}' is not permitted by the trusted registry policy ({', '.join(sorted(allowed_hosts))}).")
     return host
