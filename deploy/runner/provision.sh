@@ -98,14 +98,28 @@ systemctl enable --now ssh >/dev/null 2>&1 || true
 systemctl reload ssh
 
 echo "== network policy"
-GP_DNS="${GP_DNS:-$(awk '/^nameserver/ {print $2}' /etc/resolv.conf | grep -E '^[0-9.]+$' | tr '\n' ' ')}"
-dns_set="127.0.0.0/8"
-for ns in $GP_DNS; do dns_set="$dns_set, $ns"; done
+GP_DNS="${GP_DNS:-$(awk '/^nameserver/ {print $2}' /etc/resolv.conf | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u | tr '\n' ' ')}"
+[ -n "${GP_DNS// /}" ] || GP_DNS="127.0.0.53"
+dns_set=""
+for ns in $GP_DNS; do
+  [[ "$ns" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "invalid GP_DNS address: $ns" >&2; exit 1; }
+  dns_set="${dns_set:+$dns_set, }$ns"
+done
+GP_DNS6="${GP_DNS6:-$(awk '/^nameserver/ {print $2}' /etc/resolv.conf | grep -E '^[0-9a-fA-F:]+$' | grep ':' | sort -u | tr '\n' ' ')}"
+dns6_rules=""
+if [ -n "${GP_DNS6// /}" ]; then
+  dns6_set=""
+  for ns6 in $GP_DNS6; do
+    [[ "$ns6" =~ ^[0-9a-fA-F:]+$ ]] || { echo "invalid GP_DNS6 address: $ns6" >&2; exit 1; }
+    dns6_set="${dns6_set:+$dns6_set, }$ns6"
+  done
+  dns6_rules=$(printf '    meta skuid %s ip6 daddr { %s } udp dport 53 accept\n    meta skuid %s ip6 daddr { %s } tcp dport 53 accept' "$GP_UID" "$dns6_set" "$GP_UID" "$dns6_set")
+fi
 ssh_rule='tcp dport 22 accept'
 [ -z "$GP_ALLOW_FROM" ] || ssh_rule="ip saddr $GP_ALLOW_FROM tcp dport 22 accept"
 cat > /etc/git-plus-runner/nftables.conf <<NFT
 # Ingress: SSH only from the RemoteGear host. Egress of the runner account (dependency preparation only):
-# the package index and DNS, never private, link-local or carrier-grade NAT networks.
+# DNS port 53 to configured resolvers only; never non-DNS loopback, private, link-local, CGNAT, IPv4-mapped IPv6, or NAT64.
 table inet git_plus_runner
 delete table inet git_plus_runner
 table inet git_plus_runner {
@@ -119,9 +133,11 @@ table inet git_plus_runner {
   }
   chain output {
     type filter hook output priority 0; policy accept;
-    meta skuid $GP_UID ip daddr { $dns_set } accept
-    meta skuid $GP_UID ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 127.0.0.0/8 } drop
-    meta skuid $GP_UID ip6 daddr { fc00::/7, fe80::/10, ::1 } drop
+    meta skuid $GP_UID ip daddr { $dns_set } udp dport 53 accept
+    meta skuid $GP_UID ip daddr { $dns_set } tcp dport 53 accept
+${dns6_rules:+$dns6_rules
+}    meta skuid $GP_UID ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } drop
+    meta skuid $GP_UID ip6 daddr { ::/128, ::1/128, ::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32, 2001:2::/48, 2001:db8::/32, 2002::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8 } drop
   }
 }
 NFT

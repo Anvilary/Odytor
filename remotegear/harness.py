@@ -6,13 +6,16 @@ the code under test can influence, and is validated by the host before use.
 """
 import base64
 import collections
+import contextlib
 import glob
 import json
 import os
 import platform
 import re
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -563,6 +566,78 @@ def _run_node(spec):
     return report
 
 
+@contextlib.contextmanager
+def _egress_proxy_relay(sock_path="/proxy/egress.sock"):
+    """Bridge local 127.0.0.1 HTTP CONNECT proxy calls to the host-side Unix socket allowlist proxy."""
+    if not os.path.exists(sock_path):
+        yield None
+        return
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    srv.settimeout(0.5)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+    workers = []
+    lock = threading.Lock()
+
+    def _pipe(tcp_sock):
+        unix_sock = None
+        try:
+            unix_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            unix_sock.settimeout(15)
+            unix_sock.connect(sock_path)
+            unix_sock.settimeout(None)
+            tcp_sock.settimeout(None)
+            sockets = [tcp_sock, unix_sock]
+            while not stop.is_set():
+                r, _, x = select.select(sockets, [], sockets, 0.5)
+                if x:
+                    break
+                for src in r:
+                    dst = unix_sock if src is tcp_sock else tcp_sock
+                    data = src.recv(65536)
+                    if not data:
+                        return
+                    dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                tcp_sock.close()
+            if unix_sock is not None:
+                with contextlib.suppress(OSError):
+                    unix_sock.close()
+
+    def _accept():
+        while not stop.is_set():
+            try:
+                client, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=_pipe, args=(client,), daemon=True)
+            with lock:
+                workers[:] = [w for w in workers if w.is_alive()]
+                workers.append(t)
+            t.start()
+
+    accept_t = threading.Thread(target=_accept, daemon=True)
+    accept_t.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        stop.set()
+        with contextlib.suppress(OSError):
+            srv.close()
+        accept_t.join(timeout=2)
+        with lock:
+            cur = list(workers)
+        for t in cur:
+            t.join(timeout=2)
+
+
 def _prep(spec):
     report = {"harness": 1, "kind": "prep", "python": platform.python_version(), "machine": platform.machine()}
     os.makedirs("/tmp/home", exist_ok=True)
@@ -572,8 +647,11 @@ def _prep(spec):
                "-r", os.path.join(INPUT, "requirements.txt")]
     output = b""
     try:
-        result = subprocess.run(install, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=spec["timeout"])
+        with _egress_proxy_relay() as proxy_url:
+            if proxy_url:
+                env.update(HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url, http_proxy=proxy_url, https_proxy=proxy_url, NO_PROXY="", no_proxy="")
+            result = subprocess.run(install, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=spec["timeout"])
         output, code = result.stdout, result.returncode
         if code == 0:
             check = subprocess.run([sys.executable, "-m", "pytest", "--version"],
@@ -648,8 +726,15 @@ def _prep_node(spec):
             argv.append("--ignore-scripts")
     output = b""
     try:
-        result = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=spec["timeout"])
+        with _egress_proxy_relay() as proxy_url:
+            if proxy_url:
+                env.update(
+                    HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url, http_proxy=proxy_url, https_proxy=proxy_url,
+                    NO_PROXY="", no_proxy="", npm_config_proxy=proxy_url, npm_config_https_proxy=proxy_url,
+                    npm_config_noproxy="",
+                )
+            result = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=spec["timeout"])
         output, code = result.stdout, result.returncode
         src_nm = os.path.join(work, "node_modules")
         dst_nm = "/opt/env/node_modules"

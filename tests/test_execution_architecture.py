@@ -410,3 +410,130 @@ def test_node_deps_security_validation_rejects_malicious_lockfiles_and_urls() ->
     ):
         with pytest.raises(ProfileError):
             validate_node_deps_spec("pnpm", good_pkg, bad_pnpm)
+
+
+@pytest.mark.parametrize("bad_url", [
+    "https://127.0.0.1/",
+    "https://127.0.0.2/pkg.tgz",
+    "https://[::1]/",
+    "https://10.0.0.1/",
+    "https://172.16.0.1/",
+    "https://192.168.1.1/",
+    "https://[fc00::1]/",
+    "https://[fd12:3456::1]/",
+    "https://169.254.169.254/latest/meta-data/",
+    "https://[fe80::1]/",
+    "https://100.64.0.1/",
+    "https://100.127.255.254/",
+    "https://[::ffff:127.0.0.1]/",
+    "https://[::ffff:7f00:1]/",
+    "https://[::ffff:169.254.169.254]/",
+    "https://[::ffff:100.64.0.1]/",
+    "https://[::ffff:10.0.0.1]/",
+    "https://[64:ff9b::127.0.0.1]/",
+    "https://[64:ff9b::a9fe:a9fe]/",
+    "https://[64:ff9b:1::10.0.0.1]/",
+    "https://127.1/",
+    "https://127.0.1/",
+    "https://0x7f000001/",
+    "https://0177.0.0.1/",
+    "https://2130706433/",
+    "https://169.254.43518/",
+    "https://0x7f.1/",
+    "https://0/",
+    "https://0.0.0.0/",
+    "https://2852039166/",
+    "https://1.1.1.1/",
+    "https://localhost/",
+    "https://localhost.localdomain/",
+    "https://metadata/",
+    "https://metadata.google.internal/",
+    "https://metadata.azure.internal/",
+    "https://redis.internal/",
+    "https://printer.local/",
+    "https://db.corp/",
+    "https://app.lan/",
+    "https://registry.npmjs.org:8443/",
+    "https://registry.npmjs.org\\@evil.example/",
+    "https://[fe80::1%25eth0]/",
+])
+def test_dep2_dep3_registry_validation_rejects_prohibited_ips_and_hosts(bad_url: str) -> None:
+    """Regressions for DEP-2 and DEP-3: ProfileError not swallowed and alternative/non-global IPs rejected."""
+    from remotegear.profile import ProfileError, _validate_https_host, validate_node_deps_spec
+
+    with pytest.raises(ProfileError):
+        _validate_https_host(bad_url, label="node-deps.registry_url")
+    with pytest.raises(ProfileError):
+        _validate_https_host(bad_url, allowed_hosts={"registry.npmjs.org"}, label="tarball")
+
+    pkg = json.dumps({"name": "demo", "version": "1.0.0", "dependencies": {"ms": "2.1.3"}})
+    lock = json.dumps({"packages": {"node_modules/ms": {"version": "2.1.3"}}})
+    with pytest.raises(ProfileError):
+        validate_node_deps_spec("npm", pkg, lock, registry_url=bad_url)
+
+
+def test_dep1_provision_firewall_restricts_dns_ports_and_blocks_v4mapped_nat64() -> None:
+    """Regression for DEP-1: provision.sh permits DNS only on port 53 and drops IPv4-mapped/NAT64/CGNAT."""
+    script = (Path(__file__).resolve().parents[1] / "deploy" / "runner" / "provision.sh").read_text(encoding="utf-8")
+    assert 'dns_set="127.0.0.0/8"' not in script
+    assert "udp dport 53 accept" in script
+    assert "tcp dport 53 accept" in script
+    for cidr in ("0.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "fc00::/7", "fe80::/10"):
+        assert cidr in script
+
+
+def test_dep4_egress_allowlist_proxy_and_network_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for DEP-4: dependency prep containers use --network=none and proxy enforces host + DNS IP checks."""
+    import socket
+    from remotegear.sandbox import ImageInfo, RunnerConfig, _EgressAllowlistProxy, _container_args, _resolve_validated_endpoints
+
+    cfg = RunnerConfig(image="a" * 64, root=tmp_path)
+    img = ImageInfo("a" * 64, "a" * 64, None, "linux/amd64", "3.12.0")
+    prep_args = _container_args(
+        cfg, "rg-prep-test", img, test=False, workspace="job-1",
+        mounts=[], timeout=60, memory_mib=512, tmpfs=[], env={}, command=["/in/harness.py", "prep"],
+    )
+    assert "--network=none" in prep_args
+
+    # DNS validation rejects any resolution returning forbidden/mapped/NAT64/CGNAT IPs, including mixed sets
+    for bad_ips in (
+        ["127.0.0.1"],
+        ["169.254.169.254"],
+        ["100.64.0.1"],
+        ["::ffff:127.0.0.1"],
+        ["64:ff9b::127.0.0.1"],
+        ["93.184.216.34", "127.0.0.1"],
+    ):
+        monkeypatch.setattr(
+            socket, "getaddrinfo",
+            lambda h, p, f=0, t=0, _ips=bad_ips: [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p)) for ip in _ips],
+        )
+        with pytest.raises(PermissionError):
+            _resolve_validated_endpoints("registry.npmjs.org", 443)
+
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda h, p, f=0, t=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))],
+    )
+    endpoints = _resolve_validated_endpoints("registry.npmjs.org", 443)
+    assert endpoints[0][3][0] == "93.184.216.34"
+
+    # Real Unix socket proxy rejects non-CONNECT, non-443, non-allowlisted redirects, and IP literals
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="rgpxt-") as short_dir:
+        sock_path = Path(short_dir) / "e.sock"
+        with _EgressAllowlistProxy(sock_path, frozenset({"registry.npmjs.org"})):
+            for req in (
+                b"GET http://registry.npmjs.org/ HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n",
+                b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+                b"CONNECT registry.npmjs.org:80 HTTP/1.1\r\nHost: registry.npmjs.org:80\r\n\r\n",
+                b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
+                b"CONNECT 169.254.169.254:443 HTTP/1.1\r\nHost: 169.254.169.254:443\r\n\r\n",
+                b"CONNECT [::ffff:127.0.0.1]:443 HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:443\r\n\r\n",
+            ):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+                    cli.settimeout(5)
+                    cli.connect(str(sock_path))
+                    cli.sendall(req)
+                    resp = cli.recv(4096)
+                    assert resp.startswith(b"HTTP/1.1 403 Forbidden"), (req, resp)

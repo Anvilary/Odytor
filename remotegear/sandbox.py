@@ -9,13 +9,16 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import select
 import shutil
 import signal
+import socket
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -26,8 +29,9 @@ from remotegear.envvars import EnvConflictError, default_state_dir, lookup, with
 from remotegear.procs import run_bounded
 from remotegear import browser_spec
 from remotegear.profile import (BROWSER_PROFILE, ENV_DIR, INPUT_DIR, NODE_PROFILE, PROFILE_NAME, PROFILE_VERSION, PROFILES, REGISTRY,
-                              WORK_DIR, ProfileError, build_argv, build_node_argv, is_job_id, is_repo, requirements_digest,
-                              validate_node_selectors, validate_requirements, validate_selector, validate_selectors)
+                              WORK_DIR, ProfileError, _validate_https_host, build_argv, build_node_argv, is_forbidden_ip,
+                              is_job_id, is_repo, requirements_digest, validate_node_selectors, validate_requirements,
+                              validate_selector, validate_selectors)
 
 SCHEMA = 1
 MARK = "REMOTEGEAR_HARNESS_RESULT:"
@@ -231,13 +235,13 @@ def _container_args(cfg: RunnerConfig, name: str, image: ImageInfo, *, test: boo
                     cpus: float | None = None, pids: int | None = None) -> list[str]:
     eff_cpus = cfg.cpus if cpus is None else min(cpus, cfg.cpus)
     eff_pids = cfg.pids if pids is None else min(pids, cfg.pids)
-    args = [cfg.engine, "run", "--rm", "--name", name, "--pull=never", "--read-only", "--cap-drop=ALL",
+    args = [cfg.engine, "run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", f"--pids-limit={eff_pids}", f"--memory={memory_mib}m",
             f"--memory-swap={memory_mib}m", f"--cpus={eff_cpus}", "--ulimit=nofile=4096:4096", "--ulimit=core=0",
             f"--timeout={timeout}", f"--label={LABEL_ROOT}={_root_tag(cfg.root)}", f"--label={LABEL_WORKSPACE}={workspace}",
             "--entrypoint", "python", "--workdir", WORK_DIR if test else "/tmp"]
     if test:
-        args += ["--network=none", "--user", "65534:65534"]
+        args += ["--user", "65534:65534"]
     for mount in mounts:
         args += ["-v", mount]
     for spec in tmpfs:
@@ -245,6 +249,173 @@ def _container_args(cfg: RunnerConfig, name: str, image: ImageInfo, *, test: boo
     for key, value in env.items():
         args += ["-e", f"{key}={value}"]
     return args + [image.image_id, *command]
+
+
+def _resolve_validated_endpoints(host: str, port: int) -> list[tuple[int, int, int, tuple]]:
+    """Resolve `host` on the runner host and reject if any returned IP is forbidden or non-global."""
+    if not host or "%" in host:
+        raise PermissionError("Invalid hostname.")
+    try:
+        ipaddress.ip_address(host)
+        raise PermissionError("IP literals are not permitted.")
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+        raise PermissionError("Numeric IPv4 literals are not permitted.")
+    except OSError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise PermissionError(f"DNS resolution failed for '{host}'.") from exc
+    if not infos:
+        raise PermissionError(f"DNS returned no addresses for '{host}'.")
+    validated: list[tuple[int, int, int, tuple]] = []
+    for family, socktype, proto, _canon, sockaddr in infos:
+        addr = sockaddr[0]
+        if "%" in addr:
+            raise PermissionError("Scoped IPv6 addresses are not permitted.")
+        ip = ipaddress.ip_address(addr)
+        if is_forbidden_ip(ip):
+            raise PermissionError(f"Host '{host}' resolved to forbidden IP '{addr}'.")
+        validated.append((family, socktype, proto, sockaddr))
+    validated.sort(key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    return validated
+
+
+class _EgressAllowlistProxy:
+    """Host-side HTTP CONNECT allowlist proxy bound to a Unix socket for --network=none dependency prep."""
+
+    def __init__(self, sock_path: Path, allowed_hosts: frozenset[str], allowed_ports: frozenset[int] = frozenset({443})) -> None:
+        self.sock_path = sock_path
+        self.allowed_hosts = frozenset(h.lower().rstrip(".") for h in allowed_hosts if h)
+        self.allowed_ports = allowed_ports
+        self._stop = threading.Event()
+        self._srv: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._workers: list[threading.Thread] = []
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> _EgressAllowlistProxy:
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        os.chmod(self.sock_path.parent, 0o755)
+        self.sock_path.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(64)
+        srv.settimeout(0.5)
+        self._srv = srv
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stop.set()
+        if self._srv is not None:
+            with contextlib.suppress(OSError):
+                self._srv.close()
+        if self._accept_thread is not None:
+            self._accept_thread.join(timeout=3)
+        with self._lock:
+            workers = list(self._workers)
+        for t in workers:
+            t.join(timeout=2)
+        with contextlib.suppress(OSError):
+            self.sock_path.unlink(missing_ok=True)
+
+    def _accept_loop(self) -> None:
+        assert self._srv is not None
+        while not self._stop.is_set():
+            try:
+                client, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._handle_client, args=(client,), daemon=True)
+            with self._lock:
+                self._workers = [w for w in self._workers if w.is_alive()]
+                self._workers.append(t)
+            t.start()
+
+    def _connect_allowed(self, host: str, port: int) -> socket.socket:
+        norm = host.lower().rstrip(".")
+        if port not in self.allowed_ports or norm not in self.allowed_hosts:
+            raise PermissionError(f"Destination '{norm}:{port}' is not in the egress allowlist.")
+        endpoints = _resolve_validated_endpoints(norm, port)
+        last_exc: OSError | None = None
+        for family, socktype, proto, sockaddr in endpoints:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.settimeout(15)
+                sock.connect(sockaddr)
+                sock.settimeout(None)
+                return sock
+            except OSError as exc:
+                last_exc = exc
+                sock.close()
+        raise last_exc or OSError(f"Could not connect to '{norm}:{port}'.")
+
+    def _handle_client(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.settimeout(10)
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = client.recv(4096)
+                if not chunk:
+                    return
+                buf.extend(chunk)
+                if len(buf) > 8192:
+                    client.sendall(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                    return
+            head, _, tail = bytes(buf).partition(b"\r\n\r\n")
+            req_line = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            parts = req_line.split(" ")
+            if len(parts) != 3 or parts[0].upper() != "CONNECT" or not parts[2].startswith("HTTP/1."):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
+            target = parts[1]
+            if "[" in target or "]" in target or any(ord(c) <= 0x20 for c in target):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
+            host, sep, port_str = target.rpartition(":")
+            if not sep or not host or not port_str.isdigit():
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            upstream = self._connect_allowed(host, int(port_str))
+            client.settimeout(None)
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if tail:
+                upstream.sendall(tail)
+            self._relay(client, upstream)
+        except PermissionError:
+            with contextlib.suppress(OSError):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        except OSError:
+            with contextlib.suppress(OSError):
+                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+        finally:
+            with contextlib.suppress(OSError):
+                client.close()
+            if upstream is not None:
+                with contextlib.suppress(OSError):
+                    upstream.close()
+
+    def _relay(self, a: socket.socket, b: socket.socket) -> None:
+        sockets = [a, b]
+        while not self._stop.is_set():
+            readable, _, exceptional = select.select(sockets, [], sockets, 0.5)
+            if exceptional:
+                break
+            for src in readable:
+                dst = b if src is a else a
+                data = src.recv(65536)
+                if not data:
+                    return
+                dst.sendall(data)
 
 
 def _parse_report(stdout: bytes) -> dict | None:
@@ -297,13 +468,23 @@ def _prepare(cfg: RunnerConfig, job_id: str, image: ImageInfo, requirements: str
         _write(prep / "job.json", json.dumps({"timeout": cfg.prep_timeout}))
         _write(prep / "harness.py", Path(__file__).with_name("harness.py").read_bytes())
         env = {"PIP_INDEX_URL": cfg.pip_index_url} if cfg.pip_index_url else {}
+        allowed_hosts = {"pypi.org", "files.pythonhosted.org"}
+        if cfg.pip_index_url:
+            try:
+                pip_host = _validate_https_host(cfg.pip_index_url, label="REMOTEGEAR_RUNNER_PIP_INDEX_URL")
+            except ProfileError as exc:
+                raise dep_cache.EnvPreparationError(str(exc)) from exc
+            allowed_hosts = {pip_host, "files.pythonhosted.org"}
         name = f"rg-prep-{job_dir.name[4:]}"
-        args = _container_args(cfg, name, image, test=False, workspace=job_dir.name,
-                               mounts=[f"{prep}:{INPUT_DIR}:ro", f"{tmp}:{ENV_DIR}:rw"],
-                               timeout=cfg.prep_timeout + 60, memory_mib=cfg.memory_mib, env=env,
-                               tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
-                               command=[f"{INPUT_DIR}/harness.py", "prep"])
-        result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
+        with tempfile.TemporaryDirectory(prefix="rgpx-") as short_dir:
+            proxy_dir = Path(short_dir)
+            args = _container_args(cfg, name, image, test=False, workspace=job_dir.name,
+                                   mounts=[f"{prep}:{INPUT_DIR}:ro", f"{tmp}:{ENV_DIR}:rw", f"{proxy_dir}:/proxy:rw"],
+                                   timeout=cfg.prep_timeout + 60, memory_mib=cfg.memory_mib, env=env,
+                                   tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
+                                   command=[f"{INPUT_DIR}/harness.py", "prep"])
+            with _EgressAllowlistProxy(proxy_dir / "egress.sock", frozenset(allowed_hosts)):
+                result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
         report = _parse_report(result.stdout)
         if result.timed_out or report is None or report.get("exit") != 0:
             raise dep_cache.EnvPreparationError(
@@ -331,13 +512,18 @@ def _prepare_node(cfg: RunnerConfig, job_id: str, image: ImageInfo, node_deps: d
             "registry_url": node_deps.get("registry_url"),
         }))
         _write(prep / "harness.py", Path(__file__).with_name("harness.py").read_bytes())
+        reg_url = node_deps.get("registry_url")
+        allowed_hosts = {_validate_https_host(reg_url, label="node-deps.registry_url")} if reg_url else {"registry.npmjs.org"}
         name = f"rg-prep-{job_dir.name[4:]}"
-        args = _container_args(cfg, name, image, test=False, workspace=job_dir.name,
-                               mounts=[f"{prep}:{INPUT_DIR}:ro", f"{tmp}:{ENV_DIR}:rw"],
-                               timeout=cfg.prep_timeout + 60, memory_mib=cfg.memory_mib, env={},
-                               tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
-                               command=[f"{INPUT_DIR}/harness.py", "prep-node"])
-        result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
+        with tempfile.TemporaryDirectory(prefix="rgpx-") as short_dir:
+            proxy_dir = Path(short_dir)
+            args = _container_args(cfg, name, image, test=False, workspace=job_dir.name,
+                                   mounts=[f"{prep}:{INPUT_DIR}:ro", f"{tmp}:{ENV_DIR}:rw", f"{proxy_dir}:/proxy:rw"],
+                                   timeout=cfg.prep_timeout + 60, memory_mib=cfg.memory_mib, env={},
+                                   tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
+                                   command=[f"{INPUT_DIR}/harness.py", "prep-node"])
+            with _EgressAllowlistProxy(proxy_dir / "egress.sock", frozenset(allowed_hosts)):
+                result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
         report = _parse_report(result.stdout)
         if result.timed_out or report is None or report.get("exit") != 0:
             raise dep_cache.EnvPreparationError(

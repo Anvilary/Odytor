@@ -247,7 +247,7 @@ def describe(
             row: dict[str, Any] = {
                 "name": name, "version": spec.version, "kind": spec.kind, "runtime": spec.runtime,
                 "summary": spec.summary, "commands": list(spec.commands),
-                "network": "none (sandbox has no network; only approved dependency preparation does)" if spec.needs_env else "none",
+                "network": "none (sandbox runs --network=none; dependency preparation runs --network=none via host-side CONNECT allowlist proxy)" if spec.needs_env else "none",
                 "needs_tools": list(spec.tools),
                 "implemented": True,
                 "installed_on_runner": installed_on_runner,
