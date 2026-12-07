@@ -17,7 +17,7 @@ RemoteGear `0.1.0` (`Anvilary/RemoteGear`) is the direct successor to OdyTor (`A
 | Local stdio launcher | `anvi-odytor-mcp` | `anvi-remotegear-mcp` |
 | Environment prefix | `ODYTOR_*`, `GIT_PLUS_*` | `REMOTEGEAR_*` |
 | Capabilities tool | `odytor_capabilities` | `remotegear_capabilities` |
-| Website route | `anvilary.tools/odytor` | `anvilary.tools/remotegear` |
+| Project homepage | `anvilary.tools/odytor` | [Anvilary/RemoteGear](https://github.com/Anvilary/RemoteGear) |
 | License | AGPL-3.0-or-later | `AGPL-3.0-or-later` |
 
 All generic MCP tool names (`pr_evidence`, `ci_diagnose`, `pr_conflicts`, `quick_fix`, `pr_rebase`, `pr_rebase_preview`, `ci_control`, `test_run`, `test_result`, `test_run_list`, `test_cancel`, `workspace_*`, `browser_*`, `validation_campaign`, `campaign_*`, `artifact_get`, `publish_*`, `pr_body_*`) remain unchanged.

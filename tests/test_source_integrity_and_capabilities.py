@@ -54,7 +54,7 @@ def test_rg201_markdown_badges_urls_placeholders_security_docs_and_unicode_are_l
     doc = (
         "# RemoteGear Documentation\n"
         "[![License](https://img.shields.io/badge/license-AGPLv3-blue?style=flat-square&logo=gnu)](LICENSE)\n"
-        "See https://anvilary.tools/remotegear?tab=linux&version=0.1.0 for setup.\n"
+        "See https://github.com/Anvilary/RemoteGear?tab=linux&version=0.1.0 for setup.\n"
         "Set `REMOTEGEAR_AUTH_TOKEN=<your-token>` or `api_key = \"YOUR_API_KEY_HERE\"`.\n"
         "In Python: `auth_token = os.environ.get('REMOTEGEAR_AUTH_TOKEN')` and `password = ''`.\n"
         "Header format: `Authorization: Bearer <token>`.\n"

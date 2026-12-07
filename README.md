@@ -6,13 +6,13 @@
 
 Develop, debug, build, test, and validate software in isolated remote environments, independently of where your agent runs. RemoteGear enables both web-based MCP agents (such as ChatGPT and Perplexity) and local coding agents (such as Codex, Claude Code, and Antigravity) to perform complete software engineering workflows without executing untrusted repository code, dependencies, builds, or test suites on the agent's host machine.
 
-An open-source project from [Anvilary Tools](https://anvilary.tools/remotegear), maintained in [Anvilary/RemoteGear](https://github.com/Anvilary/RemoteGear).
+An open-source project from [Anvilary Tools](https://anvilary.tools/), maintained in [Anvilary/RemoteGear](https://github.com/Anvilary/RemoteGear).
 
 <p>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11+-3776AB.svg?style=flat&logo=python&logoColor=white" alt="Python 3.11+" /></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-compatible-4B5563.svg?style=flat" alt="MCP Compatible" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg?style=flat" alt="License: AGPL-3.0-or-later" /></a>
-  <a href="https://anvilary.tools/remotegear"><img src="https://img.shields.io/badge/Anvilary-RemoteGear-000000.svg?style=flat" alt="Anvilary RemoteGear" /></a>
+  <a href="https://github.com/Anvilary/RemoteGear"><img src="https://img.shields.io/badge/Anvilary-RemoteGear-000000.svg?style=flat" alt="Anvilary RemoteGear" /></a>
 </p>
 
 ---

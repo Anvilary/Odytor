@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://anvilary.tools/remotegear"
+Homepage = "https://github.com/Anvilary/RemoteGear"
 Repository = "https://github.com/Anvilary/RemoteGear"
 Issues = "https://github.com/Anvilary/RemoteGear/issues"
 
