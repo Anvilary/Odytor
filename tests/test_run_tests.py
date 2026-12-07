@@ -194,6 +194,38 @@ def test_clean_prospective_merge_tests_the_exact_merge_tree(stack):
     assert files['base_only.py'] == b'BASE = 1\n' and b'# head' in files['tests/test_a.py']
 
 
+@pytest.mark.parametrize("merge", [False, True])
+def test_direct_playwright_uses_shared_selector_and_runner_header(stack, merge):
+    profile = "playwright-spec"
+    spec = "tests/e2e/browser.spec.ts"
+    stack.policies[REPO].extra[profile] = {
+        "specs": (spec,), "default_spec": spec, "config": "playwright.config.ts",
+    }
+    kwargs = {}
+    if merge:
+        base, head = diverge(stack, conflict=False)
+        kwargs = {"expected_head": head, "mode": "prospective_merge", "expected_base": base}
+    queued = submit(stack, profile=profile, test_title="sort [cached] rows", idempotency_key="browser", **kwargs)
+    assert submit(stack, profile=profile, test_title="sort [cached] rows",
+                  idempotency_key="browser", **kwargs)["run_id"] == queued["run_id"]
+    done = wait_for(stack.service, queued["run_id"], {"setup_error"})
+    assert done["trees"]["effective_tree"] == queued["trees"]["merge_tree" if merge else "pr_tree"]
+    job = stack.jobs[0]
+    assert job.header["requirements"] == ""
+    assert job.header["selectors"] == [f"{spec}::sort [cached] rows"]
+    assert job.header["playwright_spec"]["config"] == "playwright.config.ts"
+    assert ("base_only.py" in tar_files(job.captured_tar)) == merge
+
+
+def test_direct_playwright_route_refuses_outside_specs_and_redirects_browser_steps(stack):
+    stack.policies[REPO].extra["playwright-spec"] = {"spec_dirs": ("tests/e2e",)}
+    with pytest.raises(ValidationError, match="maintainer-approved"):
+        submit(stack, profile="playwright-spec", selectors=["tests/unit/other.spec.ts"])
+    with pytest.raises(ValidationError, match="browser_run.*expected_version.*steps"):
+        submit(stack, profile="browser-playwright")
+    assert not stack.service.store.records()
+
+
 def test_conflicting_merge_reports_conflict_and_never_runs(stack):
     base, head = diverge(stack, conflict=True)
     result = submit(stack, expected_head=head, mode='prospective_merge', expected_base=base)

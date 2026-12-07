@@ -240,3 +240,40 @@ def test_load_policies_playwright_spec():
     assert cfg["launcher"] == "tests/e2e/notes-qa/run_notes_qa.py"
 
 
+
+
+def test_owner_browser_policy_is_opt_in_for_exact_entries_and_grants_no_other_authority(tmp_path):
+    from remotegear.profile import ProfileError, load_policies
+
+    path = tmp_path / "policy.toml"
+    content = """
+[templates.browser]
+profile = "browser-playwright"
+[templates.browser.playwright-spec]
+spec_dirs = ["tests/e2e"]
+[repos."Org/locked"]
+profile = "python-syntax"
+[repos."org/*"]
+template = "browser"
+[repos."Org/override"]
+profile = "node-test"
+inherit_browser = true
+[repos."Org/override".playwright-spec]
+specs = ["e2e/only.spec.ts"]
+config = "e2e/playwright.config.ts"
+"""
+    path.write_text(content)
+    policies = load_policies(path)
+    fallback = policies.get("org/unlisted")
+    assert fallback.repo == "org/*"
+    assert fallback.profiles == ("browser-playwright", "playwright-spec")
+    assert not fallback.requirements and set(fallback.extra) == {"playwright-spec"}
+    assert fallback.extra["playwright-spec"]["launcher"] is None
+    assert policies.get("org/locked").profiles == ("python-syntax",)
+    override = policies.get("org/override")
+    assert override.extra["playwright-spec"]["specs"] == ("e2e/only.spec.ts",)
+    assert "browser-playwright" in override.profiles
+    assert policies.get("outside/unlisted") is None
+    path.write_text(content.replace('template = "browser"', 'template = "browser"\nrequirements = "pins.txt"'))
+    with pytest.raises(ProfileError, match="only enable browser profiles"):
+        load_policies(path)

@@ -131,6 +131,7 @@ INPUT_DIR = "/in"
 _PATH_COMPONENT = r"[A-Za-z0-9_][A-Za-z0-9_.+@-]*"
 _SELECTOR_PATH = re.compile(rf"{_PATH_COMPONENT}(?:/{_PATH_COMPONENT})*")
 _SPEC_FILE = re.compile(r".+\.(?:spec|test)\.(?:mjs|cjs|js|ts)")
+PLAYWRIGHT_CONFIG_NAMES = tuple(f"playwright.config.{ext}" for ext in ("ts", "js", "mts", "mjs", "cts", "cjs"))
 _TITLE_DISALLOWED = re.compile(r"[\x00-\x1f\x7f;&|`$<>\r\n]")
 # Printable ASCII only, so parametrized IDs work but control characters never reach argv.
 _NODE_ID = re.compile(r"[\x20-\x5b\x5d-\x7e]+")
@@ -179,12 +180,11 @@ def validate_playwright_spec_selector(
     if not _SPEC_FILE.fullmatch(path_part):
         raise ProfileError(f"Spec path must end with .spec.mjs, .spec.js, .test.mjs, etc.: {path_part!r}")
 
-    roots = tuple(allowed_dirs) or tuple(test_dirs)
-    if allowed_specs and path_part not in allowed_specs:
-        if not any(path_part == root or path_part.startswith(root + "/") for root in roots):
-            raise ProfileError(f"Spec path {path_part!r} is not in the maintainer-approved specs list or directories.")
-    elif roots and not any(path_part == root or path_part.startswith(root + "/") for root in roots):
-        raise ProfileError(f"Spec path {path_part!r} is outside the approved test directories.")
+    roots = tuple(allowed_dirs) or (() if allowed_specs else tuple(test_dirs))
+    if (allowed_specs or roots) and path_part not in allowed_specs and not any(
+        path_part.startswith(root + "/") for root in roots
+    ):
+        raise ProfileError(f"Spec path {path_part!r} is outside the maintainer-approved specs and directories.")
 
     title = None
     if sep:
@@ -222,6 +222,13 @@ def validate_playwright_spec_selectors(
         selectors[0], allowed_specs=allowed_specs, allowed_dirs=allowed_dirs, test_dirs=test_dirs,
     )
     return (canonical,), [parsed]
+
+
+def playwright_settings_for_path(settings: dict, path: str) -> dict:
+    """Resolve the longest matching operator-configured suite directory."""
+    suites = settings.get("suites", {})
+    directory = max((root for root in suites if path.startswith(root + "/")), key=len, default=None)
+    return suites[directory] if directory else settings
 
 
 def is_job_id(value: object) -> bool:
@@ -562,6 +569,20 @@ class RepoPolicy:
         return (self.profile, *[n for n in self.extra if n in PROFILES and n != self.profile])
 
 
+class RepoPolicies(dict[str, RepoPolicy]):
+    """Resolve exact entries first, then an operator's browser-only owner policy."""
+
+    def get(self, repo: str, default=None):
+        if repo in self:
+            return self[repo]
+        if is_repo(repo):
+            owner, _, _ = repo.partition("/")
+            policy = super().get(owner + "/*")
+            if policy is not None:
+                return policy
+        return default
+
+
 _FORBIDDEN_NODE_SCHEMES = (
     "file:", "link:", "portal:", "workspace:", "git+", "git://", "ssh://",
     "http://", "github:", "gitlab:", "bitbucket:", "exec:", "patch:",
@@ -777,7 +798,7 @@ def validate_node_deps_spec(
     }
 
 
-def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
+def load_policies(path: str | Path) -> RepoPolicies:
     """Parse the maintainer-controlled TOML policy file (keys are casefolded repositories)."""
     file = Path(path)
     with file.open("rb") as handle:
@@ -786,9 +807,10 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
     repos = data.get("repos", {})
     if not isinstance(templates, dict) or not isinstance(repos, dict):
         raise ProfileError("Policy templates and repos must be TOML tables.")
-    policies: dict[str, RepoPolicy] = {}
-    for repo, raw_entry in repos.items():
-        if not is_repo(repo) or not isinstance(raw_entry, dict):
+    policies = RepoPolicies()
+    for repo, raw_entry in sorted(repos.items(), key=lambda item: not item[0].endswith("/*")):
+        owner_default = repo.endswith("/*") and is_repo(repo[:-1] + "placeholder")
+        if not (is_repo(repo) or owner_default) or not isinstance(raw_entry, dict):
             raise ProfileError(f"Invalid repository policy '{repo}'.")
         if repo.casefold() in policies:
             raise ProfileError(f"Duplicate repository policy for {repo}.")
@@ -798,7 +820,26 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
             if template_name not in templates or not isinstance(templates[template_name], dict):
                 raise ProfileError(f"Unknown template '{template_name}' for {repo}.")
             entry = {**templates[template_name], **entry}
+        inherited = None
+        if "inherit_browser" in entry:
+            if owner_default or type(entry["inherit_browser"]) is not bool:
+                raise ProfileError(f"inherit_browser must be boolean and is only valid on exact repository policies ({repo}).")
+            if entry["inherit_browser"]:
+                inherited = dict.get(policies, repo.casefold().partition("/")[0] + "/*")
+                if inherited is None:
+                    raise ProfileError(f"No owner browser policy to inherit for {repo}.")
         profile = entry.get("profile", PROFILE_NAME)
+        enabled = entry.get("profiles", [])
+        if not isinstance(enabled, list) or any(not isinstance(p, str) or p not in PROFILES for p in enabled):
+            raise ProfileError(f"Invalid enabled profiles for {repo}.")
+        if owner_default and (
+            set(entry) - {"template", "profile", "test_dirs", "profiles", BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE}
+            or profile not in {BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE}
+            or any(p not in {BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE} for p in enabled)
+            or BROWSER_PROFILE in entry
+            or any(k in entry.get(PLAYWRIGHT_SPEC_PROFILE, {}) for k in ("launcher", "needs_env", "suites"))
+        ):
+            raise ProfileError(f"Owner policy {repo} may only enable browser profiles without custom launchers or dependency preparation.")
         if profile not in PROFILES:
             raise ProfileError(f"Unknown profile '{profile}' for {repo}.")
         dirs = entry.get("test_dirs", ["tests"])
@@ -824,9 +865,6 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
         else:
             text = ""  # a profile without Python dependencies has nothing to approve
         extra: dict = {}
-        enabled = entry.get("profiles", [])
-        if not isinstance(enabled, list) or any(not isinstance(p, str) or p not in PROFILES for p in enabled):
-            raise ProfileError(f"Invalid enabled profiles for {repo}.")
         for p in enabled:
             if p != profile and p not in {SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE}:
                 extra.setdefault(p, {})
@@ -873,15 +911,45 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
                 raise ProfileError(f"Invalid {PLAYWRIGHT_SPEC_PROFILE} settings for {repo}.")
             specs_val = table.get("specs", [])
             dirs_val = table.get("spec_dirs", [])
-            launcher_val = table.get("launcher", "tests/e2e/notes-qa/run_notes_qa.py")
-            config_val = table.get("config", "tests/e2e/notes-qa/playwright.config.js")
+            launcher_val = table.get("launcher")
+            config_val = table.get("config")
             try:
                 if not isinstance(specs_val, list) or not isinstance(dirs_val, list):
                     raise ProfileError("specs and spec_dirs must be lists")
                 dirs_ = tuple(validate_repo_path(d) for d in dirs_val)
-                specs = tuple(validate_playwright_spec_selector(spec, allowed_dirs=dirs_)[1]["spec_path"] for spec in specs_val)
-                extra[PLAYWRIGHT_SPEC_PROFILE] = {"specs": specs, "spec_dirs": dirs_, "launcher": validate_repo_path(launcher_val),
-                                                 "config": validate_repo_path(config_val)}
+                specs = tuple(validate_playwright_spec_selector(spec)[1]["spec_path"] for spec in specs_val)
+                raw_suites = table.get("suites", {})
+                if not isinstance(raw_suites, dict):
+                    raise ProfileError("suites must be a table keyed by spec directory")
+                suites = {}
+                for root, suite in raw_suites.items():
+                    if not isinstance(suite, dict) or set(suite) - {"config", "launcher", "needs_env"}:
+                        raise ProfileError("each suite must specify a config and can specify launcher and needs_env")
+                    suite_root = validate_repo_path(root)
+                    if suite_root in suites:
+                        raise ProfileError(f"duplicate suite directory {suite_root}")
+                    suite_env = suite.get("needs_env", False)
+                    if type(suite_env) is not bool or (suite_env and not text):
+                        raise ProfileError("suite needs_env must be boolean and requires an approved requirements file when true")
+                    suites[suite_root] = {
+                        "config": validate_repo_path(suite.get("config")),
+                        "launcher": validate_repo_path(suite["launcher"]) if "launcher" in suite else None,
+                        "needs_env": suite_env,
+                    }
+                dirs_ += tuple(suites)
+                default = table.get("default_spec", specs[0] if len(specs) == 1 else None)
+                if default is not None:
+                    default, _ = validate_playwright_spec_selector(default, specs, dirs_, tuple(roots))
+                needs_env = table.get("needs_env", launcher_val is not None and bool(text))
+                if type(needs_env) is not bool or (needs_env and not text):
+                    raise ProfileError("needs_env must be boolean and requires an approved requirements file when true")
+                if launcher_val is not None and config_val is None:
+                    raise ProfileError("a custom launcher requires an explicit config path")
+                extra[PLAYWRIGHT_SPEC_PROFILE] = {
+                    "specs": specs, "spec_dirs": dirs_, "default_spec": default, "needs_env": needs_env, "suites": suites,
+                    "launcher": validate_repo_path(launcher_val) if launcher_val is not None else None,
+                    "config": validate_repo_path(config_val) if config_val is not None else None,
+                }
             except ProfileError as exc:
                 raise ProfileError(f"Invalid {PLAYWRIGHT_SPEC_PROFILE} settings for {repo}: {exc}.") from exc
         if "publish" in entry:
@@ -998,5 +1066,8 @@ def load_policies(path: str | Path) -> dict[str, RepoPolicy]:
             extra["node-deps"] = validate_node_deps_spec(
                 mgr, pkg_text, lock_text, registry_url=reg_url, allow_lifecycle_scripts=allow_scripts,
             )
+        if inherited is not None:
+            for enabled_profile in inherited.profiles:
+                extra.setdefault(enabled_profile, inherited.extra.get(enabled_profile, {}))
         policies[repo.casefold()] = RepoPolicy(repo, profile, tuple(roots), text, requirements_digest(text), extra)
     return policies

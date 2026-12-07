@@ -423,24 +423,66 @@ class WorkspaceService:
         return out
 
     def tree(self, ws_id: str, owner: str, *, path: str = "", recursive: bool = False,
-             max_entries: int = TREE_MAX_ENTRIES) -> dict[str, Any]:
+             max_entries: int = TREE_MAX_ENTRIES, playwright: bool = False, policies=None) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="read")
         if path:
             validate_path(path)
         limit = min(max(int(max_entries), 1), TREE_MAX_ENTRIES)
         repository = self._repo(ws_id)
-        args = ["ls-tree", "-z", "-l", *(["-r"] if recursive else []), record["tree"], *(["--", path + "/"] if path else [])]
+        args = ["ls-tree", "-z", "-l", *(["-r"] if recursive or playwright else []), record["tree"], *(["--", path + "/"] if path else [])]
         listing = repository.git(*args)
         entries, total = [], 0
+        if playwright:
+            from remotegear.profile import (PLAYWRIGHT_CONFIG_NAMES, PLAYWRIGHT_SPEC_PROFILE, ProfileError,
+                                            playwright_settings_for_path,
+                                            validate_playwright_spec_selector)
+            policy = (policies or {}).get(record["repo"].casefold())
+            enabled = policy is not None and PLAYWRIGHT_SPEC_PROFILE in policy.profiles
+            table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {}) if enabled else {}
+            config, launcher = table.get("config"), table.get("launcher")
+            suites = list(table.get("suites", {}).values())
+            configs = {item["config"] for item in suites} | {config}
+            launchers = {item["launcher"] for item in suites} | {launcher}
         for raw in filter(None, listing.split(b"\0")):
+            meta, _, name = raw.partition(b"\t")
+            mode, kind, _, size = meta.decode().split()
+            name = name.decode("utf-8", errors="replace")
+            details = {}
+            if playwright:
+                executable = False
+                if name in launchers:
+                    file_kind = "launcher"
+                    executable = True
+                elif name in configs or name.rsplit("/", 1)[-1] in PLAYWRIGHT_CONFIG_NAMES:
+                    file_kind = "config"
+                    executable = enabled and (name in configs or (config is None and name in PLAYWRIGHT_CONFIG_NAMES))
+                else:
+                    try:
+                        validate_playwright_spec_selector(name)
+                    except ProfileError:
+                        continue
+                    file_kind = "spec"
+                    if enabled:
+                        try:
+                            validate_playwright_spec_selector(name, table.get("specs", ()), table.get("spec_dirs", ()), policy.test_dirs)
+                        except ProfileError:
+                            pass
+                        else:
+                            executable = True
+                details = {"file_kind": file_kind, "policy_authorized": executable and mode in {"100644", "100755"}}
+                if file_kind == "spec" and executable:
+                    details["configured_config"] = playwright_settings_for_path(table, name).get("config")
             total += 1
             if len(entries) < limit:
-                meta, _, name = raw.partition(b"\t")
-                mode, kind, oid, size = meta.decode().split()
-                entries.append({"path": name.decode("utf-8", errors="replace"), "type": {"blob": "file", "tree": "dir", "commit": "submodule"}[kind],
-                                "mode": mode, "size": None if size == "-" else int(size), **({"symlink": True} if mode == "120000" else {})})
-        return {**self._ident(record), "path": path or ".", "entries": entries, "entries_total": total,
-                "complete": total <= limit}
+                entries.append({"path": name, "type": {"blob": "file", "tree": "dir", "commit": "submodule"}[kind],
+                                "mode": mode, "size": None if size == "-" else int(size),
+                                **({"symlink": True} if mode == "120000" else {}), **details})
+        result = {**self._ident(record), "path": path or ".", "entries": entries, "entries_total": total,
+                  "complete": total <= limit}
+        if playwright:
+            result["playwright"] = {"policy_enabled": enabled, "configured_launcher": launcher,
+                                    "configured_config": config, "default_spec": table.get("default_spec")}
+        return result
 
     def _ident(self, record: dict[str, Any]) -> dict[str, Any]:
         return {"workspace_id": record["workspace_id"], "repo": record["repo"], "version": record["version"], "tree": record["tree"]}

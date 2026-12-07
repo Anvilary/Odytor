@@ -172,10 +172,13 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
     policy = policies.get(repo.strip().casefold())
     if policy is None:
         raise SecurityError("This repository has no maintainer test policy and cannot be tested.")
-    settings = policy.extra.get(BROWSER_PROFILE)
-    if settings is None:
+    if BROWSER_PROFILE not in policy.profiles:
         raise SecurityError("Browser runs are not enabled for this repository by the maintainer test policy.")
+    settings = policy.extra.get(BROWSER_PROFILE, {})
     serve = settings.get("serve")
+    if serve is None:
+        raise ValidationError("Browser scenarios are authorized, but no application launch is configured. Ask the operator to configure a static root or a named command in the repository policy.",
+                              {"classification": "application_not_configured"})
     if app_profile is not None:
         profiles_map = settings.get("profiles", {})
         if app_profile not in profiles_map:

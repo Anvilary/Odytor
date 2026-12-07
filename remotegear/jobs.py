@@ -861,6 +861,11 @@ def classify_playwright_spec(payload: dict[str, Any], selectors: tuple[str, ...]
         elif stage == "collection":
             status = "failed"
             kind = "collection_failure"
+        report = payload.get("report")
+        if isinstance(report, dict):
+            outcome["log"] = _sanitize_log(report.get("log"))
+            if report.get("server_log"):
+                outcome["server_log"] = _log_part(report["server_log"], 8192)
         return end(status, kind, msg, **extra)
 
     report = payload["report"]
@@ -905,6 +910,8 @@ def classify_playwright_spec(payload: dict[str, Any], selectors: tuple[str, ...]
     outcome["tests_total"] = _int(pw.get("tests_total"))
     outcome["tests_truncated"] = outcome["tests_total"] > len(outcome["tests"])
     outcome["playwright"] = {"specs": [_str(s, 512) for s in specs[:20]], "errors": [_str(e, 500) for e in errors[:10]]}
+    if report.get("config"):
+        outcome["playwright"]["config"] = _str(report["config"], 512)
     if c["errors"]:
         message = outcome["playwright"]["errors"][0] if errors else "Playwright collection error"
         return end("failed", "collection_failure", message)

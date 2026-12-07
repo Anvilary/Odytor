@@ -214,16 +214,17 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Run Isolated PR Tests", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-              description="Queue an isolated test run against an exact PR head (mode=head) or a disposable merge with an exact target-branch tip (mode=prospective_merge, requires expected_base). Optional test_overlay is a bounded test-only unified diff applied to a disposable tree; nothing is committed, pushed or posted. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') lets fast runs return their final result directly while longer runs return a durable run_id. Optional idempotency_key prevents duplicate submissions after interrupted responses. Requires a configured isolated runner.")
+              description="Queue an isolated test run against an exact PR head (mode=head) or a disposable merge with an exact target-branch tip (mode=prospective_merge, requires expected_base). Set profile to any policy-enabled test or analysis profile. For playwright-spec select one spec path (or the configured default), optionally with a literal test_title. Discover paths with workspace_read(file_kind='playwright'). For browser steps use browser_run or validation_campaign(browser_scenario=..., profiles=[]). Optional test_overlay is a pytest-only unified diff applied to a disposable tree; nothing is committed, pushed or posted. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') lets fast runs return their final result directly while longer runs return a durable run_id. Optional idempotency_key prevents duplicate submissions after interrupted responses. Requires a configured isolated runner.")
     def test_run(repo: str, number: Number, expected_head: SHA, profile: str = PROFILE_NAME,
                  selectors: list[str] | None = None, mode: str = "head", expected_base: SHA | None = None,
                  test_overlay: str | None = None,
                  wait_seconds: Annotated[float, Field(ge=0.0, le=45.0)] = 0.0,
                  wait_mode: Literal["completion", "progress"] = "completion",
-                 idempotency_key: Annotated[str | None, Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")] = None) -> dict[str, Any]:
+                 idempotency_key: Annotated[str | None, Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")] = None,
+                 test_title: str | None = None) -> dict[str, Any]:
         try:
             return invoke_runs(repo, submit_test_run, number, expected_head, cfg=runs, policies=current_policies(), profile=profile,
-                               selectors=selectors, mode=mode, expected_base=expected_base, test_overlay=test_overlay,
+                               selectors=selectors, test_title=test_title, mode=mode, expected_base=expected_base, test_overlay=test_overlay,
                                wait_seconds=wait_seconds, wait_mode=wait_mode, idempotency_key=idempotency_key)
         except ValidationError as err:
             return safe_payload(err.to_dict())
@@ -303,11 +304,16 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Read Workspace Files", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Read a workspace without changing it. mode='tree' lists a directory (path, optional recursive); mode='file' returns numbered lines (start_line/end_line, at most 400 lines or 64 KiB per call; next_start_line says where to continue); mode='symbols' lists definitions in one file (exact for Python, best effort for JS/TS). Symlinks are reported, never followed; binary files are flagged, not returned. Optional paths list reads multiple files in a single turn. Always reports workspace_id, version and tree.")
+          description="Read a workspace without changing it. mode='tree' lists a directory (path, optional recursive). Set file_kind='playwright' to recursively discover candidate specs, configs and the configured launcher, with policy authorization per file; mode='file' returns numbered lines (start_line/end_line, at most 400 lines or 64 KiB per call; next_start_line says where to continue); mode='symbols' lists definitions in one file (exact for Python, best effort for JS/TS). Symlinks are reported, never followed; binary files are flagged, not returned. Optional paths list reads multiple files in a single turn. Always reports workspace_id, version and tree.")
     def workspace_read(workspace_id: WorkspaceId, mode: Literal["tree", "file", "symbols"] = "tree", path: str = "",
                        start_line: Annotated[int, Field(ge=1)] = 1, end_line: Annotated[int | None, Field(ge=1)] = None,
-                       recursive: bool = False, paths: list[str] | None = None) -> dict[str, Any]:
+                       recursive: bool = False, paths: list[str] | None = None,
+                       file_kind: Literal["playwright"] | None = None) -> dict[str, Any]:
         def call(owner):
+            if file_kind is not None:
+                if mode != "tree" or paths is not None:
+                    raise ValidationError("file_kind='playwright' requires mode='tree' and accepts an optional directory path.")
+                return workspaces.tree(workspace_id, owner, path=path, playwright=True, policies=current_policies())
             if paths:
                 return workspaces.batch_read(workspace_id, owner, paths=paths)
             if mode == "tree":
@@ -407,7 +413,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                          limit=262144, source_mode=True)
 
     @tool(annotations={"title": "Run Workspace Execution", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Execute an isolated test, analysis, docs validation, maintainer-defined task (profile='repo-task', task='...'), or policy-enabled reproducer command/script (profile='sandbox-exec', command=[...] or script='...') on the exact current tree of a workspace (expected_version must match). The tree is snapshotted at submission so later edits never change a running job. Runs in a rootless, network-isolated container with no credentials. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') returns fast results immediately while longer runs return a durable run_id. Optional idempotency_key prevents duplicate runs on retries. Requires a configured runner and maintainer execution policy.")
+          description="Execute an isolated test, analysis, docs validation, maintainer-defined task (profile='repo-task', task='...'), or policy-enabled reproducer command/script (profile='sandbox-exec', command=[...] or script='...') on the exact current tree of a workspace (expected_version must match). Use profile='playwright-spec' with one spec path and optional literal test_title, or omit selectors for a configured default. Discover files using workspace_read(file_kind='playwright'). Use browser_run for browser steps. The tree is snapshotted at submission so later edits never change a running job. Runs in a rootless, network-isolated container with no credentials. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') returns fast results immediately while longer runs return a durable run_id. Optional idempotency_key prevents duplicate runs on retries. Requires a configured runner and maintainer execution policy.")
     def workspace_run(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], profile: str = PROFILE_NAME,
                       selectors: list[str] | None = None,
                       test_title: str | None = None,
@@ -610,7 +616,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         return view
 
     @tool(annotations={"title": "Start Validation Campaign", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Start a bounded disposable validation campaign for a pull request and return its campaign_id immediately (add wait=true to wait up to 45 s for a quick result; the campaign never stops because a wait ends or the client disconnects). Pins the PR head/base, creates an isolated disposable workspace without publication authority, optionally applies overlay_patch, runs the requested profiles (default python-pytest; each selector or one playwright-spec selector per run) and an optional headless browser scenario, collects evidence, and releases the workspace when finished (or keeps it for publication when propose_push=true and everything passed; that only prepares a plan). It executes code on the isolated runner and writes local campaign state, so a host may ask you to approve it once; it makes no GitHub write. A campaign in which nothing ran is reported as 'completed', never 'passed'. Poll campaign_status; it names the running child run, whose live events test_result streams. idempotency_key (scoped to you and the repository) replays the same campaign for an identical request and refuses a changed request.")
+          description="Start a bounded disposable validation campaign for a pull request and return its campaign_id immediately (add wait=true to wait up to 45 s for a quick result; the campaign never stops because a wait ends or the client disconnects). Pins the PR head/base, creates an isolated disposable workspace without publication authority, optionally applies overlay_patch, runs the requested profiles (default python-pytest; for playwright-spec, supply up to eight paths or path::literal title selectors in profile_selectors; each gets its own run, or omit selectors for a configured default) and an optional headless browser scenario, collects evidence, and releases the workspace when finished (or keeps it for publication when propose_push=true and everything passed; that only prepares a plan). It executes code on the isolated runner and writes local campaign state, so a host may ask you to approve it once; it makes no GitHub write. A campaign in which nothing ran is reported as 'completed', never 'passed'. Poll campaign_status; it names the running child run, whose live events test_result streams. idempotency_key (scoped to you and the repository) replays the same campaign for an identical request and refuses a changed request.")
     def validation_campaign(
         repo: str,
         number: Number,

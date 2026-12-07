@@ -190,7 +190,38 @@ port = 8765
 ready_path = "/index.html"
 ```
 
-### Exact changes a staging deployment would need (none were made)
+### Browser policies and execution
+
+The GitHub repository allowlist and the execution policy are checked independently. An operator can add
+`[repos."owner/*"]` using the browser-only template in `deploy/policies/policy.toml`. A wildcard applies
+only when there is no exact entry. An exact entry can explicitly set `inherit_browser = true` to take
+missing browser profile settings from its owner policy. Its own profile settings take precedence.
+Owner policies cannot grant custom application commands, custom spec launchers, dependency preparation,
+general execution or publication authority. For a browser scenario, configure a static root or a named
+application launch on the exact repository.
+
+Use `workspace_read(file_kind="playwright")` on a pinned workspace to discover candidate specs,
+configuration files and the policy launchers. It also reports whether each file is within the policy.
+The inventory can include other frameworks' similarly named specs. Select an applicable file through
+`test_run(profile="playwright-spec")` on an exact PR head or prospective merge, or through `workspace_run`
+on an exact workspace version. Use `path::literal title` or the separate `test_title` argument to
+select a test. Omit selectors if the policy sets `default_spec` or lists exactly one approved spec.
+`validation_campaign` accepts up to eight Playwright selections for the same profile and stops at
+the first unsuccessful run.
+
+A repository with one conventional root Playwright configuration can use the runner's installed
+Playwright CLI. Set `config` explicitly when the configuration is elsewhere or when multiple root
+configs exist. An exact policy can use `[repos."owner/repo".playwright-spec.suites."tests/e2e/feature"]`
+with its own `config`, optional `launcher` and optional `needs_env`. The most specific suite directory
+controls the invocation for that spec. A custom Python launcher runs inside the isolated container and
+must forward the supplied Playwright CLI options, including the config and reporter. A suite that
+requires Python dependencies must explicitly enable approved requirements. Browser tests always run
+without external network access.
+
+Use `browser_run(workspace_id, expected_version, steps)` for scripted Chromium interactions, or
+`validation_campaign(browser_scenario=[...], profiles=[])` for the same contract against a pinned PR.
+
+### Staging deployment checks
 
 1. Build the runner image from `deploy/runner/image/Containerfile` on or for the runner VM, load it, and set
    `REMOTEGEAR_RUNNER_IMAGE` (root-owned `runner.env`) to its digest. Run `remotegear-runner check` on the VM; it must report

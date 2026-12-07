@@ -1072,6 +1072,7 @@ def _run_playwright_spec(spec):
         "PLAYWRIGHT_BROWSERS_PATH": os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/ms-playwright"),
         "NODE_PATH": "/usr/local/lib/node_modules",
         "NODE_ENV": "test",
+        "npm_config_offline": "true",
     }
     if os.path.exists(ENV_SITE):
         env["PYTHONPATH"] = ENV_SITE
@@ -1092,10 +1093,26 @@ def _run_playwright_spec(spec):
             pass
 
     pw_cfg = spec.get("playwright_spec") or {}
-    launcher_rel = pw_cfg.get("launcher", "tests/e2e/notes-qa/run_notes_qa.py")
-    launcher = os.path.join(WORK, launcher_rel)
-    if not os.path.isfile(launcher):
-        report["error"] = {"stage": "startup", "message": f"Launcher script not found in repository: {launcher_rel}"}
+    launcher_rel = pw_cfg.get("launcher")
+    config_rel = pw_cfg.get("config")
+    if not config_rel:
+        configs = [name for name in pw_cfg.get("config_candidates", ()) if os.path.isfile(os.path.join(WORK, name))]
+        if len(configs) != 1:
+            report["error"] = {"stage": "configuration", "message":
+                "No root Playwright config found. Ask the operator to set the repository's config path."
+                if not configs else "Multiple root Playwright configs found. Ask the operator to choose the config in policy."}
+            return report
+        config_rel = configs[0]
+    for label, path in (("config", config_rel), ("launcher", launcher_rel)):
+        if path and not _playwright_source_file(path):
+            report["error"] = {"stage": "configuration", "message":
+                f"Playwright {label} is missing or not a regular file in the tested tree: {path}. Check the repository policy."}
+            return report
+
+    cli = "/usr/local/lib/node_modules/@playwright/test/cli.js"
+    if not os.path.isfile(cli):
+        report["error"] = {"stage": "dependency", "message":
+            "The runner image lacks @playwright/test. Ask the operator to verify the installed runner tooling."}
         return report
 
     # Write Playwright reporter script
@@ -1112,18 +1129,22 @@ def _run_playwright_spec(spec):
     env["PLAYWRIGHT_JSON_OUTPUT_FILE"] = report_json
     env["NOTES_QA_OUTPUT_DIR"] = report_dir
 
-    argv = [sys.executable, launcher]
+    argv = [sys.executable, os.path.join(WORK, launcher_rel)] if launcher_rel else ["node", cli, "test"]
     parsed_selectors = pw_cfg.get("parsed_selectors") or []
     selectors = spec.get("selectors") or []
     if len(parsed_selectors) != 1 or len(selectors) != 1:
         report["error"] = {"stage": "collection", "message": "Playwright requires exactly one selector."}
         return report
     sel = parsed_selectors[0]
-    argv.append(sel["spec_path"])
+    if not _playwright_source_file(sel["spec_path"]):
+        report["error"] = {"stage": "collection", "message":
+            f"Spec is missing or not a regular file in the tested tree: {sel['spec_path']}. Use workspace_read to find a policy-authorized path."}
+        return report
+    argv.extend([f"--config={os.path.join(WORK, config_rel)}", "/" + re.escape(sel["spec_path"]) + "$"])
     title = sel.get("test_title")
     if title:
         escaped_title = re.sub(r"([.*+?^${}()|[\]\\])", r"\\\1", title)
-        argv += ["-g", f"(?:^| ){escaped_title}(?: |$)"]
+        argv += ["-g", f"(?:^| ){escaped_title}$"]
     argv.append(f"--reporter={reporter_path},json")
 
     log, started = _Log(), time.monotonic()
@@ -1196,6 +1217,7 @@ def _run_playwright_spec(spec):
         "duration_seconds": round(time.monotonic() - started, 3),
         "log": rendered_log,
         "server_log": server_log if server_log else None,
+        "config": config_rel,
     })
 
     # Parse JSON report
@@ -1204,20 +1226,35 @@ def _run_playwright_spec(spec):
             with open(report_json, "r", encoding="utf-8") as f:
                 pw_data = json.load(f)
             report["playwright"] = _parse_playwright_json(pw_data, selectors[0])
+            if report["playwright"]["counts"]["errors"] and _playwright_missing_dependency(
+                "\n".join(report["playwright"]["errors"])
+            ):
+                report["error"] = {"stage": "dependency", "message":
+                    "A Playwright dependency is unavailable in the isolated runner. See the run log for the missing dependency."}
         except Exception as exc:
             report["error"] = {"stage": "malformed_report", "message": f"Malformed Playwright report: {exc}"}
     else:
         # Check why report.json was not generated
         if "Scratch server exited during startup" in log_text or "did not become ready" in log_text:
             report["error"] = {"stage": "startup", "message": "Application server failed during startup or readiness wait."}
-        elif "No module named" in log_text or "Cannot find module" in log_text:
-            report["error"] = {"stage": "dependency", "message": "Missing dependency required for test execution."}
+        elif _playwright_missing_dependency(log_text):
+            report["error"] = {"stage": "dependency", "message":
+                "A Playwright dependency is unavailable in the isolated runner. See the run log and ask the operator to approve the required dependencies."}
         elif timed_out:
             pass
         else:
             report["error"] = {"stage": "missing_report", "message": f"Playwright launcher exited with status {proc.returncode} without a JSON report."}
 
     return report
+
+
+def _playwright_source_file(path):
+    source = os.path.join(WORK, path)
+    return os.path.realpath(source) == source and os.path.isfile(source)
+
+
+def _playwright_missing_dependency(log):
+    return any(marker in log for marker in ("No module named", "Cannot find module", "Cannot find package", "Executable doesn't exist"))
 
 
 def main(argv):

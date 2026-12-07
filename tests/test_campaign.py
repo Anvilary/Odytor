@@ -463,3 +463,20 @@ def test_campaign_propose_push_cleans_up_on_failure(test_env, monkeypatch):
     assert result["status"] == "failed"
     assert result["push_plan"] is None
     assert result["workspace_cleaned"] is True
+
+
+def test_campaign_playwright_selection_is_bounded_and_validates_every_path():
+    from remotegear.campaign import MAX_PLAYWRIGHT_RUNS, _playwright_campaign_selectors
+    from remotegear.profile import PLAYWRIGHT_SPEC_PROFILE, ProfileError, RepoPolicy
+
+    profile = PLAYWRIGHT_SPEC_PROFILE
+    policy = RepoPolicy("owner/repo", profile, ("tests",), "", "", {
+        profile: {"spec_dirs": ("tests/e2e",), "default_spec": "tests/e2e/a.spec.ts"},
+    })
+    specs = ["tests/e2e/a.spec.ts", "tests/e2e/b.spec.ts::a literal title"]
+    assert _playwright_campaign_selectors(policy, None) == [[specs[0]]]
+    assert _playwright_campaign_selectors(policy, specs) == [[spec] for spec in specs]
+    with pytest.raises(ProfileError, match="approved"):
+        _playwright_campaign_selectors(policy, [specs[0], "outside.spec.ts"])
+    with pytest.raises(ProfileError, match="up to"):
+        _playwright_campaign_selectors(policy, [specs[0]] * (MAX_PLAYWRIGHT_RUNS + 1))

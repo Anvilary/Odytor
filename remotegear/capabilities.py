@@ -23,7 +23,8 @@ from remotegear import __version__
 from remotegear.authorization import AUTHORIZATION_MODEL
 from remotegear.config import Settings
 from remotegear import browser_spec
-from remotegear.profile import BROWSER_PROFILE, REGISTRY, RepoPolicy
+from remotegear.profile import BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, REGISTRY, RepoPolicy
+from remotegear.run_tests import DIRECT_PROFILES
 from remotegear.sandbox import profile_availability
 
 # Tools that cannot work without a configured runner; the server registers them either way and explains why.
@@ -185,7 +186,7 @@ def describe(
     runs = cfg.testing
     repo_key = repo.strip().casefold() if repo else None
     repo_allowed = cfg.is_repo_allowed(repo) if repo else None
-    policy = policies.get(repo_key) if repo_key else None
+    policy = policies.get(repo_key) if repo_key and repo_allowed else None
     if runs is None:
         runner_state: dict[str, Any] = {"state": "not_configured"}
     elif runner_facts is not None:
@@ -231,6 +232,8 @@ def describe(
         executes_code=False, tools=[t for t in WORKSPACE_TOOLS if t in operations and t != "workspace_run"])
 
     profiles = []
+    browser_settings = policy.extra.get(BROWSER_PROFILE, {}) if policy else {}
+    app_configured = bool(browser_settings.get("serve"))
     for name, spec in sorted(REGISTRY.items()):
         seen = runner_profiles.get(name) if isinstance(runner_profiles.get(name), dict) else {}
         installed_on_runner = seen.get("installed") if "installed" in seen else None
@@ -268,6 +271,25 @@ def describe(
                 row["missing_tools"] = missing_tools
             if unobserved_tools:
                 row["unobserved_tools"] = unobserved_tools
+        if name in DIRECT_PROFILES:
+            row["routes"] = ["test_run", "workspace_run", "validation_campaign"]
+        elif name == BROWSER_PROFILE:
+            row["routes"] = ["browser_run", "validation_campaign.browser_scenario"]
+            if enabled_for_repo:
+                row["application_launch_configured"] = app_configured
+                row["application_profiles"] = sorted(browser_settings.get("profiles", {}))
+                if not app_configured:
+                    row["qualified_for_repo"] = False
+        else:
+            row["routes"] = ["workspace_run"]
+        if name == PLAYWRIGHT_SPEC_PROFILE and enabled_for_repo:
+            table = policy.extra.get(name, {})
+            row["tree_verification"] = "Use workspace_read(file_kind='playwright') on the exact workspace tree."
+            row["default_spec"] = table.get("default_spec")
+            row["config"] = table.get("config")
+            row["launcher"] = table.get("launcher")
+            if prof_qualified is True:
+                row["qualified_for_repo"] = None
         profiles.append(row)
 
     browser_installed = (runner_profiles.get(BROWSER_PROFILE) or {}).get("installed") if runner_profiles else None
@@ -275,13 +297,15 @@ def describe(
     browser_op = (browser_installed if (runner_facts is not None and runner_state.get("state") == "ok") else None)
     browser = _capability(
         "browser", implemented=True, installed=browser_installed if runner_facts is not None else True,
-        configured=runs is not None and (policy is None or BROWSER_PROFILE in policy.profiles),
+        configured=runs is not None and (repo is None or app_configured),
         operational=browser_op, authorized=browser_auth,
-        qualified=(None if repo is None else (False if (browser_auth is False or browser_installed is False) else (True if (browser_auth and browser_op is True) else None))),
+        qualified=(None if repo is None else (False if (browser_auth is False or not app_configured or browser_installed is False) else (True if (browser_auth and browser_op is True) else None))),
         reason=("The isolated runner is not configured." if runs is None else
                 f"The maintainer policy does not enable browser-playwright for '{repo}'." if policy is not None and BROWSER_PROFILE not in policy.profiles else
+                "The repository has no configured application launch." if browser_auth and not app_configured else
                 "The runner image lacks Chromium or Playwright." if browser_installed is False else None),
         engine="chromium", executes_code=True, isolation="container: no network, read-only root, no capabilities",
+        policy_source=policy.repo if policy else None,
         **({"limits": {"max_new_steps": browser_spec.MAX_STEPS, "max_session_steps": browser_spec.MAX_SESSION_STEPS,
                        "max_screenshots_per_run": browser_spec.MAX_SCREENSHOTS, "max_mocks": browser_spec.MAX_MOCKS},
             "video": {"opt_in": True, "format": "video/webm", "delivery": "base64_chunks", "unsupported": ["inline playback"]},

@@ -20,14 +20,16 @@ from remotegear.github import GitHubClient, validate_repo, validate_sha
 from remotegear.jobs import TERMINAL, JobService, QueuedJob, new_run_id
 from remotegear.overlay import apply_overlay, validate_overlay
 from remotegear.pr_conflicts import inspect_merge
-from remotegear.profile import (NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY,
+from remotegear.profile import (BROWSER_PROFILE, NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY,
                                 REPO_TASK_PROFILE, SANDBOX_EXEC_PROFILE, ProfileError, RepoPolicy,
-                                validate_node_selectors, validate_playwright_spec_selectors,
+                                playwright_settings_for_path,
+                                validate_node_selectors, validate_path_selectors, validate_playwright_spec_selectors,
                                 validate_sandbox_exec_request, validate_selectors, validate_task_request)
 
 MODES = ("head", "prospective_merge")
 SCHEMA = 1
 MAX_SUBMIT_WAIT_SECONDS = 45.0
+DIRECT_PROFILES = tuple(p for p in PROFILES if p not in {BROWSER_PROFILE, REPO_TASK_PROFILE, SANDBOX_EXEC_PROFILE})
 
 
 def run_request_digest(**fields: Any) -> str:
@@ -71,8 +73,8 @@ def _iso(epoch: float | None) -> str | None:
     return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat(timespec="seconds") if epoch else None
 
 
-def _validate_request(repo: str, number: int, expected_head: str, profile: str, selectors: Any, mode: str,
-                      expected_base: str | None, policy: RepoPolicy | None) -> tuple[str, tuple[str, ...]]:
+def _validate_request(repo: str, number: int, expected_head: str, profile: str, mode: str,
+                      expected_base: str | None, policy: RepoPolicy | None) -> None:
     validate_repo(repo)
     validate_sha(expected_head, "expected_head")
     if type(number) is not int or number <= 0:
@@ -89,12 +91,14 @@ def _validate_request(repo: str, number: int, expected_head: str, profile: str, 
         raise ValidationError("expected_base is only valid with mode='prospective_merge'.")
     if policy is None:
         raise SecurityError("This repository has no maintainer test policy and cannot be tested.")
-    if policy.profile != profile:
-        raise ValidationError(f"Repository policy requires profile '{policy.profile}'.")
-    try:
-        return profile, validate_selectors(selectors, policy.test_dirs)
-    except ProfileError as exc:
-        raise ValidationError(str(exc)) from exc
+    if profile == BROWSER_PROFILE:
+        raise ValidationError("Use browser_run(workspace_id, expected_version, steps), or validation_campaign with browser_scenario and profiles=[].")
+    if profile == REPO_TASK_PROFILE:
+        raise ValidationError("Use workspace_run(workspace_id, expected_version, profile='repo-task', task=<approved task>).")
+    if profile == SANDBOX_EXEC_PROFILE:
+        raise ValidationError("Use workspace_run(workspace_id, expected_version, profile='sandbox-exec', command=[...]) or provide script and script_language.")
+    if profile not in policy.profiles:
+        raise ValidationError(f"The maintainer policy for this repository enables: {', '.join(policy.profiles)}.")
 
 
 def _require_pull_access(client: GitHubClient, repo: str) -> None:
@@ -108,14 +112,20 @@ def _require_pull_access(client: GitHubClient, repo: str) -> None:
 
 def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head: str, *,
                     service: JobService, policies: dict[str, RepoPolicy], owner: str, cfg: RunSettings,
-                    profile: str = PROFILE_NAME, selectors: Any = None, mode: str = "head",
+                    profile: str = PROFILE_NAME, selectors: Any = None, test_title: str | None = None, mode: str = "head",
                     expected_base: str | None = None, test_overlay: str | None = None,
                     wait_seconds: float = 0.0, wait_mode: str = "completion",
                     idempotency_key: str | None = None) -> dict[str, Any]:
     policy = policies.get(repo.strip().casefold())
-    profile, selected = _validate_request(repo, number, expected_head, profile, selectors, mode, expected_base, policy)
+    _validate_request(repo, number, expected_head, profile, mode, expected_base, policy)
+    try:
+        test_dirs, selected, profile_fields = execution_inputs(policy, profile, selectors, test_title)
+    except ProfileError as exc:
+        raise ValidationError(str(exc)) from exc
     summary = None
     if test_overlay is not None:
+        if profile != PROFILE_NAME:
+            raise ValidationError("test_overlay is for python-pytest. Use validation_campaign with overlay_patch for other profiles.")
         summary = validate_overlay(test_overlay, policy.test_dirs, max_bytes=cfg.max_overlay_bytes)
     expected_head = validate_sha(expected_head)
     expected_base = validate_sha(expected_base) if expected_base else None
@@ -171,8 +181,8 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
                 "profile": profile, "profile_version": PROFILES[profile], "status": "queued",
                 "requested": {"head": expected_head, "base": expected_base},
                 "revisions": revisions, "trees": trees, "overlay": overlay, "selectors": list(selected),
-                "test_dirs": list(policy.test_dirs), "timeout_seconds": cfg.default_timeout,
-                "requirements_sha256": policy.requirements_sha256,
+                "test_dirs": list(test_dirs), "timeout_seconds": cfg.default_timeout,
+                "requirements_sha256": dependency_digest(policy, profile_fields),
                 "idempotency_key": idempotency_key, "request_digest": req_digest,
                 "timestamps": {"created_at": now, "started_at": None, "finished_at": None},
                 "expires_at": now + cfg.retention_hours * 3600, "result": None}
@@ -197,10 +207,12 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
             trees["effective_tree"] = effective
             record["artifact"] = work.export_tree(effective, spool / "source.tar", max_bytes=cfg.max_source_bytes)
             verify_context(client, repo, number, context)
+        if "playwright_spec" in profile_fields:
+            record["playwright_spec"] = profile_fields["playwright_spec"]
         header = {"schema": 1, "job_id": run_id, "repo": repo, "profile": profile, "profile_version": PROFILES[profile],
-                  "test_dirs": list(policy.test_dirs), "selectors": list(selected),
+                  "test_dirs": list(test_dirs), "selectors": list(selected),
                   "overlay_paths": list(summary.test_files) if summary else [],
-                  "requirements": policy.requirements, "timeout_seconds": cfg.default_timeout}
+                  "timeout_seconds": cfg.default_timeout, **profile_fields}
         service.enqueue(record, QueuedJob(run_id, spool, header, cfg.default_timeout))
         reserved = False
         return _wait_after_submit(service, record, owner, wait_seconds=wait_seconds, wait_mode=wait_mode)
@@ -214,11 +226,63 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
 def workspace_playwright_selectors(policy: RepoPolicy, selectors: Any, test_title: str | None = None):
     table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {})
     specs = table.get("specs", ())
-    if test_title:
-        default = specs if len(specs) == 1 else ()
-        selectors = [f"{s}::{test_title}" if "::" not in s else s for s in (selectors or default)]
-    return validate_playwright_spec_selectors(selectors, allowed_specs=specs,
+    if selectors is None or selectors == []:
+        default = table.get("default_spec")
+        if default is None:
+            raise ProfileError("Select one Playwright spec from workspace_read(file_kind='playwright'), or ask the operator to set default_spec.")
+        selectors = [default]
+    canonical, parsed = validate_playwright_spec_selectors(selectors, allowed_specs=specs,
                                               allowed_dirs=table.get("spec_dirs", ()), test_dirs=policy.test_dirs)
+    if test_title is None:
+        return canonical, parsed
+    if not isinstance(test_title, str) or not test_title.strip():
+        raise ProfileError("test_title must be a non-empty literal title.")
+    if parsed[0]["test_title"] is not None:
+        raise ProfileError("Supply the title with test_title or in the selector using '::', once.")
+    return validate_playwright_spec_selectors(
+        [f"{canonical[0]}::{test_title}"], allowed_specs=specs,
+        allowed_dirs=table.get("spec_dirs", ()), test_dirs=policy.test_dirs,
+    )
+
+
+def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_title: str | None):
+    """Resolve selectors and runner fields shared by PR and workspace execution."""
+    spec = REGISTRY[profile]
+    dirs = policy.test_dirs
+    fields: dict[str, Any] = {"requirements": ""}
+    if test_title is not None and profile != PLAYWRIGHT_SPEC_PROFILE:
+        raise ProfileError("test_title is only supported by playwright-spec.")
+    if spec.kind == "pytest":
+        selected = validate_selectors(selectors, dirs)
+        fields["requirements"] = policy.requirements
+    elif spec.kind == "node_test":
+        dirs = policy.extra.get(NODE_PROFILE, {}).get("test_dirs", dirs)
+        selected = validate_node_selectors(selectors, dirs)
+    elif spec.kind == "playwright_spec":
+        table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {})
+        selected, parsed = workspace_playwright_selectors(policy, selectors, test_title)
+        settings = playwright_settings_for_path(table, parsed[0]["spec_path"])
+        fields["playwright_spec"] = {
+            "launcher": settings.get("launcher"), "config": settings.get("config"),
+            "specs": list(table.get("specs", ())), "spec_dirs": list(table.get("spec_dirs", ())),
+            "parsed_selectors": parsed,
+        }
+        if settings.get("needs_env"):
+            fields["requirements"] = policy.requirements
+    else:
+        selected = validate_path_selectors(selectors)
+    if spec.runtime == "node" and "node-deps" in policy.extra:
+        fields["node_deps"] = {k: v for k, v in policy.extra["node-deps"].items()
+                               if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url"}}
+    return dirs, selected, fields
+
+
+def dependency_digest(policy: RepoPolicy, fields: dict[str, Any]) -> str:
+    if fields["requirements"]:
+        return policy.requirements_sha256
+    if fields.get("node_deps"):
+        return policy.extra["node-deps"]["sha256"]
+    return ""
 
 
 def list_test_runs(client: GitHubClient, repo: str, number: int, expected_head: str, *,
@@ -264,24 +328,18 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
         raise ValidationError(f"Unknown execution profile '{profile}'. Available: {', '.join(PROFILES)}.")
     spec = REGISTRY[profile]
     if spec.kind == "browser":
-        raise ValidationError("Browser scenarios run through browser_run, not workspace_run.")
+        raise ValidationError("Use browser_run(workspace_id, expected_version, steps), or validation_campaign with browser_scenario and profiles=[].")
     if profile not in policy.profiles:
         raise ValidationError(f"The maintainer policy for this repository enables: {', '.join(policy.profiles)}.")
     task_spec: dict[str, Any] | None = None
     exec_spec: dict[str, Any] | None = None
     run_timeout = cfg.default_timeout
     try:
-        parsed_selectors = []
-        if spec.kind == "node_test":
-            test_dirs = policy.extra.get(NODE_PROFILE, {}).get("test_dirs", policy.test_dirs)
-            selected = validate_node_selectors(selectors, test_dirs)
-        elif spec.kind == "playwright_spec":
-            cfg_table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {})
-            selected, parsed_selectors = workspace_playwright_selectors(policy, selectors, test_title)
-            test_dirs = cfg_table.get("spec_dirs", policy.test_dirs)
-        elif spec.kind == "pytest":
-            test_dirs = policy.test_dirs
-            selected = validate_selectors(selectors, test_dirs)
+        profile_fields: dict[str, Any] = {"requirements": ""}
+        if profile in DIRECT_PROFILES:
+            test_dirs, selected, profile_fields = execution_inputs(policy, profile, selectors, test_title)
+        elif test_title is not None:
+            raise ProfileError("test_title is only supported by playwright-spec.")
         elif spec.kind == "repo_task":
             test_dirs = policy.test_dirs
             task_spec = validate_task_request(policy, task, extra_args, max_timeout=cfg.max_timeout)
@@ -295,10 +353,6 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             )
             run_timeout = exec_spec["timeout_seconds"]
             selected = ()
-        else:
-            test_dirs = policy.test_dirs
-            from remotegear.profile import validate_path_selectors
-            selected = validate_path_selectors(selectors)
     except ProfileError as exc:
         raise ValidationError(str(exc)) from exc
     current = workspaces.get(workspace_id, owner, operation="execute")
@@ -330,18 +384,18 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
                                     max_bytes=cfg.max_source_bytes, attach_run=run_id)
         ws = taken["record"]
         now = service.clock()
-        explicit_py_env = bool((task_spec and task_spec["needs_env"]) or (exec_spec and exec_spec["needs_env"]))
-        needs_py_env = bool(spec.needs_env or explicit_py_env)
-        needs_node_env = bool(
-            (spec.runtime == "node" and "node-deps" in policy.extra)
-            or (task_spec and task_spec["needs_node_env"])
-            or (exec_spec and exec_spec["needs_node_env"])
-        )
-        node_deps_cfg = policy.extra.get("node-deps") if needs_node_env else None
-        if explicit_py_env and not policy.requirements:
-            raise ValidationError("This profile or task requires approved Python requirements in the repository policy.")
-        if needs_node_env and not node_deps_cfg:
-            raise ValidationError("This task or command requires an approved [node-deps] table in the repository policy.")
+        task_execution = task_spec or exec_spec
+        if task_execution and task_execution["needs_env"]:
+            if not policy.requirements:
+                raise ValidationError("This profile or task requires approved Python requirements in the repository policy.")
+            profile_fields["requirements"] = policy.requirements
+        if task_execution and task_execution["needs_node_env"]:
+            node_deps = policy.extra.get("node-deps")
+            if not node_deps:
+                raise ValidationError("This task or command requires an approved [node-deps] table in the repository policy.")
+            if not profile_fields["requirements"]:
+                profile_fields["node_deps"] = {k: v for k, v in node_deps.items()
+                                               if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url"}}
         record: dict[str, Any] = {
             "schema": SCHEMA, "kind": "workspace", "run_id": run_id, "owner": owner, "repo": repo, "pr": ws["pr"], "mode": "workspace",
             "profile": profile, "profile_version": PROFILES[profile], "status": "queued",
@@ -351,7 +405,7 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             "overlay": {"supplied": False, "applied": False, "sha256": None, "paths": [], "patch_status": "none",
                         "committed": False, "pushed": False},
             "selectors": list(selected), "test_dirs": list(test_dirs), "timeout_seconds": run_timeout,
-            "requirements_sha256": policy.requirements_sha256 if needs_py_env else (node_deps_cfg["sha256"] if node_deps_cfg else ""),
+            "requirements_sha256": dependency_digest(policy, profile_fields),
             "artifact": taken["artifact"],
             "idempotency_key": idempotency_key, "request_digest": req_digest,
             "timestamps": {"created_at": now, "started_at": None, "finished_at": None},
@@ -359,16 +413,8 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
         header: dict[str, Any] = {
             "schema": 1, "job_id": run_id, "repo": repo, "profile": profile, "profile_version": PROFILES[profile],
             "test_dirs": list(test_dirs), "selectors": list(selected), "overlay_paths": [],
-            "requirements": policy.requirements if needs_py_env else "", "timeout_seconds": run_timeout,
+            "timeout_seconds": run_timeout, **profile_fields,
         }
-        if node_deps_cfg and not needs_py_env:
-            header["node_deps"] = {
-                "manager": node_deps_cfg["manager"],
-                "package_json": node_deps_cfg["package_json"],
-                "lockfile": node_deps_cfg["lockfile"],
-                "allow_lifecycle_scripts": node_deps_cfg["allow_lifecycle_scripts"],
-                "registry_url": node_deps_cfg.get("registry_url"),
-            }
         if task_spec is not None:
             header["task_name"] = task_spec["name"]
             header["argv"] = task_spec["argv"]
@@ -382,17 +428,8 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             if exec_spec.get("script") is not None:
                 header["script"] = exec_spec["script"]
             record["sandbox_exec"] = {"argv": exec_spec["argv"], "cwd": exec_spec["cwd"], "has_script": exec_spec.get("script") is not None}
-        if spec.kind == "playwright_spec":
-            cfg_table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {})
-            pw_header = {
-                "launcher": cfg_table.get("launcher", "tests/e2e/notes-qa/run_notes_qa.py"),
-                "config": cfg_table.get("config", "tests/e2e/notes-qa/playwright.config.js"),
-                "specs": list(cfg_table.get("specs", ())),
-                "spec_dirs": list(cfg_table.get("spec_dirs", ())),
-                "parsed_selectors": parsed_selectors,
-            }
-            header["playwright_spec"] = pw_header
-            record["playwright_spec"] = pw_header
+        if "playwright_spec" in profile_fields:
+            record["playwright_spec"] = profile_fields["playwright_spec"]
         service.enqueue(record, QueuedJob(run_id, spool, header, run_timeout))
         reserved = False
         return _wait_after_submit(service, record, owner, wait_seconds=wait_seconds, wait_mode=wait_mode, workspaces=workspaces)

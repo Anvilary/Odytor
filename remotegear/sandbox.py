@@ -631,7 +631,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
             return job
         if spec.kind == "playwright_spec":
-            from remotegear.profile import validate_playwright_spec_selectors, validate_repo_path
+            from remotegear.profile import PLAYWRIGHT_CONFIG_NAMES, validate_playwright_spec_selectors, validate_repo_path
             pw_cfg = header.get("playwright_spec") if isinstance(header.get("playwright_spec"), dict) else {}
             selected, parsed = validate_playwright_spec_selectors(
                 header.get("selectors"),
@@ -640,11 +640,12 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                 test_dirs=tuple(dirs),
             )
             job["selectors"] = list(selected)
-            launcher = pw_cfg.get("launcher", "tests/e2e/notes-qa/run_notes_qa.py")
-            config = pw_cfg.get("config", "tests/e2e/notes-qa/playwright.config.js")
+            launcher = pw_cfg.get("launcher")
+            config = pw_cfg.get("config")
             job["playwright_spec"] = {
-                "launcher": validate_repo_path(launcher),
-                "config": validate_repo_path(config),
+                "launcher": validate_repo_path(launcher) if launcher is not None else None,
+                "config": validate_repo_path(config) if config is not None else None,
+                "config_candidates": PLAYWRIGHT_CONFIG_NAMES,
                 "parsed_selectors": parsed,
             }
             req = header.get("requirements")

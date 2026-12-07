@@ -47,6 +47,7 @@ DEFAULT_RETENTION_HOURS = 48.0
 PLAN_RELEASE_SECONDS = 2 * 3600   # a retained publication workspace is released this long after a campaign ends, once its plan is no longer usable
 _MAINTAIN_INTERVAL = 30.0
 _IDX = re.compile(r"^idx_[0-9a-f]{40}\.id$")
+MAX_PLAYWRIGHT_RUNS = 8
 
 
 class CampaignStopped(Exception):
@@ -395,12 +396,26 @@ class CampaignStore:
         return plan.get("state") in {"applied", "rejected"} or (plan.get("state") == "pending" and plan.get("expires_at", 0) <= plans.clock())
 
 
+def _playwright_campaign_selectors(policy: RepoPolicy, selectors: list[str] | None) -> list[list[str]]:
+    if not selectors:
+        selected, _ = workspace_playwright_selectors(policy, selectors)
+        return [list(selected)]
+    if len(selectors) > MAX_PLAYWRIGHT_RUNS:
+        raise ProfileError(f"Select up to {MAX_PLAYWRIGHT_RUNS} Playwright specs or titles per campaign.")
+    runs = [list(workspace_playwright_selectors(policy, [selector])[0]) for selector in selectors]
+    if len({run[0] for run in runs}) != len(runs):
+        raise ProfileError("Select each Playwright spec or title once per campaign.")
+    return runs
+
+
 def preflight_campaign(client: GitHubClient, repo: str, number: int, *, expected_head: str | None, expected_base: str | None,
                        mode: str, profiles: list[str] | None, policies: dict[str, RepoPolicy], propose_push: bool,
                        commit_message: str | None, plans: Any | None, idempotency_key: str | None,
                        profile_selectors: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """Everything that can be refused before any state exists. Returns the resolved profiles and live revisions."""
     requested_profiles = ["python-pytest"] if profiles is None else list(profiles)
+    if len(requested_profiles) != len(set(requested_profiles)):
+        raise ValidationError("Select each execution profile once. For multiple Playwright specs, use profile_selectors.")
     if idempotency_key is not None:
         if not isinstance(idempotency_key, str) or not (1 <= len(idempotency_key) <= 128) or not re.match(r"^[a-zA-Z0-9_.-]+$", idempotency_key):
             raise ValidationError("idempotency_key must be 1-128 alphanumeric, underscore, dot, or hyphen characters.")
@@ -415,7 +430,9 @@ def preflight_campaign(client: GitHubClient, repo: str, number: int, *, expected
         if prof not in PROFILES:
             raise ValidationError(f"Unknown execution profile '{prof}'. Available: {', '.join(PROFILES)}.")
         if REGISTRY[prof].kind == "browser":
-            raise ValidationError("Browser profile must be specified via browser_scenario, not profiles list.")
+            raise ValidationError("Provide browser_scenario=[...] and profiles=[] for a scenario-only campaign.")
+        if REGISTRY[prof].kind in {"repo_task", "sandbox_exec"}:
+            raise ValidationError(f"Use workspace_run with profile='{prof}' and supply an approved task or command/script.")
     policy = policies.get(repo.strip().casefold())
     if policy is None:
         raise SecurityError(f"Repository '{repo}' has no maintainer test policy.")
@@ -424,7 +441,7 @@ def preflight_campaign(client: GitHubClient, repo: str, number: int, *, expected
             raise ValidationError(f"Maintainer policy for '{repo}' does not enable profile '{prof}'. Enabled: {', '.join(policy.profiles)}.")
         if prof == PLAYWRIGHT_SPEC_PROFILE:
             try:
-                workspace_playwright_selectors(policy, (profile_selectors or {}).get(prof))
+                _playwright_campaign_selectors(policy, (profile_selectors or {}).get(prof))
             except ProfileError as exc:
                 raise ValidationError(str(exc)) from exc
     ctx = pr_context(client, repo, number, expected_head=expected_head, write=False)
@@ -566,13 +583,19 @@ def run_validation_campaign(
             persist()
 
         # Step 3: Run execution profiles sequentially
+        runs = []
         for prof in requested_profiles:
+            selectors = (profile_selectors or {}).get(prof)
+            selections = (_playwright_campaign_selectors(policies.get(repo.strip().casefold()), selectors)
+                          if prof == PLAYWRIGHT_SPEC_PROFILE else [selectors])
+            runs.extend((prof, prof if len(selections) == 1 else f"{prof}:{index}", selection)
+                        for index, selection in enumerate(selections, 1))
+        for prof, result_key, selectors in runs:
             if canceled():
                 raise CampaignStopped("canceled")
             if time.monotonic() >= deadline:
                 raise TimeoutError("Validation campaign exceeded total execution timeout.")
             step_t0 = time.monotonic()
-            selectors = (profile_selectors or {}).get(prof)
             sub = submit_workspace_run(repo, ws_id, expected_version, workspaces=workspaces, service=service, policies=policies, owner=owner,
                                        cfg=cfg.testing, profile=prof, selectors=selectors, admitted_campaign=True)
             run_id = sub["run_id"]
@@ -585,17 +608,17 @@ def run_validation_campaign(
             dur = round(time.monotonic() - step_t0, 3)
             if final is None:
                 _await_child_stop(service, run_id, owner)
-                record.steps.append({"name": f"profile:{prof}", "status": "timeout", "duration_seconds": dur, "run_id": run_id})
-                record.results[prof] = {"status": "timeout", "run_id": run_id}
+                record.steps.append({"name": f"profile:{result_key}", "status": "timeout", "duration_seconds": dur, "run_id": run_id})
+                record.results[result_key] = {"status": "timeout", "run_id": run_id, "selectors": selectors}
                 raise TimeoutError("Validation campaign exceeded total execution timeout.")
             if canceled():
                 raise CampaignStopped("canceled")
             executed += 1
             status = final.get("status", "unknown")
             res = final.get("result") or {}
-            record.steps.append({"name": f"profile:{prof}", "status": status, "duration_seconds": dur, "run_id": run_id,
+            record.steps.append({"name": f"profile:{result_key}", "status": status, "duration_seconds": dur, "run_id": run_id,
                                  "failure": res.get("failure") or final.get("failure")})
-            record.results[prof] = {"status": status, "run_id": run_id, "duration_seconds": dur,
+            record.results[result_key] = {"status": status, "run_id": run_id, "duration_seconds": dur, "selectors": selectors,
                                     "failure": res.get("failure") or final.get("failure"),
                                     "counts": res.get("counts") or final.get("counts"),
                                     "diagnostics_summary": res.get("diagnostics_summary") or final.get("diagnostics_summary")}
