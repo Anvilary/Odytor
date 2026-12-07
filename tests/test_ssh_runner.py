@@ -54,12 +54,24 @@ def as_runner(script):
               'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus HOME=/home/gp-runner sh -c ' + json.dumps(script))
 
 
+def runner_root():
+    configured = vm("sudo grep -E '^(REMOTEGEAR|ODYTOR|GIT_PLUS)_RUNNER_ROOT=' /etc/git-plus-runner/runner.env 2>/dev/null | head -n1").strip()
+    if '=' in configured:
+        return configured.split('=', 1)[1].strip().strip("'\"").rstrip('/')
+    found = as_runner(
+        'for d in remotegear-runner odytor-runner git-plus-runner; do '
+        'if [ -d "/home/gp-runner/.local/state/$d" ]; then echo "/home/gp-runner/.local/state/$d"; exit 0; fi; '
+        'done; echo "/home/gp-runner/.local/state/remotegear-runner"'
+    ).strip()
+    return found or '/home/gp-runner/.local/state/remotegear-runner'
+
+
 def containers():
-    return [n for n in as_runner("podman ps -a --format '{{.Names}}'").split() if n.startswith('gp-')]
+    return [n for n in as_runner("podman ps -a --format '{{.Names}}'").split() if n.startswith(('rg-', 'gp-'))]
 
 
 def workspaces():
-    return [n for n in as_runner('ls /home/gp-runner/.local/state/git-plus-runner/jobs 2>/dev/null').split() if n.startswith('job-')]
+    return [n for n in as_runner(f'ls {runner_root()}/jobs 2>/dev/null').split() if n.startswith('job-')]
 
 
 def wait_until(predicate, seconds=30):
@@ -150,7 +162,7 @@ def test_adversarial_fixture_inside_the_remote_boundary(tmp_path):
         import os, socket, pathlib, pytest
         def test_no_credentials():
             joined = " ".join(f"{k}={v}" for k, v in os.environ.items())
-            assert not any(m in joined for m in ("ODYTOR_RUNNER", "SSH_", "TOKEN", "XDG_RUNTIME_DIR", "DBUS", "GITHUB"))
+            assert not any(m in joined for m in ("REMOTEGEAR_RUNNER", "ODYTOR_RUNNER", "GIT_PLUS_RUNNER", "SSH_", "TOKEN", "XDG_RUNTIME_DIR", "DBUS", "GITHUB"))
         def test_unprivileged():
             assert os.getuid() == 65534
         def test_host_files_invisible():
@@ -207,7 +219,7 @@ def test_timeout_over_ssh_is_reported_and_cleaned(tmp_path):
 
 # --- the SSH account is not a shell ----------------------------------------------------------------
 
-@pytest.mark.parametrize('requested', ['id', 'cat /etc/passwd', 'touch /tmp/gp-pwned; echo $0', 'git-plus-runner check', '/bin/sh'])
+@pytest.mark.parametrize('requested', ['id', 'cat /etc/passwd', 'touch /tmp/gp-pwned; echo $0', 'remotegear-runner check', 'odytor-runner check', 'git-plus-runner check', '/bin/sh'])
 def test_requested_commands_never_run(requested):
     code, out, _ = exchange(b'', command=RUNNER + [requested], hold=False)
     text = out.decode(errors='replace')
@@ -291,9 +303,9 @@ def test_client_disconnect_mid_run_stops_the_container_and_removes_the_workspace
     proc = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     proc.stdin.write(raw_frame(header_for(run_id, timeout=120), (spool / 'source.tar').read_bytes()))
     proc.stdin.flush()
-    assert wait_until(lambda: any(n.startswith('gp-run-') for n in containers()), 60), 'the job never started'
+    assert wait_until(lambda: any(n.startswith('rg-run-') for n in containers()), 60), 'the job never started'
     started = time.monotonic()
-    proc.send_signal(signal.SIGKILL)  # the Odytor side dies abruptly: no clean SSH shutdown
+    proc.send_signal(signal.SIGKILL)  # the RemoteGear side dies abruptly: no clean SSH shutdown
     proc.wait()
     assert wait_until(lambda: not containers() and not workspaces(), 30)
     assert time.monotonic() - started < 30  # seconds, not the 180 s hard timeout
@@ -309,10 +321,10 @@ def test_duplicate_submission_is_rejected_and_does_not_disturb_the_first(tmp_pat
     first = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     first.stdin.write(raw_frame(header_for(run_id, timeout=60), artifact))
     first.stdin.flush()
-    assert wait_until(lambda: any(n.startswith('gp-run-') for n in containers()), 60)
+    assert wait_until(lambda: any(n.startswith('rg-run-') for n in containers()), 60)
     code, out, _ = exchange(raw_frame(header_for(run_id, timeout=60), artifact))
     assert json.loads(out)['setup_error']['stage'] == 'duplicate'
-    assert any(n.startswith('gp-run-') for n in containers())  # the first job still has its container
+    assert any(n.startswith('rg-run-') for n in containers())  # the first job still has its container
     result = json.loads(first.stdout.read())
     first.stdin.close()
     assert classify(result, ('tests',), SPEC, ())['status'] == 'passed'
@@ -324,8 +336,8 @@ def test_runner_process_killed_with_sigkill_leaves_no_orphan_after_housekeeping(
     proc = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     proc.stdin.write(raw_frame(header_for(run_id, timeout=120), artifact))
     proc.stdin.flush()
-    assert wait_until(lambda: any(n.startswith('gp-run-') for n in containers()), 60)
-    vm('sudo pkill -9 -u gp-runner -f "bin/(odytor|git-plus)-runner$"')  # the runner itself dies; nothing can clean up
+    assert wait_until(lambda: any(n.startswith('rg-run-') for n in containers()), 60)
+    vm('sudo pkill -9 -u gp-runner -f "bin/(remotegear|odytor|git-plus)-runner$"')  # the runner itself dies; nothing can clean up
     survivors = containers()
     assert survivors, 'expected the orphan to outlive the SIGKILLed runner (the defect this test documents)'
     report = json.loads(vm('cd /; sudo -u gp-runner /usr/local/libexec/git-plus-runner-entry gc'))
@@ -418,15 +430,14 @@ def test_result_survives_service_restart_and_client_reconnection(tmp_path):
 
 # --- dependency cache and disk pressure on the real runner host ---------------------------------------
 
-ENVS = '/home/gp-runner/.local/state/git-plus-runner/envs'
-
-
 def env_dirs():
-    return sorted(n for n in as_runner(f'ls -A {ENVS} 2>/dev/null').split() if not n.startswith('.') and '.' not in n)
+    envs_dir = f'{runner_root()}/envs'
+    return sorted(n for n in as_runner(f'ls -A {envs_dir} 2>/dev/null').split() if not n.startswith('.') and '.' not in n)
 
 
 def reset_envs():
-    as_runner(f'rm -rf {ENVS}/* {ENVS}/.prep-* {ENVS}/.evict-* 2>/dev/null; true')
+    envs_dir = f'{runner_root()}/envs'
+    as_runner(f'rm -rf {envs_dir}/* {envs_dir}/.prep-* {envs_dir}/.evict-* 2>/dev/null; true')
 
 
 def reqs(extra=''):
@@ -443,7 +454,7 @@ def test_cache_cold_warm_invalidation_and_corruption_recovery(tmp_path):
     changed = submit(tmp_path, OK, requirements=reqs('six==1.17.0\n'))[1]['environment']
     assert changed['cache_status'] == 'miss' and changed['cache_key'] != cold['cache_key']
     assert sorted(env_dirs()) == sorted({cold['cache_key'], changed['cache_key']})  # the old one is kept for other PRs
-    as_runner(f'rm -f {ENVS}/{cold["cache_key"]}/.gp-ready')  # a half-written or damaged environment
+    as_runner(f'rm -f {runner_root()}/envs/{cold["cache_key"]}/.gp-ready')  # a half-written or damaged environment
     healed = submit(tmp_path, OK, requirements=base)[1]
     assert healed['status'] == 'passed' and healed['environment']['cache_status'] == 'miss'  # never reused, rebuilt instead
 
@@ -453,7 +464,8 @@ def test_failed_preparation_is_cleaned_and_reported(tmp_path):
     bad = reqs('definitely-not-a-package-gp==9.9.9\n')
     _, out = submit(tmp_path, OK, requirements=bad)
     assert out['status'] == 'setup_error' and out['failure']['kind'] == 'prepare'
-    assert env_dirs() == [] and as_runner(f'ls -A {ENVS} | grep -c "^.prep-" || true').strip() == '0'
+    envs_dir = f'{runner_root()}/envs'
+    assert env_dirs() == [] and as_runner(f'ls -A {envs_dir} | grep -c "^.prep-" || true').strip() == '0'
 
 
 def test_concurrent_jobs_are_admitted_one_at_a_time_and_prepare_one_environment(tmp_path):
@@ -480,14 +492,19 @@ def test_disk_pressure_evicts_idle_environments_but_never_one_in_use(tmp_path):
     proc = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     proc.stdin.write(raw_frame(header_for(run_id, timeout=120, requirements=held), tar_bytes({'tests/test_a.py': 'import time\ndef test_a(): time.sleep(15)\n'})))
     proc.stdin.flush()
-    assert wait_until(lambda: any(n.startswith('gp-run-') for n in containers()), 60)  # `held` is now mounted by a live job
+    assert wait_until(lambda: any(n.startswith('rg-run-') for n in containers()), 60)  # `held` is now mounted by a live job
     held_keys = set(env_dirs()) - {idle_key}
     assert len(held_keys) == 1
-    vm("sudo sh -c 'echo ODYTOR_RUNNER_ENV_BUDGET_MIB=1 >> /etc/git-plus-runner/runner.env'")
+    orig_env = vm('sudo cat /etc/git-plus-runner/runner.env')
+    temp_env = '\n'.join(
+        line for line in orig_env.splitlines()
+        if not line.strip().startswith(('REMOTEGEAR_RUNNER_ENV_BUDGET_MIB=', 'ODYTOR_RUNNER_ENV_BUDGET_MIB=', 'GIT_PLUS_RUNNER_ENV_BUDGET_MIB='))
+    ) + '\nREMOTEGEAR_RUNNER_ENV_BUDGET_MIB=1\n'
+    vm("sudo tee /etc/git-plus-runner/runner.env >/dev/null <<'EOF'\n" + temp_env + "EOF")
     try:  # the housekeeping timer runs exactly this while jobs may be running
         report = json.loads(vm('cd /; sudo -u gp-runner /usr/local/libexec/git-plus-runner-entry gc'))['storage']
     finally:
-        vm("sudo sed -i '/ENV_BUDGET_MIB=1$/d' /etc/git-plus-runner/runner.env")
+        vm("sudo tee /etc/git-plus-runner/runner.env >/dev/null <<'EOF'\n" + orig_env + "EOF")
     result = json.loads(proc.stdout.read())
     proc.stdin.close()
     assert {e['key'] for e in report['evicted']} == {idle_key} and held_keys <= set(report['protected'])
@@ -503,12 +520,24 @@ def test_housekeeping_timer_is_installed_and_scheduled():
 # --- network policy and silent partitions -----------------------------------------------------------------
 
 EGRESS = '''import socket
-for name, (host, port) in {"public": ("pypi.org", 443), "gateway": ("10.0.2.2", 22), "private": ("192.168.0.1", 80), "metadata": ("169.254.169.254", 80)}.items():
-    s = socket.socket(); s.settimeout(4)
+targets = {
+    "public": ("pypi.org", 443, socket.AF_INET),
+    "gateway": ("10.0.2.2", 22, socket.AF_INET),
+    "private": ("192.168.0.1", 80, socket.AF_INET),
+    "metadata": ("169.254.169.254", 80, socket.AF_INET),
+    "loopback_ssh": ("127.0.0.1", 22, socket.AF_INET),
+    "dns_ssh": ("127.0.0.53", 22, socket.AF_INET),
+    "v4mapped": ("::ffff:127.0.0.1", 22, socket.AF_INET6),
+    "nat64": ("64:ff9b::127.0.0.1", 80, socket.AF_INET6),
+}
+for name, (host, port, fam) in targets.items():
+    s = socket.socket(fam, socket.SOCK_STREAM); s.settimeout(4)
     try:
         s.connect((host, port)); print(name, "reachable")
     except OSError:
         print(name, "blocked")
+    finally:
+        s.close()
 '''
 
 
@@ -518,12 +547,17 @@ def test_runner_account_egress_reaches_the_package_index_but_no_internal_network
     subprocess.run(['scp', '-q', '-i', f'{KEYS}/admin', '-o', 'IdentitiesOnly=yes', '-o', f'UserKnownHostsFile={KEYS}/known_hosts', '-P', PORT,
                     str(local), f'vmadmin@{HOST}:/tmp/egress.py'], check=True)
     vm('chmod 644 /tmp/egress.py')
-    expected = {'public': 'reachable', 'gateway': 'blocked', 'private': 'blocked', 'metadata': 'blocked'}
+    expected = {
+        'public': 'reachable', 'gateway': 'blocked', 'private': 'blocked', 'metadata': 'blocked',
+        'loopback_ssh': 'blocked', 'dns_ssh': 'blocked', 'v4mapped': 'blocked', 'nat64': 'blocked',
+    }
     assert dict(line.split() for line in as_runner('python3 /tmp/egress.py').splitlines()) == expected
     # The preparation container is the real consumer of this policy: its traffic leaves under the account's uid.
-    image = vm("sudo grep '^ODYTOR_RUNNER_IMAGE=' /etc/git-plus-runner/runner.env").strip().split('=', 1)[1]
+    image = vm("sudo grep -E '^(REMOTEGEAR|ODYTOR|GIT_PLUS)_RUNNER_IMAGE=' /etc/git-plus-runner/runner.env | head -n1").strip().split('=', 1)[1]
     in_container = as_runner(f'podman run --rm --pull=never -v /tmp/egress.py:/e.py:ro --entrypoint python {image} /e.py')
     assert dict(line.split() for line in in_container.splitlines()) == expected
+    isolated = as_runner(f'podman run --rm --pull=never --network=none -v /tmp/egress.py:/e.py:ro --entrypoint python {image} /e.py')
+    assert dict(line.split() for line in isolated.splitlines()) == {k: 'blocked' for k in expected}
 
 
 def test_silent_network_partition_is_detected_by_the_server_and_cleaned_up():
@@ -531,7 +565,7 @@ def test_silent_network_partition_is_detected_by_the_server_and_cleaned_up():
     proc = subprocess.Popen(RUNNER, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     proc.stdin.write(raw_frame(header_for(run_id, timeout=300), tar_bytes(SLEEPER)))
     proc.stdin.flush()
-    assert wait_until(lambda: any(n.startswith('gp-run-') for n in containers()), 60)
+    assert wait_until(lambda: any(n.startswith('rg-run-') for n in containers()), 60)
     proc.send_signal(signal.SIGSTOP)  # no FIN, no RST: the client simply stops answering keepalives
     try:
         assert wait_until(lambda: not containers() and not workspaces(), 120)  # ClientAliveInterval 15 x CountMax 3, plus cleanup
