@@ -97,7 +97,7 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 _DATA_URI_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
 _CONFIRM_PHRASE_RE = re.compile(
-    r"^(?:publish pp-[0-9a-f]{32}(?: branch [^\s]+)? tree [0-9a-f]{12} patch [0-9a-f]{12}(?: draft-pr)?|"
+    r"^(?:publish pp-[0-9a-f]{32}(?: (?:branch|append) [^\s]+)? tree [0-9a-f]{12} patch [0-9a-f]{12}(?: draft-pr)?|"
     r"pr-body [^\s]+ [^\s]+ [^\s]+)$"
 )
 
@@ -549,7 +549,8 @@ def _safe_payload_track(
                     all_truncated.append(key_path or "<root>")
 
             if all_truncated:
-                result_dict["truncated"] = True
+                if key_path != "files":
+                    result_dict["truncated"] = True
                 if key_path != "log" or "retained_complete" not in result_dict:
                     _mark_response_incomplete(result_dict, all_truncated)
 

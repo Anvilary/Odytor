@@ -134,9 +134,11 @@ def _numbered(text: str, start: int) -> list[dict[str, Any]]:
 class WorkspaceService:
     """Durable, bounded workspaces owned by one authenticated caller each."""
 
-    def __init__(self, cfg: WorkspaceSettings, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, cfg: WorkspaceSettings, clock: Callable[[], float] = time.time,
+                 artifacts: Any | None = None) -> None:
         self.cfg = cfg
         self.clock = clock
+        self.artifacts = artifacts
         self.root = Path(cfg.data_dir)
         self._last_purge = 0.0
         self._guard = threading.Lock()  # fcntl locks are per process; this serializes threads inside it
@@ -223,9 +225,23 @@ class WorkspaceService:
             raise ValidationError("purpose must be a string of at most 160 characters.")
         return purpose.strip()
 
+    def _effective_limits(self, record: dict[str, Any] | None = None,
+                          policy_limits: dict[str, Any] | None = None) -> dict[str, Any]:
+        base = self.limits()
+        if record is not None and isinstance(record.get("limits"), dict):
+            base.update(record["limits"])
+        if policy_limits:
+            for k, v in policy_limits.items():
+                if k in base and v is not None:
+                    base[k] = v
+        # Keep derived byte/MiB fields aligned
+        base["max_workspace_bytes"] = int(base["max_workspace_mib"]) * (1 << 20)
+        return base
+
     def create(self, *, owner: str, repo: str, source: dict[str, Any], populate: Callable[[WorkspaceRepo], str],
                pr: int | None, operations: tuple[str, ...] | None = None,
-               label: str | None = None, purpose: str | None = None, protected: bool = False) -> dict[str, Any]:
+               label: str | None = None, purpose: str | None = None, protected: bool = False,
+               policy_limits: dict[str, Any] | None = None) -> dict[str, Any]:
         """Reserve space, let `populate` fetch the objects, and record the workspace atomically (state.json last)."""
         clean_label = self._validate_label(label)
         clean_purpose = self._validate_purpose(purpose)
@@ -236,9 +252,18 @@ class WorkspaceService:
         if len(mine) >= self.cfg.max_per_owner:
             raise ValidationError("Workspace limit reached; close one with workspace_manage(action='close') first.",
                                   {"max_per_owner": self.cfg.max_per_owner, "open": [r["workspace_id"] for r in mine]})
-        if sum(r.get("bytes", 0) for r in live) + self.cfg.max_workspace_bytes > self.cfg.max_total_bytes:
+        if protected:
+            protected_mine = [r for r in mine if r.get("protected")]
+            if len(protected_mine) >= self.cfg.max_protected_per_owner:
+                raise ValidationError(
+                    f"Protected workspace limit reached ({self.cfg.max_protected_per_owner}); unprotect or close an existing protected workspace first.",
+                    {"max_protected_per_owner": self.cfg.max_protected_per_owner},
+                )
+        eff_limits = self._effective_limits(None, policy_limits)
+        max_ws_bytes = eff_limits["max_workspace_bytes"]
+        if sum(r.get("bytes", 0) for r in live) + min(max_ws_bytes, self.cfg.max_workspace_bytes) > self.cfg.max_total_bytes:
             raise ValidationError("The workspace store is full; retry after workspaces expire or are closed.")
-        if shutil.disk_usage(self.root).free < self.cfg.min_free_bytes + self.cfg.max_workspace_bytes:
+        if shutil.disk_usage(self.root).free < self.cfg.min_free_bytes + min(max_ws_bytes, self.cfg.max_workspace_bytes):
             raise ValidationError("Insufficient disk space to create a workspace.")
         scope = tuple(dict.fromkeys(operations or DEFAULT_OPERATIONS))
         if not set(scope) <= set(ALL_OPERATIONS):
@@ -250,18 +275,20 @@ class WorkspaceService:
             with WorkspaceRepo(directory) as repository:
                 tree = populate(repository)
                 size = self._repo_bytes(repository)
-                if size > self.cfg.max_workspace_bytes:
-                    raise ValidationError("The repository exceeds the workspace size limit.", {"max_bytes": self.cfg.max_workspace_bytes})
+                if size > max_ws_bytes:
+                    raise ValidationError("The repository exceeds the workspace size limit.", {"max_bytes": max_ws_bytes})
                 repository.git("update-ref", "refs/remotegear/current", tree)
                 repository.git("update-ref", "refs/remotegear/source", tree)
                 files = self._count_files(repository, tree)
             now = self.clock()
+            ttl_h = eff_limits["protected_ttl_hours"] if protected else eff_limits["ttl_hours"]
+            public_limits = {k: v for k, v in eff_limits.items() if k != "max_workspace_bytes"}
             record = {"schema": SCHEMA, "workspace_id": ws_id, "owner": owner, "repo": repo, "pr": pr, "source": source,
                       "source_tree": tree, "tree": tree, "version": 0, "checkpoints": {}, "history": [],
-                      "created_at": now, "updated_at": now, "expires_at": now + self.cfg.ttl_hours * 3600,
+                      "created_at": now, "updated_at": now, "expires_at": now + ttl_h * 3600,
                       "bytes": size, "files": files, "runs": [], "artifacts": [],
                       "label": clean_label, "purpose": clean_purpose, "protected": bool(protected),
-                      "limits": self.limits(), "scope": {"operations": list(scope), "policy_version": POLICY_VERSION}}
+                      "limits": public_limits, "scope": {"operations": list(scope), "policy_version": POLICY_VERSION}}
             self._save(record)
             return record
         except BaseException:
@@ -270,9 +297,14 @@ class WorkspaceService:
 
     def limits(self) -> dict[str, Any]:
         c = self.cfg
-        return {"ttl_hours": c.ttl_hours, "max_ttl_hours": c.max_ttl_hours, "max_workspace_mib": c.max_workspace_bytes // (1 << 20),
-                "max_file_bytes": c.max_file_bytes, "max_changed_files": c.max_changed_files, "max_checkpoints": c.max_checkpoints, "max_runs": c.max_runs,
-                "read_max_lines": READ_MAX_LINES, "read_max_bytes": READ_MAX_BYTES, "search_max_results": SEARCH_MAX_RESULTS}
+        return {"ttl_hours": c.ttl_hours, "max_ttl_hours": c.max_ttl_hours,
+                "protected_ttl_hours": c.protected_ttl_hours, "protected_max_ttl_hours": c.protected_max_ttl_hours,
+                "recovery_retention_hours": c.recovery_retention_hours,
+                "max_workspace_mib": c.max_workspace_bytes // (1 << 20),
+                "max_file_bytes": c.max_file_bytes, "max_changed_files": c.max_changed_files,
+                "max_checkpoints": c.max_checkpoints, "max_runs": c.max_runs,
+                "read_max_lines": c.read_max_lines, "read_max_bytes": c.read_max_bytes,
+                "search_max_results": c.search_max_results}
 
     def close(self, ws_id: str, owner: str, *, force: bool = False) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="manage")
@@ -290,23 +322,39 @@ class WorkspaceService:
         record = self.get(ws_id, owner, operation="manage")
         new_label = record.get("label") if label is ... else self._validate_label(label)
         new_purpose = record.get("purpose") if purpose is ... else self._validate_purpose(purpose)
+        if protected is True and not record.get("protected"):
+            mine = [r for r in self.list_for(owner) if r.get("protected")]
+            if len(mine) >= self.cfg.max_protected_per_owner:
+                raise ValidationError(
+                    f"Protected workspace limit reached ({self.cfg.max_protected_per_owner}).",
+                    {"max_protected_per_owner": self.cfg.max_protected_per_owner},
+                )
         with self._exclusive(ws_id):
             record = self._load(ws_id) or record
             record["label"] = new_label
             record["purpose"] = new_purpose
             if protected is not None:
+                was_protected = bool(record.get("protected"))
                 record["protected"] = bool(protected)
+                if record["protected"] and not was_protected:
+                    eff = self._effective_limits(record)
+                    ceiling = record["created_at"] + eff["protected_max_ttl_hours"] * 3600
+                    record["expires_at"] = min(max(record["expires_at"], self.clock() + eff["protected_ttl_hours"] * 3600), ceiling)
             record["updated_at"] = self.clock()
             self._save(record)
         return record
 
     def extend(self, ws_id: str, owner: str, hours: float) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="manage")
-        if not 0 < hours <= self.cfg.max_ttl_hours:
-            raise ValidationError(f"hours must be between 0 and {self.cfg.max_ttl_hours}.")
+        eff = self._effective_limits(record)
+        max_ttl = eff["protected_max_ttl_hours"] if record.get("protected") else eff["max_ttl_hours"]
+        if not 0 < hours <= max_ttl:
+            raise ValidationError(f"hours must be between 0 and {max_ttl}.")
         with self._exclusive(ws_id):
             record = self._load(ws_id) or record
-            ceiling = record["created_at"] + self.cfg.max_ttl_hours * 3600
+            eff = self._effective_limits(record)
+            max_ttl = eff["protected_max_ttl_hours"] if record.get("protected") else eff["max_ttl_hours"]
+            ceiling = record["created_at"] + max_ttl * 3600
             record["expires_at"] = min(max(record["expires_at"], self.clock() + hours * 3600), ceiling)
             self._save(record)
         return record
@@ -346,10 +394,112 @@ class WorkspaceService:
             "owner_storage_bytes": sum(r.get("bytes", 0) for r in mine),
             "max_total_bytes": self.cfg.max_total_bytes,
             "protected_count": sum(1 for r in mine if r.get("protected")),
+            "max_protected_per_owner": self.cfg.max_protected_per_owner,
         }
 
+    def _recovery_dir(self) -> Path:
+        return self.root / "recovery"
+
+    def _preserve_on_expiry(self, record: dict[str, Any]) -> None:
+        """Preserve an independently recoverable patch artifact when a protected workspace expires with unpublished work."""
+        if self.artifacts is None or not record.get("protected"):
+            return
+        if record.get("tree") == record.get("source_tree"):
+            return
+        ws_id = record["workspace_id"]
+        try:
+            patch_bytes = self.canonical_patch(ws_id, record["source_tree"], record["tree"])
+            if not patch_bytes:
+                return
+            eff = self._effective_limits(record)
+            ret_h = eff["recovery_retention_hours"]
+            patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            meta = self.artifacts.put(
+                owner=record["owner"],
+                repo=record["repo"],
+                kind="patch",
+                name=f"recovery-{ws_id}-v{record['version']}.patch",
+                data=patch_bytes,
+                context={
+                    "workspace_id": ws_id,
+                    "workspace_version": record["version"],
+                    "source_tree": record["source_tree"],
+                    "tree": record["tree"],
+                    "patch_sha256": patch_sha,
+                    "recovery_reason": "protected_workspace_expired",
+                },
+                retention_hours=ret_h,
+            )
+            rec_dir = self._recovery_dir()
+            rec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            now = self.clock()
+            tombstone = {
+                "workspace_id": ws_id,
+                "owner": record["owner"],
+                "repo": record["repo"],
+                "label": record.get("label"),
+                "purpose": record.get("purpose"),
+                "source": record.get("source"),
+                "source_tree": record["source_tree"],
+                "tree": record["tree"],
+                "version": record["version"],
+                "checkpoints": sorted(record.get("checkpoints") or {}),
+                "artifact_id": meta["artifact_id"],
+                "patch_sha256": patch_sha,
+                "patch_bytes": len(patch_bytes),
+                "expired_at": now,
+                "recovery_expires_at": meta["expires_at"],
+            }
+            tmp = rec_dir / f"{ws_id}.tmp"
+            tmp.write_text(json.dumps(tombstone, separators=(",", ":")))
+            os.replace(tmp, rec_dir / f"{ws_id}.json")
+        except Exception:
+            # Never block expiry cleanup on recovery failure.
+            return
+
+    def list_recovered(self, owner: str, *, repo: str | None = None) -> list[dict[str, Any]]:
+        """List recovery records for expired protected workspaces belonging to `owner`."""
+        rec_dir = self._recovery_dir()
+        if not rec_dir.is_dir():
+            return []
+        now = self.clock()
+        found = []
+        for path in rec_dir.glob("ws-*.json"):
+            try:
+                item = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if item.get("recovery_expires_at", 0) <= now:
+                path.unlink(missing_ok=True)
+                continue
+            if item.get("owner") != owner:
+                continue
+            if repo:
+                rf = repo.strip().casefold()
+                if rf.endswith("/*"):
+                    if not item.get("repo", "").casefold().startswith(rf[:-1]):
+                        continue
+                elif item.get("repo", "").casefold() != rf:
+                    continue
+            found.append({
+                "workspace_id": item["workspace_id"],
+                "repo": item["repo"],
+                "label": item.get("label"),
+                "purpose": item.get("purpose"),
+                "source": item.get("source"),
+                "version": item.get("version"),
+                "checkpoints": item.get("checkpoints", []),
+                "artifact_id": item["artifact_id"],
+                "patch_sha256": item["patch_sha256"],
+                "patch_bytes": item["patch_bytes"],
+                "expired_at": _iso(item.get("expired_at")),
+                "recovery_expires_at": _iso(item.get("recovery_expires_at")),
+            })
+        found.sort(key=lambda x: x.get("expired_at") or "", reverse=True)
+        return found
+
     def purge(self, *, force: bool = False) -> int:
-        """Remove expired workspaces and half-created debris; cheap enough to run lazily every minute."""
+        """Remove expired workspaces and half-created debris; preserve protected unpublished work first."""
         now = self.clock()
         if not force and now - self._last_purge < 60:
             return 0
@@ -359,13 +509,25 @@ class WorkspaceService:
             return 0
         for directory in self.root.glob("ws-*"):
             state = directory / "state.json"
+            record = None
             try:
-                expired = json.loads(state.read_text())["expires_at"] <= now
+                record = json.loads(state.read_text())
+                expired = record["expires_at"] <= now
             except (OSError, ValueError, KeyError):
                 expired = now - directory.stat().st_mtime > 3600  # a create that never finished
             if expired:
+                if isinstance(record, dict):
+                    self._preserve_on_expiry(record)
                 shutil.rmtree(directory, ignore_errors=True)
                 removed += 1
+        rec_dir = self._recovery_dir()
+        if rec_dir.is_dir():
+            for path in rec_dir.glob("ws-*.json"):
+                try:
+                    if json.loads(path.read_text()).get("recovery_expires_at", 0) <= now:
+                        path.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    continue
         return removed
 
     # --- helpers ---------------------------------------------------------------------------
@@ -409,21 +571,86 @@ class WorkspaceService:
     # --- reads -----------------------------------------------------------------------------
     def summary(self, record: dict[str, Any]) -> dict[str, Any]:
         now = self.clock()
+        eff = self._effective_limits(record)
+        max_ttl = eff["protected_max_ttl_hours"] if record.get("protected") else eff["max_ttl_hours"]
+        extendable_until = record["created_at"] + max_ttl * 3600
         out = {"workspace_id": record["workspace_id"], "repo": record["repo"], "pr": record["pr"], "source": record["source"],
                "version": record["version"], "tree": record["tree"], "source_tree": record["source_tree"],
                "modified": record["tree"] != record["source_tree"], "checkpoints": sorted(record["checkpoints"]),
                "created_at": _iso(record["created_at"]), "updated_at": _iso(record["updated_at"]),
                "expires_at": _iso(record["expires_at"]), "expires_in_seconds": max(int(record["expires_at"] - now), 0),
+               "expiry_policy": {
+                   "max_ttl_hours": max_ttl,
+                   "extendable_until": _iso(extendable_until),
+                   "recovery_on_expiry": bool(record.get("protected") and self.artifacts is not None),
+                   "recovery_retention_hours": eff["recovery_retention_hours"],
+               },
                "files": record.get("files"), "storage_bytes": record.get("bytes"),
                "runs_count": len(record.get("runs") or ()),
                "label": record.get("label"), "purpose": record.get("purpose"), "protected": bool(record.get("protected", False)),
                "limits": record["limits"], "scope": record["scope"]}
         if record.get("reconciled_from"):
             out["reconciled_from"] = record["reconciled_from"]
+        if record.get("cloned_from"):
+            out["cloned_from"] = record["cloned_from"]
+        return out
+
+    def detailed_status(self, ws_id: str, owner: str, *, jobs: Any | None = None,
+                        include_diff: bool = False, include_runs: bool = False,
+                        include_checkpoints: bool = False) -> dict[str, Any]:
+        """Combined workspace status, diff summary, checkpoint details, and recent validation runs."""
+        record = self.get(ws_id, owner, operation="manage")
+        out = self.summary(record)
+        if include_checkpoints:
+            out["checkpoint_details"] = {
+                name: {
+                    "tree": cp.get("tree"),
+                    "version": cp.get("version"),
+                    "created_at": _iso(cp.get("created_at")),
+                    "matches_current": cp.get("tree") == record["tree"],
+                    "matches_source": cp.get("tree") == record["source_tree"],
+                }
+                for name, cp in sorted(record.get("checkpoints", {}).items())
+            }
+        if include_diff:
+            repository = self._repo(ws_id)
+            if record["source_tree"] == record["tree"]:
+                out["diff_summary"] = {"changed": False, "files_changed": 0, "added_lines": 0, "removed_lines": 0, "files": []}
+            else:
+                files = self._parse_stat(repository, record["source_tree"], record["tree"])
+                out["diff_summary"] = {
+                    "changed": True,
+                    "files_changed": len(files),
+                    "added_lines": sum(f["added"] or 0 for f in files),
+                    "removed_lines": sum(f["removed"] or 0 for f in files),
+                    "files": files[:150],
+                    "files_truncated": len(files) > 150,
+                }
+        if include_runs:
+            run_summaries = []
+            for run_id in reversed(record.get("runs") or ()):
+                rec = jobs.store.load(run_id) if jobs is not None else None
+                if rec is None:
+                    continue
+                res = rec.get("result") or {}
+                run_summaries.append({
+                    "run_id": run_id,
+                    "profile": rec.get("profile"),
+                    "status": rec.get("status"),
+                    "green": rec.get("status") == "passed",
+                    "workspace_version": (rec.get("revisions") or {}).get("workspace_version"),
+                    "matches_current_tree": (rec.get("trees") or {}).get("effective_tree") == record["tree"],
+                    "counts": res.get("counts"),
+                    "failure": res.get("failure"),
+                })
+                if len(run_summaries) >= 25:
+                    break
+            out["recent_runs"] = run_summaries
         return out
 
     def tree(self, ws_id: str, owner: str, *, path: str = "", recursive: bool = False,
-             max_entries: int = TREE_MAX_ENTRIES, playwright: bool = False, policies=None) -> dict[str, Any]:
+             max_entries: int = TREE_MAX_ENTRIES, playwright: bool = False, policies=None,
+             include_symbols: bool = False) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="read")
         if path:
             validate_path(path)
@@ -443,11 +670,12 @@ class WorkspaceService:
             suites = list(table.get("suites", {}).values())
             configs = {item["config"] for item in suites} | {config}
             launchers = {item["launcher"] for item in suites} | {launcher}
+        symbol_budget = 50
         for raw in filter(None, listing.split(b"\0")):
             meta, _, name = raw.partition(b"\t")
             mode, kind, _, size = meta.decode().split()
             name = name.decode("utf-8", errors="replace")
-            details = {}
+            details: dict[str, Any] = {}
             if playwright:
                 executable = False
                 if name in launchers:
@@ -474,8 +702,19 @@ class WorkspaceService:
                     details["configured_config"] = playwright_settings_for_path(table, name).get("config")
             total += 1
             if len(entries) < limit:
+                file_size = None if size == "-" else int(size)
+                if (include_symbols and symbol_budget > 0 and kind == "blob" and mode in _REGULAR_MODES
+                        and (file_size or 0) <= SYMBOL_MAX_BYTES
+                        and name.endswith((".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"))):
+                    symbol_budget -= 1
+                    try:
+                        sym = self.symbols(ws_id, owner, path=name)
+                        details["symbols"] = sym.get("symbols", [])[:40]
+                        details["symbols_total"] = sym.get("symbols_total", 0)
+                    except Exception:
+                        pass
                 entries.append({"path": name, "type": {"blob": "file", "tree": "dir", "commit": "submodule"}[kind],
-                                "mode": mode, "size": None if size == "-" else int(size),
+                                "mode": mode, "size": file_size,
                                 **({"symlink": True} if mode == "120000" else {}), **details})
         result = {**self._ident(record), "path": path or ".", "entries": entries, "entries_total": total,
                   "complete": total <= limit}
@@ -488,11 +727,14 @@ class WorkspaceService:
         return {"workspace_id": record["workspace_id"], "repo": record["repo"], "version": record["version"], "tree": record["tree"]}
 
     def read(self, ws_id: str, owner: str, *, path: str, start_line: int = 1, end_line: int | None = None,
-             max_bytes: int = READ_MAX_BYTES) -> dict[str, Any]:
+             max_lines: int | None = None, max_bytes: int | None = None) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="read")
         validate_path(path)
         if start_line < 1 or (end_line is not None and end_line < start_line):
             raise ValidationError("start_line must be >= 1 and end_line >= start_line.")
+        eff = self._effective_limits(record)
+        eff_max_lines = min(max(int(max_lines), 1), eff["read_max_lines"]) if max_lines is not None else eff["read_max_lines"]
+        eff_max_bytes = min(max(int(max_bytes), 256), eff["read_max_bytes"]) if max_bytes is not None else eff["read_max_bytes"]
         repository = self._repo(ws_id)
         entry = self._entry(repository, record["tree"], path)
         if entry is None:
@@ -503,7 +745,7 @@ class WorkspaceService:
         if mode == "120000":
             target = repository.git("cat-file", "blob", oid)[:512].decode("utf-8", errors="replace")
             return {**self._ident(record), "path": path, "symlink_target": target, "type": "symlink"}
-        cap = min(max(int(max_bytes), 256), READ_MAX_BYTES)
+        cap = eff_max_bytes
         data = repository.git("cat-file", "blob", oid)
         content_sha256 = hashlib.sha256(data).hexdigest()
         base = {**self._ident(record), "path": path, "mode": mode, "blob_sha": oid,
@@ -530,7 +772,7 @@ class WorkspaceService:
         if len(clean_lines) != len(raw_lines):
             clean_lines = [redact_source_text(ln)[0] for ln in raw_lines]
         total = len(raw_lines)
-        stop = min(end_line or start_line + READ_MAX_LINES - 1, start_line + READ_MAX_LINES - 1, total)
+        stop = min(end_line or start_line + eff_max_lines - 1, start_line + eff_max_lines - 1, total)
         out, used = [], 0
         redacted_line_count = 0
         line_truncated = False
@@ -577,55 +819,152 @@ class WorkspaceService:
             )
         return res
 
-    def batch_read(self, ws_id: str, owner: str, *, paths: list[str], max_files: int = 20) -> dict[str, Any]:
+    def batch_read(self, ws_id: str, owner: str, *, paths: list[str] | None = None,
+                   file_ranges: list[dict[str, Any]] | None = None, max_files: int = 30,
+                   max_lines: int | None = None, max_bytes: int | None = None) -> dict[str, Any]:
+        record = self.get(ws_id, owner, operation="read")
+        requests: list[tuple[str, int, int | None, int | None, int | None]] = []
+        if file_ranges:
+            if not isinstance(file_ranges, (list, tuple)):
+                raise ValidationError("file_ranges must be a list of {path, start_line?, end_line?} objects.")
+            if len(file_ranges) > max_files:
+                raise ValidationError(f"At most {max_files} file ranges can be read in a single batch.")
+            for idx, item in enumerate(file_ranges):
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"].strip():
+                    raise ValidationError(f"file_ranges[{idx}] must include a non-empty 'path'.")
+                requests.append((
+                    item["path"].strip(),
+                    int(item.get("start_line", 1)),
+                    int(item["end_line"]) if item.get("end_line") is not None else None,
+                    int(item["max_lines"]) if item.get("max_lines") is not None else max_lines,
+                    int(item["max_bytes"]) if item.get("max_bytes") is not None else max_bytes,
+                ))
+        else:
+            if not isinstance(paths, (list, tuple)) or not paths:
+                raise ValidationError("paths must be a non-empty list of file paths.")
+            if len(paths) > max_files:
+                raise ValidationError(f"At most {max_files} files can be read in a single batch.")
+            for p in paths:
+                if isinstance(p, str) and p.strip():
+                    requests.append((p.strip(), 1, None, max_lines, max_bytes))
+        results: dict[str, Any] = {}
+        range_results: list[dict[str, Any]] = []
+        for clean_p, sl, el, ml, mb in requests:
+            try:
+                item_res = self.read(ws_id, owner, path=clean_p, start_line=sl, end_line=el, max_lines=ml, max_bytes=mb)
+            except Exception as err:
+                item_res = {"error": str(err), "path": clean_p}
+            if file_ranges:
+                range_results.append(item_res)
+                key = clean_p if clean_p not in results else f"{clean_p}:{sl}-{el or 'end'}"
+                results[key] = item_res
+            else:
+                results[clean_p] = item_res
+        valid = [v for v in (range_results if file_ranges else list(results.values())) if isinstance(v, dict) and "error" not in v]
+        total_items = len(range_results) if file_ranges else len(results)
+        out: dict[str, Any] = {
+            **self._ident(record), "files": results, "count": total_items,
+            "any_redacted": any(v.get("redacted") is True for v in valid),
+            "any_truncated": any(v.get("truncated") is True for v in valid),
+            "all_lossless": bool(valid) and all(v.get("lossless") is True for v in valid) and len(valid) == total_items,
+        }
+        if file_ranges:
+            out["file_ranges"] = range_results
+        return out
+
+    def stat_files(self, ws_id: str, owner: str, *, paths: list[str], max_files: int = 100) -> dict[str, Any]:
+        """Multi-file metadata and SHA-256 checksums without transferring file content."""
         record = self.get(ws_id, owner, operation="read")
         if not isinstance(paths, (list, tuple)) or not paths:
             raise ValidationError("paths must be a non-empty list of file paths.")
         if len(paths) > max_files:
-            raise ValidationError(f"At most {max_files} files can be read in a single batch.")
-        results = {}
-        for p in paths:
-            if not isinstance(p, str) or not p.strip():
+            raise ValidationError(f"At most {max_files} files can be inspected in one stat call.")
+        repository = self._repo(ws_id)
+        items: dict[str, Any] = {}
+        for raw_p in paths:
+            if not isinstance(raw_p, str) or not raw_p.strip():
                 continue
-            clean_p = p.strip()
+            p = raw_p.strip()
             try:
-                results[clean_p] = self.read(ws_id, owner, path=clean_p)
+                validate_path(p)
+                entry = self._entry(repository, record["tree"], p)
+                if entry is None:
+                    items[p] = {"exists": False, "path": p}
+                    continue
+                mode, kind, oid, size = entry
+                info: dict[str, Any] = {"exists": True, "path": p, "type": {"blob": "file", "tree": "dir", "commit": "submodule"}[kind],
+                                        "mode": mode, "blob_sha": oid, "size_bytes": size}
+                if kind == "blob" and mode in _REGULAR_MODES:
+                    data = repository.git("cat-file", "blob", oid)
+                    info["content_sha256"] = hashlib.sha256(data).hexdigest()
+                    info["binary"] = b"\0" in data[:8192]
+                    if not info["binary"]:
+                        info["lines"] = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+                items[p] = info
             except Exception as err:
-                results[clean_p] = {"error": str(err), "path": clean_p}
-        valid = [v for v in results.values() if isinstance(v, dict) and "error" not in v]
-        return {
-            **self._ident(record), "files": results, "count": len(results),
-            "any_redacted": any(v.get("redacted") is True for v in valid),
-            "any_truncated": any(v.get("truncated") is True for v in valid),
-            "all_lossless": bool(valid) and all(v.get("lossless") is True for v in valid) and len(valid) == len(results),
-        }
+                items[p] = {"exists": False, "path": p, "error": str(err)}
+        return {**self._ident(record), "files": items, "count": len(items)}
 
-    def search(self, ws_id: str, owner: str, *, pattern: str, path: str = "", fixed: bool = True, ignore_case: bool = False,
-               max_results: int = SEARCH_MAX_RESULTS) -> dict[str, Any]:
+    def search(self, ws_id: str, owner: str, *, pattern: str = "", patterns: list[str] | None = None,
+               path: str = "", fixed: bool = True, ignore_case: bool = False,
+               max_results: int | None = None, offset: int = 0) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="search")
-        if not isinstance(pattern, str) or not pattern or len(pattern) > 200 or "\0" in pattern or "\n" in pattern:
-            raise ValidationError("pattern must be a single-line string of 1-200 characters.")
+        eff = self._effective_limits(record)
+        cap_max = eff["search_max_results"]
+        if patterns is not None:
+            if not isinstance(patterns, (list, tuple)) or not patterns or len(patterns) > 10:
+                raise ValidationError("patterns must be a non-empty list of at most 10 search strings.")
+            pat_list = list(patterns)
+        else:
+            pat_list = [pattern]
+        for pat in pat_list:
+            if not isinstance(pat, str) or not pat or len(pat) > 200 or "\0" in pat or "\n" in pat:
+                raise ValidationError("Each search pattern must be a single-line string of 1-200 characters.")
         if path:
             validate_path(path)
-        limit = min(max(int(max_results), 1), SEARCH_MAX_RESULTS)
+        if offset < 0:
+            raise ValidationError("offset must be >= 0.")
+        limit = min(max(int(max_results if max_results is not None else cap_max), 1), cap_max)
         repository = self._repo(ws_id)
-        args = ["grep", "-n", "-I", "-z", "--no-color", "-F" if fixed else "-E", *(["-i"] if ignore_case else []), "-e", pattern, record["tree"], "--", *([path] if path else [])]
-        out, overflowed, code = repository.stream(*args, max_bytes=2 << 20)
-        if code not in (0, 1):
-            raise ValidationError("The search pattern was rejected by git grep." if not fixed else "The search failed.", {"stage": "search"})
+        prefix = record["tree"] + ":"
         matches: list[dict[str, Any]] = []
         total = 0
-        prefix = record["tree"] + ":"
-        # git grep -z -n: "<tree>:<path>\0<line>\0<text>\n"
-        for chunk in out.decode("utf-8", errors="replace").split("\n"):
-            fields = chunk.split("\0", 2)
-            if len(fields) != 3 or not fields[0].startswith(prefix) or not fields[1].isdigit():
-                continue
-            total += 1
-            if len(matches) < limit:
-                matches.append({"path": fields[0][len(prefix):], "line": int(fields[1]), "text": safe_text(fields[2][:240], 260)})
-        return {**self._ident(record), "pattern": pattern, "fixed_string": fixed, "path": path or ".", "matches": matches,
-                "matches_counted": total, "complete": total <= limit and not overflowed, "output_truncated": overflowed}
+        any_overflow = False
+        per_pattern_counts: dict[str, int] = {}
+        for pat in pat_list:
+            args = ["grep", "-n", "-I", "-z", "--no-color", "-F" if fixed else "-E", *(["-i"] if ignore_case else []),
+                    "-e", pat, record["tree"], "--", *([path] if path else [])]
+            out, overflowed, code = repository.stream(*args, max_bytes=2 << 20)
+            if code not in (0, 1):
+                raise ValidationError("The search pattern was rejected by git grep." if not fixed else "The search failed.", {"stage": "search"})
+            any_overflow = any_overflow or overflowed
+            pat_count = 0
+            # git grep -z -n: "<tree>:<path>\0<line>\0<text>\n"
+            for chunk in out.decode("utf-8", errors="replace").split("\n"):
+                fields = chunk.split("\0", 2)
+                if len(fields) != 3 or not fields[0].startswith(prefix) or not fields[1].isdigit():
+                    continue
+                pat_count += 1
+                idx = total
+                total += 1
+                if idx >= offset and len(matches) < limit:
+                    entry = {"path": fields[0][len(prefix):], "line": int(fields[1]), "text": safe_text(fields[2][:240], 260)}
+                    if patterns is not None:
+                        entry["pattern"] = pat
+                    matches.append(entry)
+            per_pattern_counts[pat] = pat_count
+        has_more = (offset + len(matches)) < total or any_overflow
+        res: dict[str, Any] = {
+            **self._ident(record), "pattern": pat_list[0], "fixed_string": fixed, "path": path or ".",
+            "matches": matches, "matches_counted": total, "offset": offset,
+            "next_offset": (offset + len(matches)) if (offset + len(matches)) < total else None,
+            "has_more": has_more,
+            "complete": (offset == 0 and total <= limit and not any_overflow), "output_truncated": any_overflow,
+        }
+        if patterns is not None:
+            res["patterns"] = pat_list
+            res["counts_by_pattern"] = per_pattern_counts
+        return res
 
     def symbols(self, ws_id: str, owner: str, *, path: str) -> dict[str, Any]:
         """Definitions in one file: exact for Python (parsed, never executed), best-effort for JS/TS (pattern based)."""
@@ -682,27 +1021,30 @@ class WorkspaceService:
         return repository.git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index",
                               "--src-prefix=a/", "--dst-prefix=b/", "-U3", base_tree, tree)
 
-    def diff(self, ws_id: str, owner: str, *, against: str = "source", path: str = "", max_lines: int = 400,
-             offset: int = 0) -> dict[str, Any]:
+    def diff(self, ws_id: str, owner: str, *, against: str = "source", target: str = "current",
+             path: str = "", max_lines: int = 400, offset: int = 0) -> dict[str, Any]:
         record = self.get(ws_id, owner, operation="diff")
         base = self._base_tree(record, against)
+        target_tree = record["tree"] if target == "current" else self._base_tree(record, target)
         if path:
             validate_path(path)
         repository = self._repo(ws_id)
-        if base == record["tree"]:
-            return {**self._ident(record), "against": against, "base_tree": base, "changed": False, "files": [], "patch": "",
+        if base == target_tree:
+            return {**self._ident(record), "against": against, "target": target, "base_tree": base, "target_tree": target_tree,
+                    "changed": False, "files": [], "patch": "",
                     "patch_sha256": hashlib.sha256(b"").hexdigest(), "patch_bytes": 0, "complete": True}
-        files = self._parse_stat(repository, base, record["tree"])
-        full = self.canonical_patch(ws_id, base, record["tree"])
+        files = self._parse_stat(repository, base, target_tree)
+        full = self.canonical_patch(ws_id, base, target_tree)
         patch = full if not path else repository.git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--full-index",
-                                                       base, record["tree"], "--", path)
+                                                       base, target_tree, "--", path)
         text = patch.decode("utf-8", errors="replace")
         lines = text.split("\n")
         if lines and lines[-1] == "":
             lines.pop()
         window = min(max(int(max_lines), 1), 5000)
         chunk = lines[offset:offset + window]
-        return {**self._ident(record), "against": against, "base_tree": base, "changed": True, "files": files,
+        return {**self._ident(record), "against": against, "target": target, "base_tree": base, "target_tree": target_tree,
+                "changed": True, "files": files,
                 "files_changed": len(files), "added_lines": sum(f["added"] or 0 for f in files), "removed_lines": sum(f["removed"] or 0 for f in files),
                 "patch": "\n".join(chunk) + ("\n" if chunk else ""), "patch_lines_total": len(lines), "patch_offset": offset,
                 "patch_lines_returned": len(chunk), "patch_has_more": offset + window < len(lines),
@@ -755,18 +1097,21 @@ class WorkspaceService:
             return {**self.summary(record), "changed": True, "operation": operation, "paths": paths}
 
     def _enforce_limits(self, repository: WorkspaceRepo, record: dict[str, Any], new_tree: str) -> None:
+        eff = self._effective_limits(record)
         changed = repository.git("diff", "--no-renames", "--name-only", "-z", record["source_tree"], new_tree).count(b"\0")
-        if changed > self.cfg.max_changed_files:
-            raise ValidationError(f"The workspace would differ from its source in {changed} files; the limit is {self.cfg.max_changed_files}.",
+        if changed > eff["max_changed_files"]:
+            raise ValidationError(f"The workspace would differ from its source in {changed} files; the limit is {eff['max_changed_files']}.",
                                   {"stage": "limits"})
-        if self._repo_bytes(repository) > self.cfg.max_workspace_bytes:
+        if self._repo_bytes(repository) > eff["max_workspace_bytes"]:
             raise ValidationError("The workspace storage limit would be exceeded.", {"stage": "limits"})
 
-    def _blob_text(self, repository: WorkspaceRepo, path: str, entry: tuple[str, str, str, int | None]) -> str:
+    def _blob_text(self, repository: WorkspaceRepo, path: str, entry: tuple[str, str, str, int | None],
+                   *, max_file_bytes: int | None = None) -> str:
+        cap = max_file_bytes if max_file_bytes is not None else self.cfg.max_file_bytes
         if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
             raise ValidationError(f"{path} is not a regular file; only regular files can be edited.", {"stage": "path"})
-        if (entry[3] or 0) > self.cfg.max_file_bytes:
-            raise ValidationError(f"{path} is larger than the {self.cfg.max_file_bytes}-byte edit limit.", {"stage": "limits"})
+        if (entry[3] or 0) > cap:
+            raise ValidationError(f"{path} is larger than the {cap}-byte edit limit.", {"stage": "limits"})
         data = repository.git("cat-file", "blob", entry[2])
         if b"\0" in data:
             raise ValidationError(f"{path} is binary.", {"stage": "content"})
@@ -775,7 +1120,8 @@ class WorkspaceService:
         except UnicodeDecodeError as exc:
             raise ValidationError(f"{path} is not UTF-8 text.", {"stage": "content"}) from exc
 
-    def _check_content(self, path: str, content: Any) -> bytes:
+    def _check_content(self, path: str, content: Any, *, max_file_bytes: int | None = None) -> bytes:
+        cap = max_file_bytes if max_file_bytes is not None else self.cfg.max_file_bytes
         if not isinstance(content, str):
             raise ValidationError("content must be a string.", {"stage": "content"})
         if "\0" in content:
@@ -784,8 +1130,8 @@ class WorkspaceService:
             data = content.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ValidationError(f"{path}: content must be valid UTF-8.", {"stage": "content"}) from exc
-        if len(data) > self.cfg.max_file_bytes:
-            raise ValidationError(f"{path}: content exceeds the {self.cfg.max_file_bytes}-byte file limit.", {"stage": "limits"})
+        if len(data) > cap:
+            raise ValidationError(f"{path}: content exceeds the {cap}-byte file limit.", {"stage": "limits"})
         return data
 
     def _check_lossy_markers(self, path: str, new_text: str, existing_text: str = "", *, allow_lossy_markers: bool = False) -> None:
@@ -803,9 +1149,12 @@ class WorkspaceService:
     def write_file(self, ws_id: str, owner: str, *, expected_version: int, path: str, content: str, create: bool = True,
                    allow_lossy_markers: bool = False) -> dict[str, Any]:
         path = _write_path(path)
-        data = self._check_content(path, content)
+        rec_preview = self.get(ws_id, owner, operation="edit")
+        max_fb = self._effective_limits(rec_preview)["max_file_bytes"]
+        data = self._check_content(path, content, max_file_bytes=max_fb)
 
         def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
+            cap = self._effective_limits(record)["max_file_bytes"]
             entry = self._entry(repository, record["tree"], path)
             if entry is None:
                 if not create:
@@ -816,7 +1165,7 @@ class WorkspaceService:
             else:
                 if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                     raise ValidationError(f"{path} exists and is not a regular file.", {"stage": "path"})
-                existing_text = self._blob_text(repository, path, entry)
+                existing_text = self._blob_text(repository, path, entry, max_file_bytes=cap)
                 self._check_lossy_markers(path, content, existing_text, allow_lossy_markers=allow_lossy_markers)
                 mode = entry[0]
             oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
@@ -831,10 +1180,11 @@ class WorkspaceService:
             raise ValidationError("old must be a non-empty string and new a string.", {"stage": "content"})
 
         def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
+            cap = self._effective_limits(record)["max_file_bytes"]
             entry = self._entry(repository, record["tree"], path)
             if entry is None:
                 raise ValidationError(f"No such file in the workspace: {path}", {"stage": "path"})
-            text = self._blob_text(repository, path, entry)
+            text = self._blob_text(repository, path, entry, max_file_bytes=cap)
             count = text.count(old)
             if count != expected_occurrences:
                 where = [text.count("\n", 0, m.start()) + 1 for m in re.finditer(re.escape(old), text)][:5]
@@ -843,7 +1193,7 @@ class WorkspaceService:
                                       {"stage": "match", "found": count, "expected": expected_occurrences, "at_lines": where})
             updated = text.replace(old, new)
             self._check_lossy_markers(path, updated, text, allow_lossy_markers=allow_lossy_markers)
-            data = self._check_content(path, updated)
+            data = self._check_content(path, updated, max_file_bytes=cap)
             oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
             repository.git("update-index", "--cacheinfo", f"{entry[0]},{oid},{path}")
             return repository.git("write-tree").decode().strip(), [path]
@@ -888,10 +1238,16 @@ class WorkspaceService:
 
     def apply_patch(self, ws_id: str, owner: str, *, expected_version: int, patch: str,
                     allow_lossy_markers: bool = False) -> dict[str, Any]:
-        summary = parse_patch(patch, check_path=_write_path, max_bytes=self.cfg.max_file_bytes * 2, allow_delete=True,
-                              modes=("100644", "100755"), max_files=self.cfg.max_changed_files, max_changed_lines=MAX_CHANGED_LINES * 5)
+        rec_preview = self.get(ws_id, owner, operation="edit")
+        eff_preview = self._effective_limits(rec_preview)
+        max_fb = eff_preview["max_file_bytes"]
+        max_cf = eff_preview["max_changed_files"]
+        summary = parse_patch(patch, check_path=_write_path, max_bytes=max_fb * 4, allow_delete=True,
+                              modes=("100644", "100755"), max_files=max_cf,
+                              max_changed_lines=max(MAX_CHANGED_LINES * 5, max_cf * 100))
 
         def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
+            cap = self._effective_limits(record)["max_file_bytes"]
             tree = record["tree"]
             originals: dict[str, str] = {}
             for path in summary.files:
@@ -904,7 +1260,7 @@ class WorkspaceService:
                 elif entry is None or entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                     raise ValidationError(f"The patch targets {path}, which is not an existing regular file.", {"stage": "apply", "path": path})
                 else:
-                    originals[path] = self._blob_text(repository, path, entry)
+                    originals[path] = self._blob_text(repository, path, entry, max_file_bytes=cap)
             data = summary.canonical.encode("utf-8")
             try:
                 repository.git("apply", "--cached", "--check", "--whitespace=nowarn", "-", input=data)
@@ -929,7 +1285,7 @@ class WorkspaceService:
                 if path in summary.deleted_files:
                     continue
                 blob = repository.git("show", ":" + path)
-                if len(blob) > self.cfg.max_file_bytes or b"\0" in blob:
+                if len(blob) > cap or b"\0" in blob:
                     raise ValidationError(f"The result for {path} is binary or too large.", {"stage": "content"})
                 try:
                     decoded = blob.decode("utf-8")
@@ -961,6 +1317,9 @@ class WorkspaceService:
         op_results: list[dict[str, Any]] = []
 
         def mutate(repository: WorkspaceRepo, record: dict[str, Any]):
+            eff = self._effective_limits(record)
+            cap = eff["max_file_bytes"]
+            max_cf = eff["max_changed_files"]
             current_tree = record["tree"]
             touched_paths: list[str] = []
 
@@ -972,7 +1331,7 @@ class WorkspaceService:
                         content = spec.get("content")
                         create = bool(spec.get("create", True))
                         allow_lossy = bool(spec.get("allow_lossy_markers", allow_lossy_markers))
-                        data = self._check_content(path, content)
+                        data = self._check_content(path, content, max_file_bytes=cap)
                         entry = self._entry(repository, current_tree, path)
                         if entry is None:
                             if not create:
@@ -983,7 +1342,7 @@ class WorkspaceService:
                         else:
                             if entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                                 raise ValidationError(f"{path} exists and is not a regular file.", {"stage": "path"})
-                            existing_text = self._blob_text(repository, path, entry)
+                            existing_text = self._blob_text(repository, path, entry, max_file_bytes=cap)
                             self._check_lossy_markers(path, content, existing_text, allow_lossy_markers=allow_lossy)
                             mode = entry[0]
                         oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
@@ -1001,7 +1360,7 @@ class WorkspaceService:
                         entry = self._entry(repository, current_tree, path)
                         if entry is None:
                             raise ValidationError(f"No such file in the workspace: {path}", {"stage": "path"})
-                        text = self._blob_text(repository, path, entry)
+                        text = self._blob_text(repository, path, entry, max_file_bytes=cap)
                         count = text.count(old)
                         if count != expected_occ:
                             where = [text.count("\n", 0, m.start()) + 1 for m in re.finditer(re.escape(old), text)][:5]
@@ -1012,7 +1371,7 @@ class WorkspaceService:
                         allow_lossy = bool(spec.get("allow_lossy_markers", allow_lossy_markers))
                         updated = text.replace(old, new)
                         self._check_lossy_markers(path, updated, text, allow_lossy_markers=allow_lossy)
-                        data = self._check_content(path, updated)
+                        data = self._check_content(path, updated, max_file_bytes=cap)
                         oid = repository.git("hash-object", "-w", "--no-filters", "--stdin", input=data).decode().strip()
                         repository.git("update-index", "--cacheinfo", f"{entry[0]},{oid},{path}")
                         paths_here = [path]
@@ -1052,9 +1411,9 @@ class WorkspaceService:
                         patch_text = spec.get("patch")
                         if not isinstance(patch_text, str):
                             raise ValidationError("patch must be a string.", {"stage": "apply"})
-                        summary = parse_patch(patch_text, check_path=_write_path, max_bytes=self.cfg.max_file_bytes * 2,
+                        summary = parse_patch(patch_text, check_path=_write_path, max_bytes=cap * 4,
                                               allow_delete=True, modes=("100644", "100755"),
-                                              max_files=self.cfg.max_changed_files, max_changed_lines=MAX_CHANGED_LINES * 5)
+                                              max_files=max_cf, max_changed_lines=max(MAX_CHANGED_LINES * 5, max_cf * 100))
                         allow_lossy = bool(spec.get("allow_lossy_markers", allow_lossy_markers))
                         originals: dict[str, str] = {}
                         for p in summary.files:
@@ -1067,7 +1426,7 @@ class WorkspaceService:
                             elif entry is None or entry[1] != "blob" or entry[0] not in _REGULAR_MODES:
                                 raise ValidationError(f"The patch targets {p}, which is not an existing regular file.", {"stage": "apply", "path": p})
                             else:
-                                originals[p] = self._blob_text(repository, p, entry)
+                                originals[p] = self._blob_text(repository, p, entry, max_file_bytes=cap)
                         data = summary.canonical.encode("utf-8")
                         try:
                             repository.git("apply", "--cached", "--check", "--whitespace=nowarn", "-", input=data)
@@ -1078,7 +1437,7 @@ class WorkspaceService:
                             if p in summary.deleted_files:
                                 continue
                             blob = repository.git("show", ":" + p)
-                            if len(blob) > self.cfg.max_file_bytes or b"\0" in blob:
+                            if len(blob) > cap or b"\0" in blob:
                                 raise ValidationError(f"The result for {p} is binary or too large.", {"stage": "content"})
                             try:
                                 decoded = blob.decode("utf-8")
@@ -1121,8 +1480,9 @@ class WorkspaceService:
             record = self._load(ws_id) or record
             if expected_version != record["version"]:
                 raise VersionConflictError(expected_version, record["version"], record["tree"])
-            if name not in record["checkpoints"] and len(record["checkpoints"]) >= self.cfg.max_checkpoints:
-                raise ValidationError(f"At most {self.cfg.max_checkpoints} checkpoints per workspace.")
+            max_cp = self._effective_limits(record)["max_checkpoints"]
+            if name not in record["checkpoints"] and len(record["checkpoints"]) >= max_cp:
+                raise ValidationError(f"At most {max_cp} checkpoints per workspace.")
             record["checkpoints"][name] = {"tree": record["tree"], "version": record["version"], "created_at": self.clock()}
             self._repo(ws_id).git("update-ref", f"refs/remotegear/cp/{name}", record["tree"])
             self._save(record)
@@ -1130,7 +1490,7 @@ class WorkspaceService:
 
     # --- execution support -----------------------------------------------------------------
     def snapshot(self, ws_id: str, owner: str, *, expected_version: int, destination: Path, max_bytes: int,
-                 attach_run: str | None = None) -> dict[str, Any]:
+                 attach_run: str | None = None, exclude_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
         """Export the current tree as an immutable tar while holding the lock, so a run can never see a newer tree."""
         self.get(ws_id, owner, operation="execute")
         with self._exclusive(ws_id):
@@ -1139,13 +1499,15 @@ class WorkspaceService:
                 raise ValidationError("Unknown workspace_id.")
             if type(expected_version) is not int or expected_version != record["version"]:
                 raise VersionConflictError(expected_version, record["version"], record["tree"])
-            budget = record["limits"].get("max_runs", self.cfg.max_runs)
+            budget = self._effective_limits(record)["max_runs"]
             if len(record["runs"]) >= budget:
                 raise ValidationError(f"This workspace has used its budget of {budget} runs; open a new workspace to continue.",
                                       {"stage": "limits", "max_runs": budget})
-            artifact = self._repo(ws_id).export_tree(record["tree"], destination, max_bytes=max_bytes)
+            artifact = self._repo(ws_id).export_tree(record["tree"], destination, max_bytes=max_bytes,
+                                                     exclude_prefixes=exclude_prefixes)
             if attach_run:
-                record["runs"] = (record["runs"] + [attach_run])[-100:]
+                keep = max(100, budget)
+                record["runs"] = (record["runs"] + [attach_run])[-keep:]
                 self._save(record)
             return {"record": record, "artifact": artifact}
 
@@ -1153,7 +1515,8 @@ class WorkspaceService:
         with self._exclusive(ws_id):
             record = self._load(ws_id)
             if record is not None:
-                record["runs"] = (record["runs"] + [run_id])[-100:]
+                keep = max(100, self._effective_limits(record)["max_runs"])
+                record["runs"] = (record["runs"] + [run_id])[-keep:]
                 self._save(record)
 
     # --- history (RG-402) ------------------------------------------------------------------
@@ -1346,27 +1709,33 @@ class WorkspaceService:
             raise ValidationError("Workspace source has no commit SHA to inspect history from.")
         return run_on(repository, head_sha)
 
-    # --- recovery & reconciliation (RG-405) ------------------------------------------------
-    def export_patch_artifact(self, ws_id: str, owner: str, *, artifacts: Any) -> dict[str, Any]:
-        """Store the workspace's complete canonical patch as a durable, recoverable artifact."""
+    # --- recovery, continuation & server-side transfers ------------------------------------
+    def export_patch_artifact(self, ws_id: str, owner: str, *, artifacts: Any, checkpoint: str | None = None) -> dict[str, Any]:
+        """Store the workspace's complete canonical patch (or a named checkpoint) as a durable, recoverable artifact."""
         if artifacts is None:
             raise ValidationError("Artifact storage is disabled on this server (REMOTEGEAR_ARTIFACTS=off).")
         record = self.get(ws_id, owner, operation="diff")
-        patch_bytes = self.canonical_patch(ws_id, record["source_tree"], record["tree"])
+        target_tree = record["tree"] if not checkpoint else self._base_tree(record, checkpoint)
+        patch_bytes = self.canonical_patch(ws_id, record["source_tree"], target_tree)
         patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+        eff = self._effective_limits(record)
+        ret_h = eff["recovery_retention_hours"] if record.get("protected") else None
+        suffix = f"-cp-{checkpoint}" if checkpoint else f"-v{record['version']}"
         meta = artifacts.put(
             owner=owner,
             repo=record["repo"],
             kind="patch",
-            name=f"{ws_id}-v{record['version']}.patch",
+            name=f"{ws_id}{suffix}.patch",
             data=patch_bytes,
             context={
                 "workspace_id": ws_id,
                 "workspace_version": record["version"],
                 "source_tree": record["source_tree"],
-                "tree": record["tree"],
+                "tree": target_tree,
                 "patch_sha256": patch_sha,
+                **({"checkpoint": checkpoint} if checkpoint else {}),
             },
+            retention_hours=ret_h,
         )
         with self._exclusive(ws_id):
             fresh = self._load(ws_id)
@@ -1375,10 +1744,187 @@ class WorkspaceService:
                 self._save(fresh)
         return {
             **self._ident(record),
+            "checkpoint": checkpoint,
+            "target_tree": target_tree,
             "patch_sha256": patch_sha,
             "patch_bytes": len(patch_bytes),
             "artifact": artifacts.public(meta),
         }
+
+    def clone(self, ws_id: str, owner: str, *, checkpoint: str | None = None,
+              label: str | None = None, purpose: str | None = None,
+              protected: bool = False, operations: tuple[str, ...] | None = None,
+              include_checkpoints: bool = False) -> dict[str, Any]:
+        """Clone/fork an existing workspace server-side (from current tree or a named checkpoint) with zero LLM transfer."""
+        src = self.get(ws_id, owner, operation="read")
+        src_repo_dir = self._dir(ws_id) / "repo"
+        scope = operations if operations is not None else tuple(src["scope"]["operations"])
+        policy_limits = dict(src.get("limits") or {})
+        snapshot_meta: dict[str, Any] = {}
+
+        def populate(dest_repo: WorkspaceRepo) -> str:
+            with self._exclusive(ws_id):
+                fresh = self._load(ws_id)
+                if fresh is None or fresh["expires_at"] <= self.clock():
+                    raise ValidationError("Unknown workspace_id.")
+                chosen_tree = fresh["tree"] if not checkpoint else self._base_tree(fresh, checkpoint)
+                snapshot_meta["source_tree"] = fresh["source_tree"]
+                snapshot_meta["tree"] = chosen_tree
+                snapshot_meta["version"] = fresh["version"]
+                snapshot_meta["checkpoints"] = {k: dict(v) for k, v in (fresh.get("checkpoints") or {}).items()}
+                if dest_repo.path.exists():
+                    shutil.rmtree(dest_repo.path)
+                shutil.copytree(src_repo_dir, dest_repo.path)
+            dest_repo.git("update-ref", "refs/remotegear/source", snapshot_meta["source_tree"])
+            dest_repo.git("update-ref", "refs/remotegear/current", snapshot_meta["tree"])
+            return snapshot_meta["tree"]
+
+        cloned = self.create(
+            owner=owner,
+            repo=src["repo"],
+            source=dict(src["source"]),
+            populate=populate,
+            pr=src["pr"],
+            operations=scope,
+            label=label,
+            purpose=purpose or src.get("purpose"),
+            protected=protected,
+            policy_limits=policy_limits,
+        )
+        with self._exclusive(cloned["workspace_id"]):
+            rec = self._load(cloned["workspace_id"]) or cloned
+            rec["source_tree"] = snapshot_meta["source_tree"]
+            rec["tree"] = snapshot_meta["tree"]
+            rec["cloned_from"] = {
+                "workspace_id": ws_id,
+                "version": snapshot_meta["version"],
+                "checkpoint": checkpoint,
+                "tree": snapshot_meta["tree"],
+            }
+            if include_checkpoints and snapshot_meta.get("checkpoints"):
+                rec["checkpoints"] = snapshot_meta["checkpoints"]
+            self._repo(rec["workspace_id"]).git("update-ref", "refs/remotegear/source", rec["source_tree"])
+            self._repo(rec["workspace_id"]).git("update-ref", "refs/remotegear/current", rec["tree"])
+            self._save(rec)
+            cloned = rec
+        return self.summary(cloned)
+
+    def transfer(self, ws_id: str, owner: str, *, expected_version: int, source_workspace_id: str,
+                 checkpoint: str | None = None, from_ref: str = "source",
+                 allow_lossy_markers: bool = False) -> dict[str, Any]:
+        """Transfer a lossless patch from another owned workspace (or named checkpoint) server-side."""
+        dest = self.get(ws_id, owner, operation="edit")
+        src = self.get(source_workspace_id, owner, operation="diff")
+        if dest["repo"].casefold() != src["repo"].casefold():
+            raise SecurityError("Cannot transfer patches between workspaces belonging to different repositories.")
+        base_tree = self._base_tree(src, from_ref)
+        target_tree = src["tree"] if not checkpoint else self._base_tree(src, checkpoint)
+        if base_tree == target_tree:
+            return {**self.summary(dest), "changed": False, "operation": "transfer", "patch_sha256": hashlib.sha256(b"").hexdigest(), "paths": []}
+        patch_bytes = self.canonical_patch(source_workspace_id, base_tree, target_tree)
+        patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+        try:
+            patch_text = patch_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationError("Transferred patch contains non-UTF-8 content.") from exc
+        applied = self.apply_patch(ws_id, owner, expected_version=expected_version, patch=patch_text,
+                                   allow_lossy_markers=allow_lossy_markers)
+        applied["transfer"] = {
+            "source_workspace_id": source_workspace_id,
+            "from_ref": from_ref,
+            "checkpoint": checkpoint,
+            "source_base_tree": base_tree,
+            "source_target_tree": target_tree,
+            "patch_sha256": patch_sha,
+            "patch_bytes": len(patch_bytes),
+            "server_side_lossless": True,
+        }
+        return applied
+
+    def apply_patch_artifact(self, ws_id: str, owner: str, *, expected_version: int, artifact_id: str,
+                             artifacts: Any, expected_sha256: str | None = None) -> dict[str, Any]:
+        """Lossless server-side application of a verified patch artifact directly from ArtifactStore.
+
+        Never transports patch bytes through the LLM and never weakens redaction integrity:
+        verifies ownership, repository binding, SHA-256 digest, and rejects corrupted/redacted artifacts.
+        """
+        if artifacts is None:
+            raise ValidationError("Artifact storage is disabled on this server (REMOTEGEAR_ARTIFACTS=off).")
+        dest = self.get(ws_id, owner, operation="edit")
+        meta = artifacts.get(artifact_id, owner)
+        if meta.get("kind") != "patch":
+            raise ValidationError(f"Artifact '{artifact_id}' has kind '{meta.get('kind')}', expected 'patch'.",
+                                  {"stage": "artifact_integrity"})
+        if (meta.get("repo") or "").casefold() != dest["repo"].casefold():
+            raise SecurityError("Artifact repository does not match destination workspace repository.",
+                                {"stage": "artifact_integrity"})
+        raw = artifacts.read(meta, 0, int(meta["size"]))
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != meta.get("sha256"):
+            raise SecurityError("Artifact byte digest mismatch; refusing to apply potentially corrupted artifact.",
+                                {"stage": "artifact_integrity"})
+        if meta.get("patch_sha256") and actual_sha != meta["patch_sha256"]:
+            raise SecurityError("Artifact patch_sha256 disagrees with stored bytes; refusing to apply.",
+                                {"stage": "artifact_integrity"})
+        if expected_sha256 is not None and actual_sha.lower() != expected_sha256.strip().lower():
+            raise SecurityError("Artifact SHA-256 does not match expected_sha256; refusing to apply.",
+                                {"stage": "artifact_integrity", "expected_sha256": expected_sha256, "actual_sha256": actual_sha})
+        if not raw:
+            return {**self.summary(dest), "changed": False, "operation": "apply_artifact", "artifact_id": artifact_id, "patch_sha256": actual_sha}
+        try:
+            patch_text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationError("Patch artifact is not valid UTF-8.", {"stage": "artifact_integrity"}) from exc
+        # Apply with allow_lossy_markers=False so genuinely redacted/corrupted patch artifacts are STILL refused!
+        applied = self.apply_patch(ws_id, owner, expected_version=expected_version, patch=patch_text, allow_lossy_markers=False)
+        applied["artifact_applied"] = {
+            "artifact_id": artifact_id,
+            "patch_sha256": actual_sha,
+            "patch_bytes": len(raw),
+            "source_workspace_id": meta.get("workspace_id"),
+            "server_side_lossless": True,
+        }
+        return applied
+
+    def advance_base(self, ws_id: str, owner: str, *, new_head_sha: str, new_base_tree: str,
+                     new_branch: str | None = None, client: Any | None = None) -> dict[str, Any]:
+        """Advance a workspace's baseline after a verified remote publication, preserving later unpublished work."""
+        validate_sha(new_head_sha, "new_head_sha")
+        validate_sha(new_base_tree, "new_base_tree")
+        self.get(ws_id, owner, operation="manage")
+        with self._exclusive(ws_id):
+            record = self._load(ws_id)
+            if record is None or record["expires_at"] <= self.clock():
+                raise ValidationError("Unknown workspace_id.")
+            repository = self._repo(ws_id)
+            # Confirm new_base_tree exists in this workspace's object store
+            repository.git("cat-file", "-e", f"{new_base_tree}^{{tree}}")
+            old_source_sha = record["source"].get("head_sha")
+            old_source_tree = record["source_tree"]
+            record["source_tree"] = new_base_tree
+            record["source"] = dict(record["source"])
+            record["source"]["head_sha"] = new_head_sha
+            if new_branch:
+                if record["source"].get("kind") == "branch":
+                    record["source"]["branch"] = new_branch
+                else:
+                    record["source"]["head_ref"] = new_branch
+            if record["source"].get("kind") == "pr_head":
+                record["source"]["head_tree"] = new_base_tree
+            repository.git("update-ref", "refs/remotegear/source", new_base_tree)
+            record["updated_at"] = self.clock()
+            record["history"] = (record["history"] + [{
+                "version": record["version"],
+                "operation": "advance_base",
+                "paths": [],
+                "tree": record["tree"],
+                "new_source_sha": new_head_sha,
+                "old_source_sha": old_source_sha,
+                "old_source_tree": old_source_tree,
+                "at": record["updated_at"],
+            }])[-MAX_HISTORY:]
+            self._save(record)
+            return record
 
     def reconcile_workspace(
         self,
@@ -1532,7 +2078,8 @@ def open_workspace(client: Any, repo: str, *, service: WorkspaceService, owner: 
                    number: int | None = None, expected_head: str | None = None, expected_base: str | None = None,
                    branch: str | None = None, expected_sha: str | None = None,
                    operations: list[str] | None = None,
-                   label: str | None = None, purpose: str | None = None, protected: bool = False) -> dict[str, Any]:
+                   label: str | None = None, purpose: str | None = None, protected: bool = False,
+                   policy_limits: dict[str, Any] | None = None) -> dict[str, Any]:
     """Create a workspace at an exact revision. Every revision is verified against what was actually fetched."""
     from remotegear.errors import RevisionMismatchError
     from remotegear.git_workspace import pr_context, validate_ref, verify_context
@@ -1593,5 +2140,5 @@ def open_workspace(client: Any, repo: str, *, service: WorkspaceService, owner: 
 
     record = service.create(owner=owner, repo=repo, source=descriptor, populate=populate, pr=number,
                             operations=tuple(operations) if operations else None,
-                            label=label, purpose=purpose, protected=protected)
+                            label=label, purpose=purpose, protected=protected, policy_limits=policy_limits)
     return service.summary(record)

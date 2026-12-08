@@ -99,6 +99,7 @@ class ArtifactLimits:
     max_owner_bytes: int = 512 * 1024 * 1024
     max_total_bytes: int = 4096 * 1024 * 1024
     retention_hours: float = 24.0
+    protected_retention_hours: float = 168.0
 
 
 def sniff(data: bytes) -> dict[str, Any]:
@@ -169,7 +170,8 @@ class ArtifactStore:
         return found
 
     # --- storage ---------------------------------------------------------------------------
-    def put(self, *, owner: str, repo: str, kind: str, name: str, data: bytes, context: dict[str, Any]) -> dict[str, Any]:
+    def put(self, *, owner: str, repo: str, kind: str, name: str, data: bytes, context: dict[str, Any],
+            retention_hours: float | None = None) -> dict[str, Any]:
         """Store one artifact. `context` carries the revision and tree it is evidence for (never runner-supplied)."""
         self.start()
         self.purge()
@@ -181,6 +183,8 @@ class ArtifactStore:
         if kind == "screenshot" and info["class"] != "image":
             raise ValidationError("A screenshot must be a PNG, JPEG or WebP image.")
         clean = normalize_artifact_name(name, mime=info["mime"], kind=kind)
+        max_ret = max(self.limits.retention_hours, self.limits.protected_retention_hours)
+        eff_retention = self.limits.retention_hours if retention_hours is None else min(max(float(retention_hours), 0.1), max_ret)
         with self._lock:
             live = [r for r in self.records() if r["expires_at"] > self.clock()]
             if sum(r["size"] for r in live if r["owner"] == owner) + len(data) > self.limits.max_owner_bytes:
@@ -197,7 +201,7 @@ class ArtifactStore:
                 now = self.clock()
                 record = {"schema": SCHEMA, "artifact_id": artifact_id, "owner": owner, "repo": repo, "kind": kind, "name": clean,
                           "mime": info["mime"], "class": info["class"], "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-                          "created_at": now, "expires_at": now + self.limits.retention_hours * 3600, **context}
+                          "created_at": now, "expires_at": now + eff_retention * 3600, "retention_hours": eff_retention, **context}
                 tmp = directory / "meta.tmp"
                 tmp.write_text(json.dumps(record, separators=(",", ":")))
                 os.replace(tmp, directory / "meta.json")
@@ -209,7 +213,8 @@ class ArtifactStore:
     def public(self, record: dict[str, Any]) -> dict[str, Any]:
         """Metadata a caller may see. No path, no URL; the class says how the content can be delivered."""
         out = {k: record[k] for k in ("artifact_id", "kind", "name", "mime", "size", "sha256", "repo") if k in record}
-        out.update({k: record.get(k) for k in ("run_id", "workspace_id", "workspace_version", "source_revision", "tested_tree") if k in record})
+        out.update({k: record.get(k) for k in ("run_id", "workspace_id", "workspace_version", "source_revision", "tested_tree",
+                                               "source_tree", "tree", "patch_sha256", "checkpoint", "recovery_reason") if k in record})
         out.update(created_at=_iso(record["created_at"]), expires_at=_iso(record["expires_at"]),
                    untrusted_active_content=record["class"] == "active_text",
                    delivery={"image": "native_image", "text": "text_window", "active_text": "text_window_untrusted",
