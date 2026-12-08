@@ -1,0 +1,130 @@
+# Trusted full-stack engineering policy example for a Python + Node monorepo.
+#
+# Copy and adapt this entry into your private deployment policy.toml directory.
+# Never commit private repository policies, credentials, or confidential lockfiles
+# into the public RemoteGear repository.
+
+[repos."example-org/fullstack-app"]
+profile = "python-pytest"
+test_dirs = ["apps/api/tests", "apps/web/__tests__"]
+requirements = "fullstack-example.requirements.txt"
+source_exclude_prefixes = ["docs/archive/media", "assets/recordings"]
+profiles = [
+    "python-pytest",
+    "python-lint",
+    "python-typecheck",
+    "python-syntax",
+    "node-test",
+    "node-typecheck",
+    "node-build",
+    "docs-validate",
+    "repo-task",
+    "sandbox-exec",
+    "browser-playwright",
+    "playwright-spec",
+]
+
+[repos."example-org/fullstack-app".workspace]
+ttl_hours = 168.0
+max_ttl_hours = 720.0
+protected_ttl_hours = 168.0
+protected_max_ttl_hours = 720.0
+recovery_retention_hours = 168.0
+max_workspace_mib = 2048
+max_file_bytes = 5242880
+max_changed_files = 1000
+max_checkpoints = 100
+max_runs = 250
+read_max_lines = 1200
+read_max_bytes = 196608
+search_max_results = 300
+
+[repos."example-org/fullstack-app".publish]
+max_files = 150
+max_changed_lines = 20000
+max_patch_bytes = 4194304
+allow_new_branch_publish = true
+allow_existing_branch_publish = true
+allow_draft_pr = true
+allowed_branch_prefixes = ["feature/", "fix/", "codex/", "chore/", "docs/"]
+protected_branches = ["main", "master", "dev", "release/*"]
+
+[repos."example-org/fullstack-app".node-test]
+test_dirs = ["apps/web/__tests__"]
+cwd = "apps/web"
+
+[repos."example-org/fullstack-app".node-typecheck]
+cwd = "apps/web"
+
+[repos."example-org/fullstack-app".node-build]
+cwd = "apps/web"
+
+[repos."example-org/fullstack-app".browser-playwright.profiles.api]
+kind = "command"
+argv = ["python3", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "{port}"]
+cwd = "apps/api"
+readiness_path = "/health"
+startup_timeout_seconds = 30
+
+[repos."example-org/fullstack-app".sandbox-exec]
+enabled = true
+command_families = ["python", "node", "db"]
+allowed_executables = ["alembic", "uvicorn"]
+max_timeout_seconds = 600
+allow_inline_script = true
+needs_env = true
+needs_node_env = false
+allow_caller_env = false
+allowed_env_keys = [
+    "APP_ENV",
+    "APP_OFFLINE_TESTS",
+    "APP_POSTGRES_TESTS",
+    "NEXT_TELEMETRY_DISABLED",
+    "PYTHONPATH",
+    "PYTEST_ADDOPTS",
+]
+allow_services = ["postgres", "redis"]
+service_env_aliases = { APP_DISPOSABLE_PG_CLUSTER_ID = "REMOTEGEAR_DISPOSABLE_PG_CLUSTER_ID" }
+env = { PYTHONPATH = "apps/api:.", APP_ENV = "test" }
+
+[repos."example-org/fullstack-app".tasks.test-fast]
+argv = ["python3", "-m", "pytest", "-q", "apps/api/tests"]
+cwd = "."
+allow_extra_args = true
+timeout_seconds = 300
+needs_env = true
+env = { PYTHONPATH = "apps/api:.", APP_ENV = "test", APP_OFFLINE_TESTS = "1" }
+description = "Run fast offline backend unit test suite."
+
+[repos."example-org/fullstack-app".tasks.test-postgres]
+argv = ["python3", "-m", "pytest", "-q", "apps/api/tests/integration"]
+cwd = "."
+allow_extra_args = true
+timeout_seconds = 600
+needs_env = true
+services = ["postgres", "redis"]
+service_env_aliases = { APP_DISPOSABLE_PG_CLUSTER_ID = "REMOTEGEAR_DISPOSABLE_PG_CLUSTER_ID" }
+env = { PYTHONPATH = "apps/api:.", APP_ENV = "test", APP_POSTGRES_TESTS = "1" }
+description = "Run PostgreSQL integration tests against an isolated disposable PostgreSQL+pgvector and Redis instance."
+
+[repos."example-org/fullstack-app".tasks.web-test]
+argv = ["npm", "test"]
+cwd = "apps/web"
+timeout_seconds = 300
+needs_node_env = true
+description = "Run frontend Node/TypeScript unit tests."
+
+[repos."example-org/fullstack-app".tasks.web-typecheck]
+argv = ["npx", "tsc", "--noEmit"]
+cwd = "apps/web"
+timeout_seconds = 300
+needs_node_env = true
+description = "Run frontend TypeScript type checking."
+
+[repos."example-org/fullstack-app".tasks.web-build]
+argv = ["npm", "run", "build"]
+cwd = "apps/web"
+timeout_seconds = 600
+needs_node_env = true
+env = { NEXT_TELEMETRY_DISABLED = "1" }
+description = "Build frontend production bundle."

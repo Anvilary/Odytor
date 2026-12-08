@@ -80,6 +80,13 @@ Workspaces opened from a branch (`source="branch"`) with `"publish"` in `operati
 
 ## Policy-Controlled Limits and Opt-In Path Categories (`RG-404`)
 
-- Publication limits can be tuned per deployment via `REMOTEGEAR_PUBLISH_MAX_FILES`, `REMOTEGEAR_PUBLISH_MAX_CHANGED_LINES`, and `REMOTEGEAR_PUBLISH_MAX_PATCH_BYTES`.
+- Publication limits can be tuned per deployment via `REMOTEGEAR_PUBLISH_MAX_FILES` (up to 500), `REMOTEGEAR_PUBLISH_MAX_CHANGED_LINES` (up to 100,000), and `REMOTEGEAR_PUBLISH_MAX_PATCH_BYTES` (up to 16 MiB), or per repository under `[repos."...".publish]`.
 - Maintainer repository policies can opt specific sensitive categories into publication via `[repos."...".publish] allow_sensitive_categories = [...]` (`dependency_manifests`, `build_config`, `ci_workflows`, `deployment_scripts`, `executable_files`). All five remain blocked by default, and `.git`, `.env`, private keys/certificates, and path traversal are unconditionally forbidden.
 - Authorization metadata explicitly records `agent_flag_is_independent_human_proof: false` to keep policy boundaries honest.
+
+## Incremental Feature-Branch Publication and Checkpoint Continuation
+
+- **Additive branch appends (`branch_mode="append"`)**: When `[repos."...".publish]` sets `allow_existing_branch_publish = true` (and optional `allowed_branch_prefixes` / `protected_branches`), a `source="branch"` workspace can append additive commits directly onto an existing authorized feature branch without opening a pull request first. `main`, `master`, the live GitHub `default_branch`, and any `protected_branches` pattern remain unconditionally blocked. Concurrent remote branch advancement fails closed with `RevisionMismatchError` (never force-pushed).
+- **Checkpoint-aware publication (`checkpoint="..."`)**: Pass `checkpoint` to `publish_plan` to plan and publish an earlier named checkpoint without resetting the active workspace.
+- **Workspace continuation (`advance_workspace=true`)**: Enabled by default for `checkpoint` and `branch_mode="append"` plans. After `publish_apply` verifies the remote commit, RemoteGear advances `source_tree` and `source.head_sha` to the published revision while keeping the workspace open, preserving remaining unpublished edits and subsequent checkpoints.
+- **Validation gate (`require_green_validation = true`)**: Optional per-repo publish policy requiring at least one passing run (and zero failing runs) on the exact planned tree before `publish_plan` succeeds.
