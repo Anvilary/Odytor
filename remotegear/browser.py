@@ -234,8 +234,11 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
     spool: Path | None = None
     try:
         spool = service.spool_dir(run_id)
-        taken = workspaces.snapshot(workspace_id, owner, expected_version=expected_version, destination=spool / "source.tar",
-                                    max_bytes=cfg.max_source_bytes, attach_run=run_id)
+        snap_kwargs: dict[str, Any] = {"expected_version": expected_version, "destination": spool / "source.tar",
+                                       "max_bytes": cfg.max_source_bytes, "attach_run": run_id}
+        if policy.source_exclude_prefixes:
+            snap_kwargs["exclude_prefixes"] = policy.source_exclude_prefixes
+        taken = workspaces.snapshot(workspace_id, owner, **snap_kwargs)
         ws = taken["record"]
         if session is None:
             session = sessions.create(owner=owner, repo=repo, workspace_id=workspace_id, version=ws["version"], tree=ws["tree"], base=base, service=service)

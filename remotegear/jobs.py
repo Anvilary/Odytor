@@ -744,11 +744,26 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
     if sandbox.get("timed_out"):
         return end("timeout", "timeout", "The sandbox exceeded its execution deadline.")
 
+    engine_code = sandbox.get("engine_exit_code")
+    engine_stderr = _str(sandbox.get("engine_stderr_tail"), 600)
     report = payload.get("report")
     if not isinstance(report, dict) or report.get("harness") != 1:
+        if engine_code == 137 or "oom" in engine_stderr.lower() or "out of memory" in engine_stderr.lower():
+            return end("failed", "resource_exhausted",
+                       "The sandbox container was killed due to memory or resource exhaustion (OOM / SIGKILL).",
+                       oom_killed=True, engine_exit_code=engine_code, stderr=safe_text(engine_stderr, 600))
         return end("setup_error", "missing_report", "The sandbox produced no valid report.",
-                   engine_exit_code=sandbox.get("engine_exit_code"),
-                   stderr=safe_text(_str(sandbox.get("engine_stderr_tail"), 600), 600))
+                   engine_exit_code=engine_code,
+                   stderr=safe_text(engine_stderr, 600))
+
+    if isinstance(report.get("services"), dict):
+        outcome["services"] = report["services"]
+    if isinstance(report.get("service_logs"), dict):
+        outcome["service_logs"] = {
+            _str(k, 32): safe_text(_str(v, 4096), 4096)
+            for k, v in list(report["service_logs"].items())[:8]
+            if isinstance(k, str) and isinstance(v, str)
+        }
 
     if isinstance(report.get("error"), dict):
         err = report["error"]
@@ -759,6 +774,30 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
         return end("setup_error", stage, msg)
 
     outcome["log"] = _sanitize_log(report.get("log"))
+    if isinstance(report.get("stdout"), dict):
+        outcome["stdout"] = _sanitize_log(report.get("stdout"))
+    if isinstance(report.get("stderr"), dict):
+        outcome["stderr"] = _sanitize_log(report.get("stderr"))
+    if isinstance(report.get("steps"), list):
+        clean_steps = []
+        for st in report["steps"][:32]:
+            if isinstance(st, dict):
+                clean_steps.append({
+                    "index": _int(st.get("index"), 100),
+                    "name": _str(st.get("name"), 64),
+                    "argv": [_str(a, 200) for a in (st.get("argv") or [])[:40]],
+                    "cwd": _str(st.get("cwd"), 200) or ".",
+                    "exit_code": st.get("exit_code") if type(st.get("exit_code")) is int else None,
+                    "timed_out": bool(st.get("timed_out", False)),
+                    "duration_seconds": round(_num(st.get("duration_seconds"), 1e6), 3),
+                    "ok": bool(st.get("ok", False)),
+                    "stdout_tail": _str(st.get("stdout_tail"), 2048),
+                    "stderr_tail": _str(st.get("stderr_tail"), 2048),
+                })
+        outcome["steps"] = clean_steps
+        outcome["steps_total"] = _int(report.get("steps_total"), 100)
+        outcome["steps_executed"] = _int(report.get("steps_executed"), 100)
+        outcome["steps_passed"] = _int(report.get("steps_passed"), 100)
     limits = sandbox.get("limits") if isinstance(sandbox.get("limits"), dict) else {}
     outcome["execution"] = {
         "container_seconds": round(_num(sandbox.get("container_seconds"), 1e6), 3),
@@ -812,6 +851,10 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
 
     if exit_code is None:
         return end("setup_error", "missing_report", f"Profile '{profile}' reported no exit status.")
+    if exit_code in {-9, 137} or "memoryerror" in log_sample or "out of memory" in log_sample or "javascript heap out of memory" in log_sample:
+        return end("failed", "resource_exhausted",
+                   f"Profile '{profile}' terminated due to resource or memory exhaustion (exit {exit_code}).",
+                   exit_code=exit_code, oom_killed=(exit_code in {-9, 137}))
     if exit_code < 0:
         return end("failed", "killed_by_signal", f"Profile '{profile}' was killed by signal {-exit_code} (possibly a resource limit).", exit_code=exit_code)
 

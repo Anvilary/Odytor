@@ -350,12 +350,144 @@ def validate_path_selectors(selectors: object) -> tuple[str, ...]:
 
 _TASK_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 _EXEC_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$")
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 _ARG_DISALLOWED = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_BRANCH_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)*/$")
+_BRANCH_PATTERN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.*?/-]{0,127}$")
 MAX_TASK_ARGV = 40
 MAX_EXTRA_ARGS = 20
 MAX_ARG_BYTES = 512
 MAX_INLINE_SCRIPT_BYTES = 32768
 MAX_NODE_LOCKFILE_BYTES = 4 * 1024 * 1024
+MAX_ENV_VARS = 32
+MAX_ENV_VALUE_BYTES = 1024
+MAX_EXEC_STEPS = 16
+
+SUPPORTED_SERVICES: tuple[str, ...] = ("postgres", "redis")
+SERVICE_ENV_EXPORTS: frozenset[str] = frozenset({
+    "DATABASE_URL", "POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_USER",
+    "POSTGRES_PASSWORD", "POSTGRES_DB", "POSTGRES_MAINTENANCE_DB",
+    "REMOTEGEAR_DISPOSABLE_PG_CLUSTER_ID", "REDIS_URL",
+})
+MAX_SOURCE_EXCLUDE_PREFIXES = 32
+
+COMMAND_FAMILIES: dict[str, tuple[str, ...]] = {
+    "python": ("python3", "python", "pytest", "ruff", "mypy", "black"),
+    "node": ("node", "npm", "npx", "pnpm", "tsx", "tsc", "eslint"),
+    "build": ("make", "cmake", "ctest", "gcc", "clang", "cc"),
+    "db": ("psql", "pg_isready", "pg_dump", "redis-cli"),
+}
+
+from remotegear.envvars import ALL_PREFIXES as _ENV_ALL_PREFIXES
+
+_FORBIDDEN_ENV_KEYS = frozenset({
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG",
+    "PATH", "HOME", "TMPDIR", "SHELL", "IFS", "BASH_ENV", "ENV", "CDPATH",
+    "PYTHONSTARTUP", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE",
+    "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_PATH",
+    "XDG_CACHE_HOME", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR",
+    "PERL5OPT", "RUBYOPT",
+    "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+})
+_FORBIDDEN_ENV_PREFIXES = ("DYLD_", *_ENV_ALL_PREFIXES)
+
+
+def expand_command_families(executables: list[str] | tuple[str, ...] = (),
+                            families: list[str] | tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Expand curated command family names alongside explicit executable names."""
+    out: list[str] = []
+    for fam in families:
+        if not isinstance(fam, str) or fam not in COMMAND_FAMILIES:
+            raise ProfileError(f"Unknown command family {fam!r}. Allowed: {', '.join(sorted(COMMAND_FAMILIES))}.")
+        out.extend(COMMAND_FAMILIES[fam])
+    for exe in executables:
+        if not isinstance(exe, str) or not _EXEC_NAME.fullmatch(exe):
+            raise ProfileError(f"Invalid executable name: {exe!r}.")
+        out.append(exe)
+    return tuple(dict.fromkeys(out))
+
+
+def validate_env_vars(env: object, *, allowed_keys: tuple[str, ...] | None = None,
+                      allow_unlisted: bool = False) -> dict[str, str]:
+    """Validate a bounded map of non-privileged environment variables for sandbox execution."""
+    if env is None:
+        return {}
+    if not isinstance(env, dict):
+        raise ProfileError("env must be a JSON object mapping string keys to string values.")
+    if len(env) > MAX_ENV_VARS:
+        raise ProfileError(f"At most {MAX_ENV_VARS} environment variables are allowed.")
+    allowed_set = set(allowed_keys) if allowed_keys is not None else None
+    cleaned: dict[str, str] = {}
+    for k, v in env.items():
+        if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+            raise ProfileError(f"Invalid environment variable name: {k!r}.")
+        if k in _FORBIDDEN_ENV_KEYS or any(k.startswith(p) for p in _FORBIDDEN_ENV_PREFIXES):
+            raise ProfileError(f"Environment variable '{k}' is forbidden by sandbox security policy.")
+        if allowed_set is not None and not allow_unlisted and k not in allowed_set:
+            raise ProfileError(f"Environment variable '{k}' is not permitted by repository policy.")
+        if not isinstance(v, str) or "\0" in v or "\n" in v or "\r" in v or len(v.encode("utf-8", errors="replace")) > MAX_ENV_VALUE_BYTES:
+            raise ProfileError(f"Invalid value for environment variable '{k}' (must be single-line UTF-8, <= {MAX_ENV_VALUE_BYTES} bytes).")
+        cleaned[k] = v
+    return cleaned
+
+
+def validate_services(services: object, *, allowed_services: tuple[str, ...] = SUPPORTED_SERVICES) -> tuple[str, ...]:
+    """Validate requested disposable in-sandbox services (e.g. postgres, redis)."""
+    if services is None:
+        return ()
+    if not isinstance(services, (list, tuple)):
+        raise ProfileError("services must be a list of service names.")
+    out: list[str] = []
+    for item in services:
+        if not isinstance(item, str) or item not in SUPPORTED_SERVICES:
+            raise ProfileError(f"Unsupported service {item!r}. Supported: {', '.join(SUPPORTED_SERVICES)}.")
+        if item not in allowed_services:
+            raise ProfileError(f"Service '{item}' is not permitted by repository policy. Allowed: {', '.join(allowed_services) or 'none'}.")
+        out.append(item)
+    return tuple(dict.fromkeys(out))
+
+
+def validate_service_env_aliases(aliases: object) -> dict[str, str]:
+    """Validate policy-defined aliases mapping target env names to known disposable service exports."""
+    if aliases is None:
+        return {}
+    if not isinstance(aliases, dict) or len(aliases) > 16:
+        raise ProfileError("service_env_aliases must be a mapping of at most 16 entries.")
+    cleaned: dict[str, str] = {}
+    for target_key, source_key in aliases.items():
+        if not isinstance(target_key, str) or not _ENV_KEY_RE.fullmatch(target_key):
+            raise ProfileError(f"Invalid service_env_aliases target key: {target_key!r}.")
+        if target_key in _FORBIDDEN_ENV_KEYS or any(target_key.startswith(p) for p in _FORBIDDEN_ENV_PREFIXES):
+            raise ProfileError(f"service_env_aliases target key '{target_key}' is forbidden by sandbox security policy.")
+        if not isinstance(source_key, str) or source_key not in SERVICE_ENV_EXPORTS:
+            raise ProfileError(
+                f"service_env_aliases source '{source_key}' is not a known service export. "
+                f"Allowed: {', '.join(sorted(SERVICE_ENV_EXPORTS))}."
+            )
+        cleaned[target_key] = source_key
+    return cleaned
+
+
+def validate_source_exclude_prefixes(prefixes: object, *, test_dirs: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Validate policy-defined repo-relative prefixes excluded from runner source tarballs."""
+    if prefixes is None:
+        return ()
+    if not isinstance(prefixes, (list, tuple)) or len(prefixes) > MAX_SOURCE_EXCLUDE_PREFIXES:
+        raise ProfileError(f"source_exclude_prefixes must be a list of at most {MAX_SOURCE_EXCLUDE_PREFIXES} repo-relative paths.")
+    cleaned: list[str] = []
+    for raw in prefixes:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ProfileError("Each source_exclude_prefixes entry must be a non-empty repo-relative path.")
+        norm = validate_repo_path(raw.strip().rstrip("/"))
+        for td in test_dirs:
+            td_norm = td.rstrip("/")
+            if td_norm == norm or td_norm.startswith(norm + "/"):
+                raise ProfileError(f"source_exclude_prefixes entry '{norm}' must not exclude configured test_dir '{td_norm}'.")
+        cleaned.append(norm)
+    return tuple(dict.fromkeys(cleaned))
 
 
 def validate_argv_list(argv: object, *, max_items: int = MAX_TASK_ARGV) -> tuple[str, ...]:
@@ -401,6 +533,10 @@ def validate_task_request(policy: RepoPolicy, task_name: object, extra_args: obj
         "memory_mib": cfg.get("memory_mib"),
         "needs_env": bool(cfg.get("needs_env")),
         "needs_node_env": bool(cfg.get("needs_node_env")),
+        "env": dict(cfg.get("env") or {}),
+        "services": tuple(cfg.get("services") or ()),
+        "service_env_aliases": dict(cfg.get("service_env_aliases") or {}),
+        "steps": [dict(s) for s in (cfg.get("steps") or ())],
         "description": cfg.get("description", ""),
     }
 
@@ -413,6 +549,9 @@ def validate_sandbox_exec_request(
     script: object = None,
     script_language: object = None,
     timeout_seconds: object = None,
+    env: object = None,
+    services: object = None,
+    steps: object = None,
     max_runner_timeout: int = 600,
 ) -> dict:
     """Validate a policy-enabled general isolated execution request (RG-303)."""
@@ -434,7 +573,27 @@ def validate_sandbox_exec_request(
     if cwd is not None and cwd != "" and cwd != ".":
         rel_cwd = validate_repo_path(cwd)
 
+    policy_env = dict(cfg.get("env") or {})
+    allowed_env_keys = tuple(cfg.get("allowed_env_keys") or ())
+    allow_caller_env = bool(cfg.get("allow_caller_env", False))
+    caller_env = validate_env_vars(
+        env,
+        allowed_keys=allowed_env_keys if not allow_caller_env else None,
+        allow_unlisted=allow_caller_env,
+    )
+    merged_env = {**policy_env, **caller_env}
+
+    allowed_services = tuple(cfg.get("allow_services") or ())
+    validated_services = validate_services(services, allowed_services=allowed_services)
+
+    provided_modes = sum(x is not None for x in (command, script, steps))
+    if provided_modes == 0:
+        raise ProfileError("Provide one of command, script, or steps for sandbox-exec.")
+    if provided_modes > 1:
+        raise ProfileError("Provide only one of command, script, or steps, not multiple.")
+
     inline_script: dict | None = None
+    validated_steps: list[dict[str, Any]] = []
     if script is not None:
         if not cfg.get("allow_inline_script", True):
             raise ProfileError("Inline reproducer scripts are disabled by policy for this repository.")
@@ -450,10 +609,33 @@ def validate_sandbox_exec_request(
             raise ProfileError(f"Executable '{exe}' is not permitted by sandbox-exec policy.")
         if exe not in allowed_execs and lang == "python":
             exe = "python"
-        if command is not None:
-            raise ProfileError("Provide either command or script, not both.")
         argv = [exe, f"{INPUT_DIR}/repro_script" + (".py" if lang == "python" else ".mjs")]
         inline_script = {"language": lang, "content": script}
+    elif steps is not None:
+        if not isinstance(steps, (list, tuple)) or not steps or len(steps) > MAX_EXEC_STEPS:
+            raise ProfileError(f"steps must be a non-empty list of at most {MAX_EXEC_STEPS} step objects.")
+        for idx, raw_step in enumerate(steps):
+            if not isinstance(raw_step, dict):
+                raise ProfileError(f"steps[{idx}] must be an object with 'command'.")
+            s_argv = validate_argv_list(raw_step.get("command"), max_items=MAX_TASK_ARGV)
+            if s_argv[0] not in allowed_execs:
+                raise ProfileError(f"steps[{idx}]: executable {s_argv[0]!r} is not permitted by sandbox-exec policy.")
+            s_cwd = raw_step.get("cwd", rel_cwd)
+            s_cwd_clean = "." if s_cwd in (None, "", ".") else validate_repo_path(s_cwd)
+            s_env = validate_env_vars(
+                raw_step.get("env"),
+                allowed_keys=allowed_env_keys if not allow_caller_env else None,
+                allow_unlisted=allow_caller_env,
+            )
+            s_name = str(raw_step.get("name") or f"step-{idx + 1}")[:64]
+            validated_steps.append({
+                "name": s_name,
+                "argv": list(s_argv),
+                "cwd": s_cwd_clean,
+                "env": s_env,
+                "continue_on_error": bool(raw_step.get("continue_on_error", False)),
+            })
+        argv = list(validated_steps[0]["argv"])
     else:
         argv_t = validate_argv_list(command, max_items=MAX_TASK_ARGV)
         if argv_t[0] not in allowed_execs:
@@ -465,6 +647,10 @@ def validate_sandbox_exec_request(
         "cwd": rel_cwd,
         "timeout_seconds": timeout,
         "script": inline_script,
+        "env": merged_env,
+        "services": validated_services,
+        "service_env_aliases": dict(cfg.get("service_env_aliases") or {}),
+        "steps": validated_steps,
         "needs_env": bool(cfg.get("needs_env")),
         "needs_node_env": bool(cfg.get("needs_node_env")),
     }
@@ -503,7 +689,7 @@ _MARKER = re.compile(r"[A-Za-z0-9._<>=!~'\" ()-]+")
 _HASHES = re.compile(r"(?:\s*--hash=sha256:[0-9a-f]{64})*")
 
 
-def validate_requirements(text: object) -> str:
+def validate_requirements(text: object, *, require_pytest: bool = True) -> str:
     """Pinned PyPI requirements only: no URLs, paths, options, editables or includes."""
     if not isinstance(text, str) or "\0" in text:
         raise ProfileError("Requirements must be text.")
@@ -544,7 +730,7 @@ def validate_requirements(text: object) -> str:
     if any(has for _, has in pins) and not all(has for _, has in pins):
         missing = next(text for text, has in pins if not has)
         raise ProfileError(f"Hash-pinned requirements must hash every package; missing for {missing[:60]!r}.")
-    if not any(re.match(r"\s*pytest(?:\[[^\]]*\])?==", line, re.I) for line in kept):
+    if require_pytest and not any(re.match(r"\s*pytest(?:\[[^\]]*\])?==", line, re.I) for line in kept):
         raise ProfileError("The approved requirements must pin pytest.")
     return "\n".join(kept) + "\n"
 
@@ -567,6 +753,11 @@ class RepoPolicy:
     def profiles(self) -> tuple[str, ...]:
         """Every profile the maintainer enabled for this repository; nothing else may run."""
         return (self.profile, *[n for n in self.extra if n in PROFILES and n != self.profile])
+
+    @property
+    def source_exclude_prefixes(self) -> tuple[str, ...]:
+        """Maintainer-configured repo-relative prefixes excluded from runner source exports."""
+        return tuple(self.extra.get("source_exclude_prefixes") or ())
 
 
 class RepoPolicies(dict[str, RepoPolicy]):
@@ -858,27 +1049,43 @@ def load_policies(path: str | Path) -> RepoPolicies:
             if file.parent.resolve() not in req_path.parents:
                 raise ProfileError("Requirements files must live beside the policy file.")
             try:
-                text = validate_requirements(req_path.read_text(encoding="utf-8"))
+                needs_pytest = (profile == PROFILE_NAME) or (PROFILE_NAME in enabled)
+                text = validate_requirements(req_path.read_text(encoding="utf-8"), require_pytest=needs_pytest)
             except (OSError, UnicodeError, ProfileError) as exc:
                 raise ProfileError(f"Cannot load approved requirements for {repo} from {req_path.name} ({type(exc).__name__}). "
                                    "Check the file and package pins.") from exc
         else:
             text = ""  # a profile without Python dependencies has nothing to approve
         extra: dict = {}
+        if "source_exclude_prefixes" in entry:
+            extra["source_exclude_prefixes"] = validate_source_exclude_prefixes(
+                entry["source_exclude_prefixes"], test_dirs=tuple(roots),
+            )
         for p in enabled:
             if p != profile and p not in {SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE}:
                 extra.setdefault(p, {})
         for p_name in PROFILES:
             if p_name in entry and p_name not in {NODE_PROFILE, BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE} and p_name != profile:
                 val = entry[p_name]
-                extra[p_name] = val if isinstance(val, dict) else {}
+                if isinstance(val, dict):
+                    cleaned_p: dict = dict(val)
+                    if "cwd" in cleaned_p and cleaned_p["cwd"] != ".":
+                        cleaned_p["cwd"] = validate_repo_path(cleaned_p["cwd"])
+                    if "env" in cleaned_p:
+                        cleaned_p["env"] = validate_env_vars(cleaned_p["env"])
+                    extra[p_name] = cleaned_p
+                else:
+                    extra[p_name] = {}
         if NODE_PROFILE in entry:
             table = entry[NODE_PROFILE]
             node_dirs = table.get("test_dirs", dirs) if isinstance(table, dict) else None
             if not isinstance(node_dirs, list) or not node_dirs or any(
                     not isinstance(d, str) or _SELECTOR_PATH.fullmatch(d.rstrip("/")) is None for d in node_dirs):
                 raise ProfileError(f"Invalid {NODE_PROFILE} settings for {repo}.")
-            extra[NODE_PROFILE] = {"test_dirs": tuple(d.rstrip("/") for d in node_dirs)}
+            node_extra: dict = {"test_dirs": tuple(d.rstrip("/") for d in node_dirs)}
+            if isinstance(table, dict) and table.get("cwd") not in (None, "", "."):
+                node_extra["cwd"] = validate_repo_path(table["cwd"])
+            extra[NODE_PROFILE] = node_extra
         if BROWSER_PROFILE in entry:
             from remotegear.browser_spec import SpecError, validate_serve
             table = entry[BROWSER_PROFILE]
@@ -954,7 +1161,13 @@ def load_policies(path: str | Path) -> RepoPolicies:
                 raise ProfileError(f"Invalid {PLAYWRIGHT_SPEC_PROFILE} settings for {repo}: {exc}.") from exc
         if "publish" in entry:
             pub = entry["publish"]
-            if not isinstance(pub, dict) or set(pub) - {"exempt_paths", "allowed_paths", "max_files", "max_changed_lines", "max_patch_bytes", "allow_new_branch_publish", "allow_draft_pr", "allow_sensitive_categories"}:
+            allowed_pub_keys = {
+                "exempt_paths", "allowed_paths", "max_files", "max_changed_lines", "max_patch_bytes",
+                "allow_new_branch_publish", "allow_existing_branch_publish", "allow_draft_pr",
+                "allow_sensitive_categories", "allowed_branch_prefixes", "protected_branches",
+                "require_green_validation",
+            }
+            if not isinstance(pub, dict) or set(pub) - allowed_pub_keys:
                 raise ProfileError(f"Invalid publish policy for {repo}.")
             exemptions = pub.get("exempt_paths", pub.get("allowed_paths", []))
             if not isinstance(exemptions, list) or len(exemptions) > 100:
@@ -964,17 +1177,31 @@ def load_policies(path: str | Path) -> RepoPolicies:
             except ProfileError as exc:
                 raise ProfileError(f"Invalid publish exemption path for {repo}.") from exc
             pub_policy: dict = {"exempt_paths": paths}
-            for key, ceiling in (("max_files", 200), ("max_changed_lines", 20000), ("max_patch_bytes", 4 * 1024 * 1024)):
+            for key, ceiling in (("max_files", 500), ("max_changed_lines", 100000), ("max_patch_bytes", 16 * 1024 * 1024)):
                 if key in pub:
                     val = pub[key]
                     if type(val) is not int or not 1 <= val <= ceiling:
                         raise ProfileError(f"Invalid publish.{key} for {repo}: must be 1..{ceiling}.")
                     pub_policy[key] = val
-            for flag in ("allow_new_branch_publish", "allow_draft_pr"):
+            for flag in ("allow_new_branch_publish", "allow_existing_branch_publish", "allow_draft_pr", "require_green_validation"):
                 if flag in pub:
                     if type(pub[flag]) is not bool:
                         raise ProfileError(f"Invalid publish.{flag} for {repo}: must be boolean.")
                     pub_policy[flag] = pub[flag]
+            if "allowed_branch_prefixes" in pub:
+                prefixes = pub["allowed_branch_prefixes"]
+                if not isinstance(prefixes, list) or len(prefixes) > 20 or any(
+                    not isinstance(p, str) or not _BRANCH_PREFIX_RE.fullmatch(p) for p in prefixes
+                ):
+                    raise ProfileError(f"Invalid publish.allowed_branch_prefixes for {repo}: prefixes must end with '/' (e.g. 'feature/').")
+                pub_policy["allowed_branch_prefixes"] = tuple(dict.fromkeys(prefixes))
+            if "protected_branches" in pub:
+                prot = pub["protected_branches"]
+                if not isinstance(prot, list) or len(prot) > 50 or any(
+                    not isinstance(p, str) or not _BRANCH_PATTERN_RE.fullmatch(p) for p in prot
+                ):
+                    raise ProfileError(f"Invalid publish.protected_branches for {repo}.")
+                pub_policy["protected_branches"] = tuple(dict.fromkeys(prot))
             if "allow_sensitive_categories" in pub:
                 cats = pub["allow_sensitive_categories"]
                 valid_cats = {"dependency_manifests", "build_config", "ci_workflows", "deployment_scripts", "executable_files"}
@@ -982,6 +1209,38 @@ def load_policies(path: str | Path) -> RepoPolicies:
                     raise ProfileError(f"Invalid publish.allow_sensitive_categories for {repo}.")
                 pub_policy["allow_sensitive_categories"] = tuple(dict.fromkeys(cats))
             extra["publish"] = pub_policy
+        if "workspace" in entry:
+            ws_pol = entry["workspace"]
+            ws_specs = {
+                "ttl_hours": (0.1, 720.0, float),
+                "max_ttl_hours": (0.1, 720.0, float),
+                "protected_ttl_hours": (0.1, 720.0, float),
+                "protected_max_ttl_hours": (0.1, 720.0, float),
+                "max_workspace_mib": (8, 16384, int),
+                "max_file_bytes": (1024, 16 * 1024 * 1024, int),
+                "max_changed_files": (1, 5000, int),
+                "max_checkpoints": (1, 500, int),
+                "max_runs": (1, 2000, int),
+                "read_max_lines": (50, 2000, int),
+                "read_max_bytes": (4096, 262144, int),
+                "search_max_results": (10, 500, int),
+                "recovery_retention_hours": (1.0, 720.0, float),
+            }
+            if not isinstance(ws_pol, dict) or set(ws_pol) - set(ws_specs):
+                raise ProfileError(f"Invalid workspace policy for {repo}.")
+            cleaned_ws: dict = {}
+            for k, (low, high, cast) in ws_specs.items():
+                if k in ws_pol:
+                    val = ws_pol[k]
+                    if isinstance(val, bool) or not isinstance(val, (int, float)):
+                        raise ProfileError(f"Invalid workspace.{k} for {repo}: must be between {low} and {high}.")
+                    if cast is int and not isinstance(val, int):
+                        raise ProfileError(f"Invalid workspace.{k} for {repo}: must be an integer between {low} and {high}.")
+                    num = cast(val)
+                    if not low <= num <= high:
+                        raise ProfileError(f"Invalid workspace.{k} for {repo}: must be between {low} and {high}.")
+                    cleaned_ws[k] = num
+            extra["workspace"] = cleaned_ws
         if "tasks" in entry:
             raw_tasks = entry["tasks"]
             if not isinstance(raw_tasks, dict) or not raw_tasks:
@@ -990,7 +1249,29 @@ def load_policies(path: str | Path) -> RepoPolicies:
             for t_name, t_cfg in raw_tasks.items():
                 if not isinstance(t_name, str) or not _TASK_NAME.fullmatch(t_name) or not isinstance(t_cfg, dict):
                     raise ProfileError(f"Invalid task definition '{t_name}' for {repo}.")
-                argv = validate_argv_list(t_cfg.get("argv"))
+                raw_steps = t_cfg.get("steps")
+                parsed_steps: list[dict] = []
+                if raw_steps is not None:
+                    if not isinstance(raw_steps, list) or not raw_steps or len(raw_steps) > MAX_EXEC_STEPS:
+                        raise ProfileError(f"Invalid steps for task '{t_name}' in {repo}.")
+                    for idx, st in enumerate(raw_steps):
+                        if not isinstance(st, dict):
+                            raise ProfileError(f"Invalid step {idx} for task '{t_name}' in {repo}.")
+                        st_argv = validate_argv_list(st.get("argv") or st.get("command"))
+                        st_cwd = st.get("cwd", t_cfg.get("cwd", "."))
+                        if st_cwd != ".":
+                            st_cwd = validate_repo_path(st_cwd)
+                        st_env = validate_env_vars(st.get("env"))
+                        parsed_steps.append({
+                            "name": str(st.get("name") or f"step-{idx + 1}")[:64],
+                            "argv": list(st_argv),
+                            "cwd": st_cwd,
+                            "env": st_env,
+                            "continue_on_error": bool(st.get("continue_on_error", False)),
+                        })
+                    argv = tuple(parsed_steps[0]["argv"])
+                else:
+                    argv = validate_argv_list(t_cfg.get("argv"))
                 cwd_val = t_cfg.get("cwd", ".")
                 if cwd_val != ".":
                     cwd_val = validate_repo_path(cwd_val)
@@ -1004,6 +1285,9 @@ def load_policies(path: str | Path) -> RepoPolicies:
                 t_mem = t_cfg.get("memory_mib")
                 if t_mem is not None and (type(t_mem) is not int or not 128 <= t_mem <= 65536):
                     raise ProfileError(f"Invalid memory_mib for task '{t_name}' in {repo}.")
+                t_env = validate_env_vars(t_cfg.get("env"))
+                t_services = validate_services(t_cfg.get("services"))
+                t_service_aliases = validate_service_env_aliases(t_cfg.get("service_env_aliases"))
                 parsed_tasks[t_name] = {
                     "argv": argv,
                     "cwd": cwd_val,
@@ -1013,6 +1297,10 @@ def load_policies(path: str | Path) -> RepoPolicies:
                     "memory_mib": t_mem,
                     "needs_env": bool(t_cfg.get("needs_env", False)),
                     "needs_node_env": bool(t_cfg.get("needs_node_env", False)),
+                    "env": t_env,
+                    "services": t_services,
+                    "service_env_aliases": t_service_aliases,
+                    "steps": parsed_steps,
                     "description": str(t_cfg.get("description", ""))[:200],
                 }
             extra["tasks"] = parsed_tasks
@@ -1022,20 +1310,43 @@ def load_policies(path: str | Path) -> RepoPolicies:
             if not isinstance(se, dict):
                 raise ProfileError(f"Invalid {SANDBOX_EXEC_PROFILE} settings for {repo}.")
             se_enabled = se.get("enabled", False) is True
-            raw_execs = se.get("allowed_executables", ["python3", "python", "node"])
-            if not isinstance(raw_execs, list) or not raw_execs or any(not isinstance(e, str) or not _EXEC_NAME.fullmatch(e) for e in raw_execs):
+            raw_families = se.get("command_families", [])
+            if not isinstance(raw_families, list):
+                raise ProfileError(f"Invalid command_families for {SANDBOX_EXEC_PROFILE} in {repo}.")
+            default_execs = [] if raw_families else ["python3", "python", "node"]
+            raw_execs = se.get("allowed_executables", default_execs)
+            if not isinstance(raw_execs, list):
+                raise ProfileError(f"Invalid allowed_executables for {SANDBOX_EXEC_PROFILE} in {repo}.")
+            expanded_execs = expand_command_families(raw_execs, raw_families)
+            if not expanded_execs:
                 raise ProfileError(f"Invalid allowed_executables for {SANDBOX_EXEC_PROFILE} in {repo}.")
             se_timeout = se.get("max_timeout_seconds", 120)
-            if type(se_timeout) is not int or not 10 <= se_timeout <= 600:
+            if type(se_timeout) is not int or not 10 <= se_timeout <= 3600:
                 raise ProfileError(f"Invalid max_timeout_seconds for {SANDBOX_EXEC_PROFILE} in {repo}.")
+            se_env = validate_env_vars(se.get("env"))
+            raw_env_keys = se.get("allowed_env_keys", [])
+            if not isinstance(raw_env_keys, list) or any(
+                not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k) or k in _FORBIDDEN_ENV_KEYS
+                or any(k.startswith(p) for p in _FORBIDDEN_ENV_PREFIXES)
+                for k in raw_env_keys
+            ):
+                raise ProfileError(f"Invalid allowed_env_keys for {SANDBOX_EXEC_PROFILE} in {repo}.")
+            se_services = validate_services(se.get("allow_services"))
+            se_service_aliases = validate_service_env_aliases(se.get("service_env_aliases"))
             if se_enabled:
                 extra[SANDBOX_EXEC_PROFILE] = {
                     "enabled": True,
-                    "allowed_executables": tuple(dict.fromkeys(raw_execs)),
+                    "allowed_executables": expanded_execs,
+                    "command_families": tuple(dict.fromkeys(raw_families)),
                     "max_timeout_seconds": se_timeout,
                     "allow_inline_script": bool(se.get("allow_inline_script", True)),
                     "needs_env": bool(se.get("needs_env", False)),
                     "needs_node_env": bool(se.get("needs_node_env", False)),
+                    "env": se_env,
+                    "allowed_env_keys": tuple(dict.fromkeys(raw_env_keys)),
+                    "allow_caller_env": bool(se.get("allow_caller_env", False)),
+                    "allow_services": se_services,
+                    "service_env_aliases": se_service_aliases,
                 }
             else:
                 extra.pop(SANDBOX_EXEC_PROFILE, None)
@@ -1063,9 +1374,13 @@ def load_policies(path: str | Path) -> RepoPolicies:
                 raise ProfileError(f"Approved node-deps files for {repo} exceed size limits.")
             allow_scripts = bool(nd.get("allow_lifecycle_scripts", False))
             reg_url = nd.get("registry_url")
-            extra["node-deps"] = validate_node_deps_spec(
+            nd_spec = validate_node_deps_spec(
                 mgr, pkg_text, lock_text, registry_url=reg_url, allow_lifecycle_scripts=allow_scripts,
             )
+            subdir = nd.get("subdir")
+            if subdir not in (None, "", "."):
+                nd_spec["subdir"] = validate_repo_path(subdir)
+            extra["node-deps"] = nd_spec
         if inherited is not None:
             for enabled_profile in inherited.profiles:
                 extra.setdefault(enabled_profile, inherited.extra.get(enabled_profile, {}))

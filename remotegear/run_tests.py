@@ -28,7 +28,7 @@ from remotegear.profile import (BROWSER_PROFILE, NODE_PROFILE, PLAYWRIGHT_SPEC_P
 
 MODES = ("head", "prospective_merge")
 SCHEMA = 1
-MAX_SUBMIT_WAIT_SECONDS = 45.0
+MAX_SUBMIT_WAIT_SECONDS = 60.0
 DIRECT_PROFILES = tuple(p for p in PROFILES if p not in {BROWSER_PROFILE, REPO_TASK_PROFILE, SANDBOX_EXEC_PROFILE})
 
 
@@ -205,7 +205,8 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
                                removed_lines=summary.removed_lines, patch_status="applied_cleanly",
                                base_tree=trees.get("merge_tree") or trees["pr_tree"])
             trees["effective_tree"] = effective
-            record["artifact"] = work.export_tree(effective, spool / "source.tar", max_bytes=cfg.max_source_bytes)
+            record["artifact"] = work.export_tree(effective, spool / "source.tar", max_bytes=cfg.max_source_bytes,
+                                                  exclude_prefixes=policy.source_exclude_prefixes)
             verify_context(client, repo, number, context)
         if "playwright_spec" in profile_fields:
             record["playwright_spec"] = profile_fields["playwright_spec"]
@@ -256,8 +257,11 @@ def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_titl
         selected = validate_selectors(selectors, dirs)
         fields["requirements"] = policy.requirements
     elif spec.kind == "node_test":
-        dirs = policy.extra.get(NODE_PROFILE, {}).get("test_dirs", dirs)
+        node_cfg = policy.extra.get(NODE_PROFILE, {})
+        dirs = node_cfg.get("test_dirs", dirs)
         selected = validate_node_selectors(selectors, dirs)
+        if node_cfg.get("cwd"):
+            fields["cwd"] = node_cfg["cwd"]
     elif spec.kind == "playwright_spec":
         table = policy.extra.get(PLAYWRIGHT_SPEC_PROFILE, {})
         selected, parsed = workspace_playwright_selectors(policy, selectors, test_title)
@@ -271,9 +275,15 @@ def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_titl
             fields["requirements"] = policy.requirements
     else:
         selected = validate_path_selectors(selectors)
-    if spec.runtime == "node" and "node-deps" in policy.extra:
+        prof_cfg = policy.extra.get(profile)
+        if isinstance(prof_cfg, dict):
+            if prof_cfg.get("cwd"):
+                fields["cwd"] = prof_cfg["cwd"]
+            if prof_cfg.get("env"):
+                fields["env"] = dict(prof_cfg["env"])
+    if spec.runtime in {"node", "browser"} and "node-deps" in policy.extra:
         fields["node_deps"] = {k: v for k, v in policy.extra["node-deps"].items()
-                               if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url"}}
+                               if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url", "subdir"}}
     return dirs, selected, fields
 
 
@@ -312,6 +322,9 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
                          task: str | None = None, extra_args: list[str] | None = None,
                          command: list[str] | None = None, cwd: str | None = None,
                          script: str | None = None, script_language: str | None = None,
+                         env: dict[str, str] | None = None, services: list[str] | None = None,
+                         steps: list[dict[str, Any]] | None = None,
+                         use_build_cache: bool = True, reset_build_cache: bool = False,
                          timeout_seconds: int | None = None,
                          wait_seconds: float = 0.0, wait_mode: str = "completion",
                          idempotency_key: str | None = None) -> dict[str, Any]:
@@ -349,6 +362,7 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             test_dirs = policy.test_dirs
             exec_spec = validate_sandbox_exec_request(
                 policy, command, cwd=cwd, script=script, script_language=script_language,
+                env=env, services=services, steps=steps,
                 timeout_seconds=timeout_seconds, max_runner_timeout=cfg.max_timeout,
             )
             run_timeout = exec_spec["timeout_seconds"]
@@ -362,7 +376,8 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
         kind="workspace_run", repo=repo.strip().casefold(), workspace_id=workspace_id,
         expected_version=expected_version, profile=profile, selectors=list(selected),
         test_title=test_title, task=task, extra_args=extra_args, command=command,
-        cwd=cwd, script=script, script_language=script_language, timeout_seconds=timeout_seconds,
+        cwd=cwd, script=script, script_language=script_language, env=env, services=services,
+        steps=steps, timeout_seconds=timeout_seconds,
     )
     if idempotency_key:
         existing = service.find_by_idempotency_key(owner, repo, idempotency_key)
@@ -380,8 +395,11 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
     spool: Path | None = None
     try:
         spool = service.spool_dir(run_id)
-        taken = workspaces.snapshot(workspace_id, owner, expected_version=expected_version, destination=spool / "source.tar",
-                                    max_bytes=cfg.max_source_bytes, attach_run=run_id)
+        snap_kwargs: dict[str, Any] = {"expected_version": expected_version, "destination": spool / "source.tar",
+                                       "max_bytes": cfg.max_source_bytes, "attach_run": run_id}
+        if policy.source_exclude_prefixes:
+            snap_kwargs["exclude_prefixes"] = policy.source_exclude_prefixes
+        taken = workspaces.snapshot(workspace_id, owner, **snap_kwargs)
         ws = taken["record"]
         now = service.clock()
         task_execution = task_spec or exec_spec
@@ -393,9 +411,8 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             node_deps = policy.extra.get("node-deps")
             if not node_deps:
                 raise ValidationError("This task or command requires an approved [node-deps] table in the repository policy.")
-            if not profile_fields["requirements"]:
-                profile_fields["node_deps"] = {k: v for k, v in node_deps.items()
-                                               if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url"}}
+            profile_fields["node_deps"] = {k: v for k, v in node_deps.items()
+                                           if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url", "subdir"}}
         record: dict[str, Any] = {
             "schema": SCHEMA, "kind": "workspace", "run_id": run_id, "owner": owner, "repo": repo, "pr": ws["pr"], "mode": "workspace",
             "profile": profile, "profile_version": PROFILES[profile], "status": "queued",
@@ -415,19 +432,44 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             "test_dirs": list(test_dirs), "selectors": list(selected), "overlay_paths": [],
             "timeout_seconds": run_timeout, **profile_fields,
         }
+        if use_build_cache:
+            bck = hashlib.sha256(f"{owner}\0{repo.casefold()}\0{workspace_id}".encode("utf-8")).hexdigest()[:40]
+            header["build_cache_key"] = bck
+            if reset_build_cache:
+                header["reset_build_cache"] = True
         if task_spec is not None:
             header["task_name"] = task_spec["name"]
             header["argv"] = task_spec["argv"]
             header["cwd"] = task_spec["cwd"]
+            if task_spec.get("env"):
+                header["env"] = task_spec["env"]
+            if task_spec.get("services"):
+                header["services"] = list(task_spec["services"])
+            if task_spec.get("service_env_aliases"):
+                header["service_env_aliases"] = dict(task_spec["service_env_aliases"])
+            if task_spec.get("steps"):
+                header["steps"] = task_spec["steps"]
             if task_spec.get("memory_mib") is not None:
                 header["memory_mib"] = task_spec["memory_mib"]
-            record["task"] = {"name": task_spec["name"], "argv": task_spec["argv"], "cwd": task_spec["cwd"]}
+            record["task"] = {"name": task_spec["name"], "argv": task_spec["argv"], "cwd": task_spec["cwd"],
+                              "services": list(task_spec.get("services") or ())}
         if exec_spec is not None:
             header["argv"] = exec_spec["argv"]
             header["cwd"] = exec_spec["cwd"]
+            if exec_spec.get("env"):
+                header["env"] = exec_spec["env"]
+            if exec_spec.get("services"):
+                header["services"] = list(exec_spec["services"])
+            if exec_spec.get("service_env_aliases"):
+                header["service_env_aliases"] = dict(exec_spec["service_env_aliases"])
+            if exec_spec.get("steps"):
+                header["steps"] = exec_spec["steps"]
             if exec_spec.get("script") is not None:
                 header["script"] = exec_spec["script"]
-            record["sandbox_exec"] = {"argv": exec_spec["argv"], "cwd": exec_spec["cwd"], "has_script": exec_spec.get("script") is not None}
+            record["sandbox_exec"] = {"argv": exec_spec["argv"], "cwd": exec_spec["cwd"],
+                                      "has_script": exec_spec.get("script") is not None,
+                                      "services": list(exec_spec.get("services") or ()),
+                                      "steps_count": len(exec_spec.get("steps") or ())}
         if "playwright_spec" in profile_fields:
             record["playwright_spec"] = profile_fields["playwright_spec"]
         service.enqueue(record, QueuedJob(run_id, spool, header, run_timeout))
@@ -481,7 +523,8 @@ def _workspace_currency(record: dict[str, Any], workspaces: Any | None) -> dict[
 
 
 def public_view(record: dict[str, Any], currency: dict[str, Any] | None = None,
-                progress: dict[str, Any] | None = None, max_log_bytes: int = 65536) -> dict[str, Any]:
+                progress: dict[str, Any] | None = None, max_log_bytes: int = 65536,
+                failures_only: bool = False) -> dict[str, Any]:
     workspace_run = record.get("kind") in {"workspace", "browser"}
     ts = record["timestamps"]
     result = record.get("result") or {}
@@ -513,23 +556,29 @@ def public_view(record: dict[str, Any], currency: dict[str, Any] | None = None,
                              "source_tree": record["trees"]["source_tree"]}
     if status in TERMINAL:
         view.update({k: result.get(k) for k in ("failure", "counts", "tests", "tests_total", "tests_truncated",
-                                                  "selector_coverage", "overlay_coverage", "log", "execution", "runner",
-                                                  "environment", "reports", "conflict", "storage", "steps", "steps_total",
+                                                  "selector_coverage", "overlay_coverage", "log", "stdout", "stderr",
+                                                  "execution", "runner", "environment", "reports", "conflict", "storage",
+                                                  "steps", "steps_total", "steps_executed", "steps_passed",
                                                   "replayed_steps", "browser", "serve", "console", "page_errors", "page_errors_total",
                                                   "network", "snapshots", "events", "artifacts", "playwright", "server_log",
+                                                  "services", "service_logs",
                                                   "diagnostics", "diagnostics_summary", "docs_validation") if k in result})
-        if "log" in view and isinstance(view["log"], dict):
-            raw_log = view["log"]
-            head = (raw_log.get("head") or "").encode("utf-8", "replace")
-            tail = (raw_log.get("tail") or "").encode("utf-8", "replace")
-            if len(head) + len(tail) > max_log_bytes:
-                tail = tail[-max_log_bytes:] if max_log_bytes else b""
-                view["log"] = {
-                    **raw_log,
-                    "head": head[:max_log_bytes - len(tail)].decode("utf-8", "ignore"),
-                    "tail": tail.decode("utf-8", "ignore"),
-                    "truncated": True,
-                }
+        if failures_only and isinstance(view.get("tests"), list):
+            view["tests"] = [t for t in view["tests"] if isinstance(t, dict) and t.get("outcome") in {"failed", "error", "incomplete", "timed_out", "xpassed"}]
+            view["failures_only"] = True
+        for log_field in ("log", "stdout", "stderr"):
+            if log_field in view and isinstance(view[log_field], dict):
+                raw_log = view[log_field]
+                head = (raw_log.get("head") or "").encode("utf-8", "replace")
+                tail = (raw_log.get("tail") or "").encode("utf-8", "replace")
+                if len(head) + len(tail) > max_log_bytes:
+                    tail = tail[-max_log_bytes:] if max_log_bytes else b""
+                    view[log_field] = {
+                        **raw_log,
+                        "head": head[:max_log_bytes - len(tail)].decode("utf-8", "ignore"),
+                        "tail": tail.decode("utf-8", "ignore"),
+                        "truncated": True,
+                    }
         view["green"] = status == "passed"
         failure_kind = (result.get("failure") or {}).get("kind")
         view["structured_outcomes_complete"] = (
@@ -566,7 +615,8 @@ def public_view(record: dict[str, Any], currency: dict[str, Any] | None = None,
 
 def fetch_test_result(client: GitHubClient, repo: str, run_id: str, *, service: JobService, owner: str,
                       workspaces: Any | None = None, wait_seconds: float = 0.0, after_event_id: int = 0,
-                      max_events: int = 50, max_log_bytes: int = 65536, wait_mode: str = "progress") -> dict[str, Any]:
+                      max_events: int = 50, max_log_bytes: int = 65536, wait_mode: str = "progress",
+                      failures_only: bool = False) -> dict[str, Any]:
     record, progress = service.get_progress_or_wait(run_id, owner, wait_seconds=wait_seconds,
                                                     after_event_id=after_event_id,
                                                     max_events=max_events, wait_mode=wait_mode)
@@ -574,7 +624,8 @@ def fetch_test_result(client: GitHubClient, repo: str, run_id: str, *, service: 
     if record is None or record["owner"] != owner or record["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown run_id.")
     if record.get("kind") in {"workspace", "browser"}:
-        return public_view(record, _workspace_currency(record, workspaces), progress=progress, max_log_bytes=max_log_bytes)
+        return public_view(record, _workspace_currency(record, workspaces), progress=progress,
+                           max_log_bytes=max_log_bytes, failures_only=failures_only)
     currency = _currency(client, record)
     if currency["pr_state"] in {"closed", "merged"}:
         grace = service.clock() + service.cfg.closed_grace_hours * 3600
@@ -582,4 +633,4 @@ def fetch_test_result(client: GitHubClient, repo: str, run_id: str, *, service: 
             if item["repo"].casefold() == repo.casefold() and item["pr"] == record["pr"]:
                 service.mutate(item["run_id"], lambda r: r.__setitem__("expires_at", min(r["expires_at"], grace)))
         record = service.store.load(run_id) or record
-    return public_view(record, currency, progress=progress, max_log_bytes=max_log_bytes)
+    return public_view(record, currency, progress=progress, max_log_bytes=max_log_bytes, failures_only=failures_only)

@@ -586,20 +586,44 @@ def read_job(stream, cfg: RunnerConfig, source: Path) -> dict:
 def _validate_node_deps_header(raw: object) -> dict | None:
     if raw is None:
         return None
-    from remotegear.profile import validate_node_deps_spec
+    from remotegear.profile import validate_node_deps_spec, validate_repo_path
     if not isinstance(raw, dict):
         raise ProfileError("Invalid node_deps specification.")
-    return validate_node_deps_spec(
+    spec = validate_node_deps_spec(
         raw.get("manager", ""),
         raw.get("package_json", ""),
         raw.get("lockfile", ""),
         registry_url=raw.get("registry_url"),
         allow_lifecycle_scripts=bool(raw.get("allow_lifecycle_scripts", False)),
     )
+    subdir = raw.get("subdir")
+    if subdir not in (None, "", "."):
+        spec["subdir"] = validate_repo_path(subdir)
+    return spec
+
+
+_BUILD_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{32,64}$")
+
+
+def _validate_build_cache_fields(header: dict, job: dict) -> None:
+    bck = header.get("build_cache_key")
+    if bck is not None:
+        if not isinstance(bck, str) or not _BUILD_CACHE_KEY_RE.fullmatch(bck):
+            raise ProfileError("Invalid build_cache_key.")
+        job["build_cache_key"] = bck
+        job["reset_build_cache"] = bool(header.get("reset_build_cache", False))
 
 
 def validate_header(cfg: RunnerConfig, header: object) -> dict:
     """Re-validate a job from scratch: the runner never trusts that the control plane already did."""
+    from remotegear.profile import (
+        MAX_EXEC_STEPS,
+        validate_argv_list,
+        validate_env_vars,
+        validate_repo_path,
+        validate_service_env_aliases,
+        validate_services,
+    )
     try:
         if not isinstance(header, dict) or header.get("schema") != SCHEMA:
             raise ProfileError("Unsupported job schema.")
@@ -612,6 +636,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
         if type(timeout) is not int or not 1 <= timeout <= cfg.max_timeout:
             raise ProfileError("Timeout is outside the runner limit.")
         job = {"job_id": header["job_id"], "repo": header["repo"], "timeout": timeout, "profile": spec.name, "kind": spec.kind}
+        _validate_build_cache_fields(header, job)
         if spec.kind == "browser":
             try:
                 job["serve"] = browser_spec.validate_serve(header.get("serve"))
@@ -620,7 +645,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                 raise ProfileError(str(exc)) from exc
             req = header.get("requirements")
             if req:
-                job["requirements"] = validate_requirements(req)
+                job["requirements"] = validate_requirements(req, require_pytest=False)
             return job
         dirs = header.get("test_dirs")
         if not isinstance(dirs, list) or not dirs or not all(isinstance(d, str) for d in dirs):
@@ -629,9 +654,11 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             job["selectors"] = validate_node_selectors(header.get("selectors"), tuple(dirs))
             job["requirements"], job["overlay_paths"] = "", ()
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
+            cwd = header.get("cwd", ".")
+            job["cwd"] = "." if cwd in (None, "", ".") else validate_repo_path(cwd)
             return job
         if spec.kind == "playwright_spec":
-            from remotegear.profile import PLAYWRIGHT_CONFIG_NAMES, validate_playwright_spec_selectors, validate_repo_path
+            from remotegear.profile import PLAYWRIGHT_CONFIG_NAMES, validate_playwright_spec_selectors
             pw_cfg = header.get("playwright_spec") if isinstance(header.get("playwright_spec"), dict) else {}
             selected, parsed = validate_playwright_spec_selectors(
                 header.get("selectors"),
@@ -649,24 +676,49 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                 "parsed_selectors": parsed,
             }
             req = header.get("requirements")
-            job["requirements"] = validate_requirements(req) if req else ""
+            job["requirements"] = validate_requirements(req, require_pytest=False) if req else ""
+            job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
             job["overlay_paths"] = ()
             return job
         if spec.kind in ("linter", "typechecker", "builder", "c_test", "syntax", "docs_validate"):
             from remotegear.profile import validate_path_selectors
             job["selectors"] = validate_path_selectors(header.get("selectors"))
             req = header.get("requirements")
-            job["requirements"] = validate_requirements(req) if req else ""
+            job["requirements"] = validate_requirements(req, require_pytest=False) if req else ""
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
-            if job["requirements"] and job["node_deps"]:
-                raise ProfileError("A single run cannot mount both Python requirements and Node dependencies simultaneously.")
+            cwd = header.get("cwd", ".")
+            job["cwd"] = "." if cwd in (None, "", ".") else validate_repo_path(cwd)
+            job["env"] = validate_env_vars(header.get("env"), allow_unlisted=True)
             job["overlay_paths"] = ()
             return job
         if spec.kind in ("repo_task", "sandbox_exec"):
-            from remotegear.profile import MAX_INLINE_SCRIPT_BYTES, validate_argv_list, validate_repo_path
+            from remotegear.profile import MAX_INLINE_SCRIPT_BYTES
             job["argv"] = list(validate_argv_list(header.get("argv")))
             cwd = header.get("cwd", ".")
-            job["cwd"] = "." if cwd in {"", "."} else validate_repo_path(cwd)
+            job["cwd"] = "." if cwd in (None, "", ".") else validate_repo_path(cwd)
+            job["env"] = validate_env_vars(header.get("env"), allow_unlisted=True)
+            job["services"] = list(validate_services(header.get("services")))
+            job["service_env_aliases"] = validate_service_env_aliases(header.get("service_env_aliases"))
+            raw_steps = header.get("steps")
+            if raw_steps is not None:
+                if not isinstance(raw_steps, list) or len(raw_steps) > MAX_EXEC_STEPS:
+                    raise ProfileError(f"steps must be a list of at most {MAX_EXEC_STEPS} entries.")
+                cleaned_steps = []
+                for idx, st in enumerate(raw_steps):
+                    if not isinstance(st, dict):
+                        raise ProfileError(f"steps[{idx}] must be an object.")
+                    st_argv = list(validate_argv_list(st.get("argv")))
+                    st_cwd = st.get("cwd", job["cwd"])
+                    st_cwd_clean = "." if st_cwd in (None, "", ".") else validate_repo_path(st_cwd)
+                    st_env = validate_env_vars(st.get("env"), allow_unlisted=True)
+                    cleaned_steps.append({
+                        "name": str(st.get("name") or f"step-{idx + 1}")[:64],
+                        "argv": st_argv,
+                        "cwd": st_cwd_clean,
+                        "env": st_env,
+                        "continue_on_error": bool(st.get("continue_on_error", False)),
+                    })
+                job["steps"] = cleaned_steps
             if spec.kind == "repo_task":
                 tname = header.get("task_name")
                 if not isinstance(tname, str) or not tname:
@@ -686,10 +738,8 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                         raise ProfileError("Invalid inline script in sandbox-exec header.")
                     job["script"] = script
             req = header.get("requirements")
-            job["requirements"] = validate_requirements(req) if req else ""
+            job["requirements"] = validate_requirements(req, require_pytest=False) if req else ""
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
-            if job["requirements"] and job["node_deps"]:
-                raise ProfileError("A single run cannot mount both Python requirements and Node dependencies simultaneously.")
             job["selectors"] = ()
             job["overlay_paths"] = ()
             return job
@@ -736,12 +786,13 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
     result["report"] = _parse_report(outcome.stdout)
 
 
-_TOOLS_PROBE_VERSION = 2
+_TOOLS_PROBE_VERSION = 3
 _KNOWN_TOOL_KEYS = frozenset({
     "python", "ruff", "mypy", "python-build",
     "node", "npm", "npx", "pnpm", "eslint", "tsc",
     "playwright", "playwright-test", "chromium",
     "cmake", "make", "ctest", "compiler", "clang",
+    "postgres", "pgvector", "redis", "poppler",
 })
 
 _TOOLS_SCRIPT = (
@@ -764,6 +815,10 @@ _TOOLS_SCRIPT = (
     "out['ctest']=bool(shutil.which('ctest'))\n"
     "out['compiler']=bool(shutil.which('gcc') or shutil.which('clang') or shutil.which('cc'))\n"
     "out['clang']=bool(shutil.which('clang'))\n"
+    "out['postgres']=bool(shutil.which('initdb') or glob.glob('/usr/lib/postgresql/*/bin/initdb'))\n"
+    "out['pgvector']=bool(glob.glob('/usr/share/postgresql/*/extension/vector.control'))\n"
+    "out['redis']=bool(shutil.which('redis-server'))\n"
+    "out['poppler']=bool(shutil.which('pdftoppm') or shutil.which('pdftotext'))\n"
     "print(json.dumps(out))\n")
 
 
@@ -807,25 +862,104 @@ def profile_availability(tools: dict) -> dict:
     return result
 
 
+_BUILD_CACHE_MAX_ENTRY_BYTES = 512 * _MIB
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root_dir, _dirs, files in os.walk(path, followlinks=False):
+        for fname in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root_dir, fname)).st_size
+    return total
+
+
+def _prepare_build_cache_dir(cfg: RunnerConfig, job: dict) -> Path | None:
+    key = job.get("build_cache_key")
+    if not key:
+        return None
+    _sweep_build_caches(cfg, keep=frozenset({key}))
+    cache_root = cfg.root / "work-caches"
+    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(cache_root, 0o700)
+    target = cache_root / key
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+    if job.get("reset_build_cache") and target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(parents=True, exist_ok=True, mode=0o777)
+    with contextlib.suppress(OSError):
+        os.chmod(target, 0o777)
+        os.utime(target)
+    return target
+
+
+def _prune_oversized_build_cache(target: Path | None) -> None:
+    if target is None or not target.is_dir():
+        return
+    with contextlib.suppress(OSError):
+        if _dir_size_bytes(target) > _BUILD_CACHE_MAX_ENTRY_BYTES:
+            shutil.rmtree(target, ignore_errors=True)
+
+
+def _sweep_build_caches(cfg: RunnerConfig, *, keep: frozenset[str] = frozenset()) -> int:
+    cache_root = cfg.root / "work-caches"
+    if not cache_root.is_dir():
+        return 0
+    now = time.time()
+    ttl = cfg.env_ttl_days * 86400
+    budget_bytes = min(2 * 1024 * _MIB, max(256 * _MIB, cfg.env_budget_bytes // 2))
+    removed = 0
+    survivors: list[tuple[float, int, Path]] = []
+    for entry in list(cache_root.iterdir()):
+        if entry.is_symlink():
+            entry.unlink(missing_ok=True)
+            removed += 1
+            continue
+        if not entry.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            mtime = entry.stat().st_mtime
+            if entry.name not in keep and now - mtime > ttl:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+                continue
+            survivors.append((mtime, _dir_size_bytes(entry), entry))
+    total = sum(sz for _, sz, _ in survivors)
+    if total > budget_bytes:
+        for _mtime, sz, entry in sorted(survivors, key=lambda item: item[0]):
+            if total <= budget_bytes:
+                break
+            if entry.name in keep:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            total -= sz
+            removed += 1
+    return removed
+
+
 def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job_dir: Path, result: dict,
-               env: dep_cache.EnvHandle | None = None) -> None:
-    """Node and browser jobs: no network, only the validated invocation over the source tar (with optional env mount)."""
+               env: dep_cache.EnvHandle | None = None, node_env: dep_cache.EnvHandle | None = None) -> None:
+    """Node, browser, task, and command jobs: no network, only the validated invocation over the source tar."""
     run = job_dir / "run"
     run.mkdir(mode=0o755)
     os.chmod(run, 0o755)
     os.replace(source, run / "source.tar")
     os.chmod(run / "source.tar", 0o644)
     limits = {"files": 200000, "bytes": cfg.work_mib * _MIB}
+    node_subdir = (job.get("node_deps") or {}).get("subdir") if isinstance(job.get("node_deps"), dict) else None
     if job["kind"] == "browser":
         spec = {"kind": "browser", "timeout": job["timeout"], "limits": limits, "serve": job["serve"], "scenario": job["scenario"]}
         scripts, command, ceiling = ("harness.py", "browser_driver.py", "browser_spec.py"), [f"{INPUT_DIR}/browser_driver.py"], MAX_ARTIFACT_REPORT_BYTES
     elif job["kind"] == "node_test":
         spec = {"kind": "node_test", "argv": build_node_argv(job["selectors"]), "selectors": list(job["selectors"]), "timeout": job["timeout"],
-                "limits": limits}
+                "cwd": job.get("cwd", "."), "node_deps_subdir": node_subdir, "limits": limits}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     elif job["kind"] == "playwright_spec":
         spec = {"kind": "playwright_spec", "profile": job["profile"], "timeout": job["timeout"], "limits": limits,
-                "selectors": list(job.get("selectors") or ()), "playwright_spec": job.get("playwright_spec", {})}
+                "selectors": list(job.get("selectors") or ()), "playwright_spec": job.get("playwright_spec", {}),
+                "node_deps_subdir": node_subdir}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     elif job["kind"] == "syntax":
         spec = {"kind": "syntax", "profile": job["profile"], "selectors": list(job.get("selectors") or ()),
@@ -837,7 +971,11 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
         scripts, command, ceiling = ("harness.py", "docs_validate.py"), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     elif job["kind"] in {"repo_task", "sandbox_exec"}:
         spec = {"kind": job["kind"], "profile": job["profile"], "argv": list(job["argv"]), "cwd": job.get("cwd", "."),
-                "timeout": job["timeout"], "limits": limits}
+                "env": dict(job.get("env") or {}), "services": list(job.get("services") or ()),
+                "service_env_aliases": dict(job.get("service_env_aliases") or {}),
+                "node_deps_subdir": node_subdir, "timeout": job["timeout"], "limits": limits}
+        if job.get("steps"):
+            spec["steps"] = list(job["steps"])
         if job.get("task_name"):
             spec["task_name"] = job["task_name"]
         if job.get("script"):
@@ -848,7 +986,8 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
         from remotegear.profile import build_profile_argv
         argv = build_profile_argv(job["profile"], tuple(job.get("selectors") or ()))
         spec = {"kind": job["kind"], "profile": job["profile"], "argv": argv, "selectors": list(job.get("selectors") or ()),
-                "timeout": job["timeout"], "limits": limits}
+                "cwd": job.get("cwd", "."), "env": dict(job.get("env") or {}),
+                "node_deps_subdir": node_subdir, "timeout": job["timeout"], "limits": limits}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     _write(run / "job.json", json.dumps(spec))
     for name in scripts:
@@ -858,6 +997,12 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
     mounts = [f"{run}:{INPUT_DIR}:ro"]
     if env is not None:
         mounts.append(f"{env.path}:{ENV_DIR}:ro")
+    if node_env is not None:
+        node_mount = "/opt/node_env" if env is not None else ENV_DIR
+        mounts.append(f"{node_env.path}:{node_mount}:ro")
+    build_cache_dir = _prepare_build_cache_dir(cfg, job)
+    if build_cache_dir is not None:
+        mounts.append(f"{build_cache_dir}:/tmp/build-cache:rw,nosuid,nodev,noexec")
     args = _container_args(
         cfg, name, image, test=True, workspace=job_dir.name, mounts=mounts, timeout=job["timeout"] + 60,
         memory_mib=eff["memory_mib"], cpus=eff["cpus"], pids=eff["pids"], env={},
@@ -865,7 +1010,10 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
                f"{WORK_DIR}:rw,nosuid,nodev,exec,size={eff['work_mib']}m"], command=command)
     sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
     sys.stderr.flush()
-    outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
+    try:
+        outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
+    finally:
+        _prune_oversized_build_cache(build_cache_dir)
     result["sandbox"] = {
         "engine_exit_code": outcome.returncode, "timed_out": outcome.timed_out, "output_overflow": outcome.overflowed,
         "container_seconds": seconds, "engine_stderr_tail": outcome.stderr_tail.decode("utf-8", "replace")[-1024:],
@@ -887,60 +1035,86 @@ def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
     if not all(tools.get(t) for t in needed):
         raise SetupError("profile_unavailable", f"The runner image lacks the tools profile '{job['profile']}' needs.",
                          {"missing_tools": [t for t in needed if not tools.get(t)]})
+    req_services = tuple(job.get("services") or ())
+    missing_svcs = [s for s in req_services if not tools.get(s)]
+    if missing_svcs:
+        raise SetupError("service_unavailable", f"The runner image lacks requested disposable service(s): {', '.join(missing_svcs)}.",
+                         {"missing_tools": missing_svcs, "requested_services": list(req_services)})
     result: dict = {"schema": SCHEMA, "job_id": job["job_id"],
                     "runner": {"image": image.ref, "image_id": image.image_id, "image_digest": image.digest,
                                "platform": image.platform, "python": image.python, "engine": cfg.engine}}
     node_deps = job.get("node_deps")
-    if node_deps and not job.get("requirements"):
+    has_py = bool(job.get("requirements"))
+    has_node = bool(node_deps)
+
+    if not has_py and not has_node:
+        _run_plain(cfg, job, image, source, job_dir, result)
+        return result
+
+    keep_keys: set[str] = set()
+    py_identity = None
+    py_spec_sha = ""
+    if has_py:
+        py_spec_sha = requirements_digest(job["requirements"])
+        py_identity = dep_cache.EnvIdentity(job["repo"], py_spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform)
+        keep_keys.add(py_identity.key())
+
+    node_identity = None
+    node_spec_sha = ""
+    if has_node:
         mgr = node_deps["manager"]
         if not tools.get(mgr):
             raise SetupError("profile_unavailable", f"The runner image lacks '{mgr}' for Node dependency preparation.",
                              {"missing_tools": [mgr]})
-        spec_sha = node_deps["sha256"]
-        identity = dep_cache.EnvIdentity(job["repo"], spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform,
-                                         ecosystem="node", manager=mgr)
-        try:
-            result["storage"] = dep_cache.collect(cfg.root, ttl_seconds=cfg.env_ttl_days * 86400,
-                                                  budget_bytes=cfg.env_budget_bytes, min_free_bytes=cfg.min_free_bytes,
-                                                  keep=frozenset({identity.key()}))
-        except dep_cache.ResourceUnavailable as exc:
-            raise SetupError("resources", exc.args[0], exc.detail) from exc
-        try:
-            with dep_cache.acquire(cfg.root, identity, _prepare_node(cfg, job["job_id"], image, node_deps, job_dir)) as env:
-                stats = dep_cache.bump_stats(cfg.root, **{"misses" if env.cache_status == "miss" else "hits": 1})
-                result["environment"] = {"cache_key": env.key, "cache_status": env.cache_status,
-                                         "requirements_sha256": spec_sha, "ecosystem": "node", "manager": mgr,
-                                         "lifecycle_scripts_allowed": bool(node_deps.get("allow_lifecycle_scripts", False)),
-                                         "prepare_seconds": env.prepare_seconds, "prepared_at": env.prepared_at,
-                                         "size_bytes": env.size_bytes}
-                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
-                _run_plain(cfg, job, image, source, job_dir, result, env=env)
-        except dep_cache.EnvPreparationError as exc:
-            dep_cache.bump_stats(cfg.root, prepare_failures=1)
-            raise SetupError("prepare", exc.args[0], exc.detail) from exc
-        return result
-    if not job.get("requirements"):
-        _run_plain(cfg, job, image, source, job_dir, result)
-        return result
-    spec_sha = requirements_digest(job["requirements"])
-    identity = dep_cache.EnvIdentity(job["repo"], spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform)
+        node_spec_sha = node_deps["sha256"]
+        node_identity = dep_cache.EnvIdentity(job["repo"], node_spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform,
+                                              ecosystem="node", manager=mgr)
+        keep_keys.add(node_identity.key())
+
     try:
         result["storage"] = dep_cache.collect(cfg.root, ttl_seconds=cfg.env_ttl_days * 86400,
                                               budget_bytes=cfg.env_budget_bytes, min_free_bytes=cfg.min_free_bytes,
-                                              keep=frozenset({identity.key()}))
+                                              keep=frozenset(keep_keys))
     except dep_cache.ResourceUnavailable as exc:
         raise SetupError("resources", exc.args[0], exc.detail) from exc
+
     try:
-        with dep_cache.acquire(cfg.root, identity, _prepare(cfg, job["job_id"], image, job["requirements"], job_dir)) as env:
-            stats = dep_cache.bump_stats(cfg.root, **{"misses" if env.cache_status == "miss" else "hits": 1})
-            result["environment"] = {"cache_key": env.key, "cache_status": env.cache_status, "requirements_sha256": spec_sha,
-                                     "prepare_seconds": env.prepare_seconds, "prepared_at": env.prepared_at,
-                                     "size_bytes": env.size_bytes}
-            result["cache_totals"] = {k: int(v) for k, v in stats.items()}
-            if job["kind"] == "pytest":
-                _run_job(cfg, job, image, env, source, job_dir, result)
+        with contextlib.ExitStack() as stack:
+            py_env = None
+            node_env = None
+            if py_identity is not None:
+                py_env = stack.enter_context(
+                    dep_cache.acquire(cfg.root, py_identity, _prepare(cfg, job["job_id"], image, job["requirements"], job_dir))
+                )
+                stats = dep_cache.bump_stats(cfg.root, **{"misses" if py_env.cache_status == "miss" else "hits": 1})
+                result["environment"] = {
+                    "cache_key": py_env.key, "cache_status": py_env.cache_status, "requirements_sha256": py_spec_sha,
+                    "ecosystem": "python", "prepare_seconds": py_env.prepare_seconds, "prepared_at": py_env.prepared_at,
+                    "size_bytes": py_env.size_bytes,
+                }
+                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
+            if node_identity is not None:
+                node_env = stack.enter_context(
+                    dep_cache.acquire(cfg.root, node_identity, _prepare_node(cfg, job["job_id"], image, node_deps, job_dir))
+                )
+                stats = dep_cache.bump_stats(cfg.root, **{"misses" if node_env.cache_status == "miss" else "hits": 1})
+                node_env_info = {
+                    "cache_key": node_env.key, "cache_status": node_env.cache_status, "requirements_sha256": node_spec_sha,
+                    "ecosystem": "node", "manager": node_deps["manager"],
+                    "lifecycle_scripts_allowed": bool(node_deps.get("allow_lifecycle_scripts", False)),
+                    "prepare_seconds": node_env.prepare_seconds, "prepared_at": node_env.prepared_at,
+                    "size_bytes": node_env.size_bytes,
+                }
+                if "environment" in result:
+                    result["environment"]["node_environment"] = node_env_info
+                else:
+                    result["environment"] = node_env_info
+                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
+
+            if job["kind"] == "pytest" and py_env is not None:
+                _run_job(cfg, job, image, py_env, source, job_dir, result)
             else:
-                _run_plain(cfg, job, image, source, job_dir, result, env=env)
+                _run_plain(cfg, job, image, source, job_dir, result, env=py_env, node_env=node_env)
     except dep_cache.EnvPreparationError as exc:
         dep_cache.bump_stats(cfg.root, prepare_failures=1)
         raise SetupError("prepare", exc.args[0], exc.detail) from exc
@@ -1149,7 +1323,8 @@ def gc(cfg: RunnerConfig) -> dict:
                                    min_free_bytes=cfg.min_free_bytes)
     except dep_cache.ResourceUnavailable as exc:
         report = {"error": exc.args[0], **exc.detail}
-    return {"orphan_containers_removed": reaped, "storage": report}
+    caches_removed = _sweep_build_caches(cfg)
+    return {"orphan_containers_removed": reaped, "build_caches_removed": caches_removed, "storage": report}
 
 
 def remove_workspace(job_dir: Path) -> dict:
