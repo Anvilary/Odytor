@@ -23,7 +23,8 @@ from remotegear import __version__
 from remotegear.authorization import AUTHORIZATION_MODEL
 from remotegear.config import Settings
 from remotegear import browser_spec
-from remotegear.profile import BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, REGISTRY, RepoPolicy
+from remotegear.profile import (BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, REGISTRY, REPO_TASK_PROFILE,
+                                SANDBOX_EXEC_PROFILE, RepoPolicy)
 from remotegear.run_tests import DIRECT_PROFILES
 from remotegear.sandbox import profile_availability
 
@@ -290,6 +291,27 @@ def describe(
             row["launcher"] = table.get("launcher")
             if prof_qualified is True:
                 row["qualified_for_repo"] = None
+        if repo is not None and prof_qualified is False:
+            if not repo_allowed:
+                row["blocked_reason"] = "repo_not_allowed"
+                if detailed:
+                    row["remediation"] = f"Add '{repo}' to REMOTEGEAR_ALLOWED_REPOSITORIES."
+            elif not enabled_for_repo:
+                row["blocked_reason"] = "disabled_by_policy"
+                if detailed:
+                    row["remediation"] = f"Enable '{name}' under [repos.\"{repo}\"] in REMOTEGEAR_TEST_POLICIES."
+            elif name == BROWSER_PROFILE and not app_configured:
+                row["blocked_reason"] = "unconfigured_launcher"
+                if detailed:
+                    row["remediation"] = f"Configure [repos.\"{repo}\".browser-playwright] serve/launcher settings in policy.toml."
+            elif installed_on_runner is False:
+                row["blocked_reason"] = "missing_runtime_tool"
+                if detailed:
+                    row["remediation"] = f"Install missing runner tools ({', '.join(missing_tools or ())}) in the runner image."
+            elif operational is False:
+                row["blocked_reason"] = "runner_not_operational"
+                if detailed:
+                    row["remediation"] = "Inspect runner health with remotegear-runner check."
         profiles.append(row)
 
     browser_installed = (runner_profiles.get(BROWSER_PROFILE) or {}).get("installed") if runner_profiles else None
@@ -331,6 +353,159 @@ def describe(
     unavailable += [{"name": n, "reason": "workspaces are disabled"} for n in WORKSPACE_TOOLS
                     if not workspaces_enabled and n in operations and n != "workspace_run"]
 
+    ws_cfg = cfg.workspaces
+    ws_pol = dict(policy.extra.get("workspace", {})) if policy else {}
+    pub_pol = dict(policy.extra.get("publish", {})) if policy else {}
+    effective_ws_limits = None
+    if ws_cfg is not None:
+        effective_ws_limits = {
+            "ttl_hours": ws_pol.get("ttl_hours", ws_cfg.ttl_hours),
+            "max_ttl_hours": ws_pol.get("max_ttl_hours", ws_cfg.max_ttl_hours),
+            "protected_ttl_hours": ws_pol.get("protected_ttl_hours", ws_cfg.protected_ttl_hours),
+            "protected_max_ttl_hours": ws_pol.get("protected_max_ttl_hours", ws_cfg.protected_max_ttl_hours),
+            "max_protected_per_owner": ws_cfg.max_protected_per_owner,
+            "recovery_retention_hours": ws_pol.get("recovery_retention_hours", ws_cfg.recovery_retention_hours),
+            "max_workspace_mib": ws_pol.get("max_workspace_mib", ws_cfg.max_workspace_bytes // (1024 * 1024)),
+            "max_file_bytes": ws_pol.get("max_file_bytes", ws_cfg.max_file_bytes),
+            "max_changed_files": ws_pol.get("max_changed_files", ws_cfg.max_changed_files),
+            "max_checkpoints": ws_pol.get("max_checkpoints", ws_cfg.max_checkpoints),
+            "max_runs": ws_pol.get("max_runs", ws_cfg.max_runs),
+            "read_max_lines": ws_pol.get("read_max_lines", ws_cfg.read_max_lines),
+            "read_max_bytes": ws_pol.get("read_max_bytes", ws_cfg.read_max_bytes),
+            "search_max_results": ws_pol.get("search_max_results", ws_cfg.search_max_results),
+        }
+    effective_pub_limits = {
+        "max_files": pub_pol.get("max_files", cfg.publish_max_files),
+        "max_changed_lines": pub_pol.get("max_changed_lines", cfg.publish_max_changed_lines),
+        "max_patch_bytes": pub_pol.get("max_patch_bytes", cfg.publish_max_patch_bytes),
+        "allow_publish_apply": pub_apply_enabled,
+        "allow_new_branch_publish": pub_pol.get("allow_new_branch_publish", True),
+        "allow_existing_branch_publish": pub_pol.get("allow_existing_branch_publish", False),
+        "allow_draft_pr": pub_pol.get("allow_draft_pr", True),
+        "allowed_branch_prefixes": list(pub_pol.get("allowed_branch_prefixes", ())),
+        "protected_branches": list(pub_pol.get("protected_branches", ())),
+        "require_green_validation": pub_pol.get("require_green_validation", False),
+    }
+
+    service_tools = {
+        "postgres": raw_tools.get("postgres") if isinstance(raw_tools, dict) else None,
+        "pgvector": raw_tools.get("pgvector") if isinstance(raw_tools, dict) else None,
+        "redis": raw_tools.get("redis") if isinstance(raw_tools, dict) else None,
+    }
+
+    def _readiness_row(status: str, reason: str | None = None, remediation: str | None = None) -> dict[str, Any]:
+        row: dict[str, Any] = {"status": status}
+        if reason and (detailed or status != "ready"):
+            row["reason"] = reason
+        if remediation and detailed:
+            row["remediation"] = remediation
+        return row
+
+    engineering_readiness = None
+    if repo is not None:
+        prof_by_name = {p["name"]: p for p in profiles}
+        enabled_set = set(policy.profiles) if policy else set()
+        se_cfg = policy.extra.get(SANDBOX_EXEC_PROFILE, {}) if policy else {}
+        tasks_cfg = policy.extra.get("tasks", {}) if policy else {}
+        allowed_svcs = set(se_cfg.get("allow_services") or ())
+        for t in tasks_cfg.values():
+            allowed_svcs.update(t.get("services") or ())
+
+        def _check_profiles(names: tuple[str, ...], label: str) -> dict[str, Any]:
+            if repo_allowed is False:
+                return _readiness_row("not_authorized", f"Repository '{repo}' is not in REMOTEGEAR_ALLOWED_REPOSITORIES.",
+                                      f"Add '{repo}' to REMOTEGEAR_ALLOWED_REPOSITORIES.")
+            if runs is None:
+                return _readiness_row("misconfigured", "Isolated runner is not configured.",
+                                      "Configure REMOTEGEAR_TEST_RUNNER_COMMAND and REMOTEGEAR_TEST_POLICIES.")
+            if policy is None:
+                return _readiness_row("policy_disabled", f"No execution policy entry for '{repo}'.",
+                                      f"Add [repos.\"{repo}\"] to REMOTEGEAR_TEST_POLICIES.")
+            enabled = [n for n in names if n in enabled_set]
+            if not enabled:
+                return _readiness_row("policy_disabled", f"None of {', '.join(names)} are enabled in policy for '{repo}'.",
+                                      f"Enable one or more of {', '.join(names)} under [repos.\"{repo}\"] in policy.toml.")
+            if operational is False:
+                return _readiness_row("misconfigured", "Runner failed live probe.", "Run remotegear-runner check on the runner host.")
+            if runner_facts is None:
+                return _readiness_row("unprobed", f"Policy enables {', '.join(enabled)}; pass probe_runner=true to verify runtime tools.")
+            ready_profs = [n for n in enabled if prof_by_name.get(n, {}).get("qualified_for_repo") is True]
+            if ready_profs:
+                return _readiness_row("ready")
+            missing = sorted({t for n in enabled for t in (prof_by_name.get(n, {}).get("missing_tools") or ())})
+            return _readiness_row("missing_runtime", f"{label} enabled by policy but runner lacks tools: {', '.join(missing) or 'unknown'}.",
+                                  "Rebuild/pin runner image with required tools (see deploy/runner/image/Containerfile.fullstack).")
+
+        if repo_allowed is False:
+            insp = edit_r = _readiness_row("not_authorized", f"Repository '{repo}' is not allowed.",
+                                           f"Add '{repo}' to REMOTEGEAR_ALLOWED_REPOSITORIES.")
+        elif not workspaces_enabled:
+            insp = edit_r = _readiness_row("misconfigured", "Workspaces are disabled (REMOTEGEAR_WORKSPACES=off).",
+                                           "Set REMOTEGEAR_WORKSPACES=on.")
+        else:
+            insp = edit_r = _readiness_row("ready")
+
+        unit_r = _check_profiles(("python-pytest", "node-test", "c-test", "repo-task", "sandbox-exec"), "Unit testing")
+        build_r = _check_profiles(("python-build", "node-build", "cmake-build", "make-build", "repo-task", "sandbox-exec"), "Building")
+        if repo_allowed is False:
+            integ_r = _readiness_row("not_authorized", f"Repository '{repo}' is not allowed.")
+        elif runs is None:
+            integ_r = _readiness_row("misconfigured", "Isolated runner is not configured.")
+        elif policy is None or not allowed_svcs:
+            integ_r = _readiness_row("policy_disabled", "No disposable database/cache services enabled in repository policy.",
+                                     f"Add allow_services = [\"postgres\", \"redis\"] to [repos.\"{repo}\".sandbox-exec] or tasks.")
+        elif runner_facts is None:
+            integ_r = _readiness_row("unprobed", f"Policy permits services ({', '.join(sorted(allowed_svcs))}); pass probe_runner=true to confirm image support.")
+        elif all(service_tools.get(s) for s in allowed_svcs):
+            integ_r = _readiness_row("ready")
+        else:
+            missing_s = [s for s in sorted(allowed_svcs) if not service_tools.get(s)]
+            integ_r = _readiness_row("missing_runtime", f"Runner image lacks service binaries: {', '.join(missing_s)}.",
+                                     "Deploy Containerfile.fullstack with PostgreSQL 16 + pgvector and Redis.")
+
+        if repo_allowed is False:
+            launch_r = browser_r = _readiness_row("not_authorized", f"Repository '{repo}' is not allowed.")
+        elif runs is None:
+            launch_r = browser_r = _readiness_row("misconfigured", "Isolated runner is not configured.")
+        elif policy is None or BROWSER_PROFILE not in enabled_set:
+            launch_r = browser_r = _readiness_row("policy_disabled", "browser-playwright is not enabled for this repository.",
+                                                  f"Configure [repos.\"{repo}\".browser-playwright] in policy.toml.")
+        elif not app_configured:
+            launch_r = browser_r = _readiness_row("misconfigured", "No application launch profile configured under browser-playwright.",
+                                                  f"Add [repos.\"{repo}\".browser-playwright.profiles.<name>] with kind='command' or 'static'.")
+        elif runner_facts is None:
+            launch_r = browser_r = _readiness_row("unprobed", "Application launcher configured; pass probe_runner=true to verify Chromium/Playwright.")
+        elif browser_installed is True and operational is True:
+            launch_r = browser_r = _readiness_row("ready")
+        else:
+            launch_r = browser_r = _readiness_row("missing_runtime", "Runner image lacks Playwright or Chromium.",
+                                                  "Use the Playwright-enabled runner image.")
+
+        if repo_allowed is False:
+            inc_pub_r = _readiness_row("not_authorized", f"Repository '{repo}' is not allowed.")
+        elif not workspaces_enabled:
+            inc_pub_r = _readiness_row("misconfigured", "Workspaces are disabled.")
+        elif not pub_apply_enabled:
+            inc_pub_r = _readiness_row("policy_disabled", "publish_apply is disabled on this server (publish_plan works).",
+                                       "Set REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=true on the server.")
+        elif not effective_pub_limits["allow_existing_branch_publish"]:
+            inc_pub_r = _readiness_row("policy_disabled", "Incremental append to existing feature branches is disabled by repository policy.",
+                                       f"Set allow_existing_branch_publish = true and allowed_branch_prefixes under [repos.\"{repo}\".publish].")
+        else:
+            inc_pub_r = _readiness_row("ready")
+
+        engineering_readiness = {
+            "code_inspection": insp,
+            "editing": edit_r,
+            "unit_testing": unit_r,
+            "integration_testing": integ_r,
+            "building": build_r,
+            "application_launch": launch_r,
+            "browser_testing": browser_r,
+            "incremental_publication": inc_pub_r,
+        }
+
+    include_full_limits = detailed or (repo is not None)
     report: dict[str, Any] = {
         "remotegear": {"product": "RemoteGear", "version": __version__, "license": "AGPL-3.0-or-later", **source_revision()},
         "transport": "remote" if remote else "local_stdio",
@@ -341,12 +516,15 @@ def describe(
         "operations_unavailable": unavailable,
         "capabilities": [execution, workspace, browser, publication],
         "execution_profiles": profiles,
+        **({"services": service_tools} if include_full_limits else {}),
         "runner_protocol": RUNNER_PROTOCOL,
         "limits": {
             "response_bytes": cfg.max_response_bytes,
             "diff": {"default_lines": cfg.default_max_diff_lines, "default_bytes": cfg.default_max_diff_bytes},
             "quick_fix": {"max_files": cfg.quick_fix_max_files, "max_changed_lines": cfg.quick_fix_max_changed_lines,
                           "max_patch_bytes": cfg.quick_fix_max_patch_bytes},
+            **({"publish": effective_pub_limits} if include_full_limits else {}),
+            **({"workspace": effective_ws_limits} if (include_full_limits and effective_ws_limits is not None) else {}),
             "progress_and_waiting": {
                 "max_wait_seconds": 60.0,
                 "default_wait_seconds": 0.0,
@@ -360,6 +538,23 @@ def describe(
                 "runner": facts.get("limits")} if runs is not None else {})},
         "health": ({"queue_depth": service.queue_depth()} if service is not None else {}),
     }
+    if engineering_readiness is not None:
+        report["engineering_readiness"] = engineering_readiness
+    if policy is not None:
+        repo_exec_summary: dict[str, Any] = {
+            "policy_matched": policy.repo,
+            "tasks": sorted(policy.extra.get("tasks", {})),
+            "sandbox_exec": {
+                "enabled": SANDBOX_EXEC_PROFILE in policy.profiles,
+                "allowed_executables": list((policy.extra.get(SANDBOX_EXEC_PROFILE) or {}).get("allowed_executables", ())),
+                "allow_services": list((policy.extra.get(SANDBOX_EXEC_PROFILE) or {}).get("allow_services", ())),
+            },
+            "node_deps_configured": "node-deps" in policy.extra,
+            "python_requirements_configured": bool(policy.requirements),
+            "application_launchers": sorted(browser_settings.get("profiles", {})) if app_configured else [],
+            **({"source_exclude_prefixes": list(policy.source_exclude_prefixes)} if policy.source_exclude_prefixes else {}),
+        }
+        report["repository_policy"] = repo_exec_summary
     if detailed:
         op_set = set(operations)
         report["tool_categories"] = {cat: [t for t in names if t in op_set] for cat, names in TOOL_CATEGORIES.items()}

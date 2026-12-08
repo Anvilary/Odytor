@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -156,11 +157,13 @@ def _iso(epoch: float | None) -> str | None:
 
 
 def confirmation_phrase(plan_id: str, tree: str, patch_sha256: str, *,
-                        target_branch: str | None = None, create_draft_pr: bool = False) -> str:
-    """What the authorizer must quote back: it names the plan, the exact tree, the patch digest, and any new branch."""
+                        target_branch: str | None = None, create_draft_pr: bool = False,
+                        branch_mode: str = "new") -> str:
+    """What the authorizer must quote back: it names the plan, the exact tree, the patch digest, and any branch."""
     if target_branch:
+        verb = "append" if branch_mode == "append" else "branch"
         suffix = " draft-pr" if create_draft_pr else ""
-        return f"publish {plan_id} branch {target_branch} tree {tree[:12]} patch {patch_sha256[:12]}{suffix}"
+        return f"publish {plan_id} {verb} {target_branch} tree {tree[:12]} patch {patch_sha256[:12]}{suffix}"
     return f"publish {plan_id} tree {tree[:12]} patch {patch_sha256[:12]}"
 
 
@@ -190,10 +193,26 @@ def verify_approval_token(key: bytes, token: str, plan_id: str, owner: str, repo
     return hmac.compare_digest(token, expected)
 
 
-def _target_binding(target: dict[str, Any]) -> str:
-    if target.get("kind") != "new_branch":
-        return ""
-    return f"new_branch:{target.get('target_branch')}:{target.get('source_branch')}:{target.get('source_sha')}:{int(bool(target.get('create_draft_pr')))}:{target.get('pr_title') or ''}:{target.get('pr_body_sha256') or ''}"
+def _target_binding(target: dict[str, Any], *, checkpoint: str | None = None) -> str:
+    cp_part = f":cp={checkpoint}" if checkpoint else ""
+    kind = target.get("kind")
+    if kind == "new_branch":
+        return f"new_branch:{target.get('target_branch')}:{target.get('source_branch')}:{target.get('source_sha')}:{int(bool(target.get('create_draft_pr')))}:{target.get('pr_title') or ''}:{target.get('pr_body_sha256') or ''}{cp_part}"
+    if kind == "existing_branch":
+        return f"existing_branch:{target.get('target_branch')}:{target.get('source_branch')}:{target.get('source_sha')}{cp_part}"
+    return cp_part.lstrip(":")
+
+
+def _is_protected_branch(branch: str, *, default_branch: str = "", protected_patterns: tuple[str, ...] = ()) -> bool:
+    low = branch.casefold()
+    if low in {"main", "master"}:
+        return True
+    if default_branch and low == default_branch.casefold():
+        return True
+    for pat in protected_patterns:
+        if fnmatch.fnmatchcase(low, pat.casefold()):
+            return True
+    return False
 
 
 def _changed_files(repository: WorkspaceRepo, base: str, tree: str) -> list[dict[str, Any]]:
@@ -263,13 +282,22 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
                      path_exemptions: tuple[str, ...] | None = None,
                      allowed_categories: tuple[str, ...] = (),
                      target_branch: str | None = None,
+                     branch_mode: str = "new",
+                     checkpoint: str | None = None,
+                     advance_workspace: bool | None = None,
                      create_draft_pr: bool = False,
                      pr_title: str | None = None,
                      pr_body: str | None = None,
                      allow_new_branch_publish: bool = True,
+                     allow_existing_branch_publish: bool = False,
+                     allowed_branch_prefixes: tuple[str, ...] = (),
+                     protected_branches: tuple[str, ...] = (),
+                     require_green_validation: bool = False,
                      allow_draft_pr: bool = True) -> dict[str, Any]:
     """Prepare (never perform) a publication. Read-only: nothing is written anywhere."""
     validate_repo(repo)
+    if branch_mode not in {"new", "append"}:
+        raise ValidationError("branch_mode must be 'new' or 'append'.")
     record = workspaces.get(workspace_id, owner, operation="publish")
     if record["repo"].casefold() != repo.casefold():
         raise ValidationError("Unknown workspace_id.")
@@ -279,28 +307,42 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
     source = record["source"]
     source_kind = source.get("kind")
     is_new_branch_mode = False
+    is_existing_branch_mode = False
     if source_kind == "pr_head" and record.get("pr") is not None:
-        if target_branch is not None or create_draft_pr or pr_title is not None or pr_body is not None:
-            raise ValidationError("target_branch and draft PR options apply only to source='branch' workspaces.")
+        if target_branch is not None or branch_mode != "new" or create_draft_pr or pr_title is not None or pr_body is not None:
+            raise ValidationError("target_branch, branch_mode, and draft PR options apply only to source='branch' workspaces.")
     elif source_kind == "branch":
-        if not target_branch:
-            raise ValidationError(
-                "Only a workspace opened from a PR head (source='pr_head') can be published in place. "
-                "To publish a source='branch' workspace, pass a new target_branch (direct writes to existing or default branches are forbidden).",
-                {"source_kind": source_kind},
-            )
-        if not allow_new_branch_publish:
-            raise SecurityError("New-branch publication is disabled by repository policy.")
-        is_new_branch_mode = True
+        if branch_mode == "append":
+            if not allow_existing_branch_publish:
+                raise SecurityError("Incremental publication to an existing branch is disabled by repository policy.")
+            if create_draft_pr or pr_title is not None or pr_body is not None:
+                raise ValidationError("Draft PR creation is only supported with branch_mode='new'.")
+            is_existing_branch_mode = True
+        else:
+            if not target_branch:
+                raise ValidationError(
+                    "Only a workspace opened from a PR head (source='pr_head') can be published in place. "
+                    "To publish a source='branch' workspace, pass a new target_branch (or branch_mode='append' for an authorized feature branch).",
+                    {"source_kind": source_kind},
+                )
+            if not allow_new_branch_publish:
+                raise SecurityError("New-branch publication is disabled by repository policy.")
+            is_new_branch_mode = True
     else:
-        raise ValidationError("Only a workspace opened from a PR head (source='pr_head') or a branch (with a new target_branch) can be published. "
+        raise ValidationError("Only a workspace opened from a PR head (source='pr_head') or a branch can be published. "
                               "Prospective-merge workspaces are for reading and testing only.",
                               {"source_kind": source_kind})
     if not isinstance(commit_message, str) or not commit_message.strip() or len(commit_message.encode()) > MAX_COMMIT_MESSAGE_BYTES or "\0" in commit_message:
         raise ValidationError(f"The commit message must be 1-{MAX_COMMIT_MESSAGE_BYTES} bytes without NUL.")
-    base_tree, tree = record["source_tree"], record["tree"]
+    base_tree = record["source_tree"]
+    if checkpoint is not None:
+        if checkpoint not in record.get("checkpoints", {}):
+            raise ValidationError(f"Unknown checkpoint '{checkpoint}'.", {"checkpoints": sorted(record.get("checkpoints", {}))})
+        tree = record["checkpoints"][checkpoint]["tree"]
+    else:
+        tree = record["tree"]
     if base_tree == tree:
-        raise ValidationError("The workspace has no changes against its source revision; there is nothing to publish.")
+        raise ValidationError("The selected tree has no changes against its source revision; there is nothing to publish.")
     repository = workspaces._repo(workspace_id)
     files = _changed_files(repository, base_tree, tree)
     if len(files) > max_files:
@@ -330,11 +372,16 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
         raise ValidationError(f"The changed files exceed {blob_cap} bytes in total.", {"stage": "limits"})
 
     evidence = _validation_evidence(jobs, record, tree)
+    if require_green_validation and (not evidence["any_green_on_this_tree"] or evidence["runs_not_green"] > 0):
+        raise SecurityError(
+            "Repository policy requires at least one passing validation run (and no failing runs) on this exact tree before publication.",
+            {"stage": "validation_required", "validation": evidence},
+        )
     now = workspaces.clock()
     plan_id = new_plan_id()
     patch_sha = hashlib.sha256(patch).hexdigest()
 
-    if not is_new_branch_mode:
+    if not is_new_branch_mode and not is_existing_branch_mode:
         head = source["head_sha"]
         pr = client.get_pr(repo, record["pr"])
         live_head = ((pr.get("head") or {}).get("sha") or "").lower()
@@ -351,6 +398,45 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
         target = {"kind": "pr_head", "number": record["pr"], "head_sha": head, "head_repo": source["head_repo"], "head_ref": source["head_ref"],
                   "is_fork": fork}
         confirm = confirmation_phrase(plan_id, tree, patch_sha)
+    elif is_existing_branch_mode:
+        dest_branch = validate_ref(target_branch or source["branch"])
+        source_branch = source["branch"]
+        source_sha = source["head_sha"]
+        repo_meta = client.request("GET", f"repos/{repo}").json()
+        default_branch = repo_meta.get("default_branch") or ""
+        if _is_protected_branch(dest_branch, default_branch=default_branch, protected_patterns=protected_branches):
+            raise SecurityError(f"Direct publication to protected or default branch '{dest_branch}' is forbidden.")
+        if allowed_branch_prefixes and not any(dest_branch.startswith(p) for p in allowed_branch_prefixes):
+            raise SecurityError(
+                f"Branch '{dest_branch}' does not match any policy-allowed publication prefix ({', '.join(allowed_branch_prefixes)})."
+            )
+        dest_ref = _exact_branch_ref(client, repo, dest_branch)
+        if dest_ref is None:
+            raise ValidationError(
+                f"Target branch '{dest_branch}' does not exist; use branch_mode='new' to create it first."
+            )
+        live_dest_sha = validate_sha(((dest_ref.get("object") or {}).get("sha") or ""), "target branch SHA")
+        if live_dest_sha != source_sha:
+            raise RevisionMismatchError(
+                source_sha, live_dest_sha,
+                f"Branch '{dest_branch}' advanced since this workspace was opened; reconcile before publishing.",
+            )
+        limitations = [
+            f"Appends one additive commit directly onto existing feature branch '{dest_branch}'@{source_sha[:12]} using expectedHeadOid.",
+            "Never force-pushes, rewrites history, or modifies default/protected branches.",
+        ]
+        target = {
+            "kind": "existing_branch",
+            "head_repo": repo,
+            "head_ref": dest_branch,
+            "head_sha": source_sha,
+            "target_branch": dest_branch,
+            "source_branch": source_branch,
+            "source_sha": source_sha,
+            "branch_mode": "append",
+            "is_fork": False,
+        }
+        confirm = confirmation_phrase(plan_id, tree, patch_sha, target_branch=dest_branch, branch_mode="append")
     else:
         assert target_branch is not None
         dest_branch = validate_ref(target_branch)
@@ -360,8 +446,12 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
             raise SecurityError(f"Direct publication to source or protected default branch '{dest_branch}' is forbidden.")
         repo_meta = client.request("GET", f"repos/{repo}").json()
         default_branch = repo_meta.get("default_branch") or ""
-        if default_branch and dest_branch == default_branch:
-            raise SecurityError(f"Direct publication to the repository default branch '{default_branch}' is forbidden.")
+        if _is_protected_branch(dest_branch, default_branch=default_branch, protected_patterns=protected_branches):
+            raise SecurityError(f"Direct publication to protected or default branch '{dest_branch}' is forbidden.")
+        if allowed_branch_prefixes and not any(dest_branch.startswith(p) for p in allowed_branch_prefixes):
+            raise SecurityError(
+                f"Branch '{dest_branch}' does not match any policy-allowed publication prefix ({', '.join(allowed_branch_prefixes)})."
+            )
         # Verify source branch still resolves to exact pinned revision
         src_ref = client.request("GET", f"repos/{repo}/git/ref/heads/{quote(source_branch, safe='/')}").json()
         live_src_sha = validate_sha(((src_ref.get("object") or {}).get("sha") or ""), "source branch SHA")
@@ -404,6 +494,7 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
             "target_branch": dest_branch,
             "source_branch": source_branch,
             "source_sha": source_sha,
+            "branch_mode": "new",
             "create_draft_pr": bool(create_draft_pr),
             "draft": True if create_draft_pr else None,
             "pr_title": clean_title,
@@ -411,7 +502,7 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
             "pr_body_sha256": body_sha,
             "is_fork": False,
         }
-        confirm = confirmation_phrase(plan_id, tree, patch_sha, target_branch=dest_branch, create_draft_pr=bool(create_draft_pr))
+        confirm = confirmation_phrase(plan_id, tree, patch_sha, target_branch=dest_branch, create_draft_pr=bool(create_draft_pr), branch_mode="new")
 
     if not evidence["runs_on_this_tree"]:
         limitations.append("No test run exists for this exact tree. Run workspace_run on this version before authorizing, or accept that it is untested.")
@@ -421,13 +512,25 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
         limitations.append(f"{evidence['runs_not_green']} run(s) on this exact tree did not pass (see validation.runs_on_this_tree); a passing run "
                            "alongside them is not a clean result, so read those runs before authorizing.")
 
+    should_advance = bool(advance_workspace) if advance_workspace is not None else bool(checkpoint is not None or is_existing_branch_mode)
+    risk_indicators = {
+        "files_changed": len(files),
+        "lines_changed": lines,
+        "patch_bytes": len(patch),
+        "large_change": len(files) > 30 or lines > 3000,
+        "untested_tree": not bool(evidence["runs_on_this_tree"]),
+        "has_non_green_runs": evidence["runs_not_green"] > 0,
+        "checkpoint_publish": checkpoint is not None,
+        "target_kind": target["kind"],
+    }
     approval_token = make_approval_token(
         plans.signing_key(), plan_id, owner, repo, tree, patch_sha, now + PLAN_TTL_SECONDS,
-        target_binding=_target_binding(target),
+        target_binding=_target_binding(target, checkpoint=checkpoint),
     )
     plan = {"schema": SCHEMA, "plan_id": plan_id, "owner": owner, "repo": repo, "state": "pending", "workspace_id": workspace_id,
             "workspace_version": record["version"], "tree": tree, "base_tree": base_tree, "patch_sha256": patch_sha,
             "patch_bytes": len(patch), "files": files, "commit_message": commit_message.strip(),
+            "checkpoint": checkpoint, "advance_workspace": should_advance, "risk_indicators": risk_indicators,
             "target": target, "steps": {},
             "validation": evidence, "limitations": limitations, "created_at": now, "expires_at": now + PLAN_TTL_SECONDS,
             "approval_token": approval_token, "confirmation": confirm}
@@ -438,6 +541,12 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
 def public_plan(plan: dict[str, Any], patch: bytes | None = None) -> dict[str, Any]:
     out = {k: plan[k] for k in ("plan_id", "state", "repo", "workspace_id", "workspace_version", "tree", "base_tree", "patch_sha256", "patch_bytes",
                                 "files", "commit_message", "target", "validation", "limitations", "confirmation")}
+    if plan.get("checkpoint") is not None:
+        out["checkpoint"] = plan["checkpoint"]
+    if "advance_workspace" in plan:
+        out["advance_workspace"] = bool(plan["advance_workspace"])
+    if "risk_indicators" in plan:
+        out["risk_indicators"] = plan["risk_indicators"]
     if "approval_token" in plan:
         out["approval_token"] = plan["approval_token"]
     out.update(created_at=_iso(plan["created_at"]), expires_at=_iso(plan["expires_at"]), github_mutations="none until publish_apply succeeds",
@@ -525,7 +634,7 @@ def _apply_publication_locked(client: Any, repo: str, plan_id: str, confirm: str
         return {**public_plan(plan), "idempotent_replay": True, "note": "This plan was already applied; nothing was written again."}
     require_user_authorization(user_authorized, operation="Publishing")
     target = plan["target"]
-    binding = _target_binding(target)
+    binding = _target_binding(target, checkpoint=plan.get("checkpoint"))
     token_valid = False
     if approval_token is not None:
         token_valid = verify_approval_token(plans.signing_key(), approval_token, plan_id, owner, plan["repo"],
@@ -534,8 +643,9 @@ def _apply_publication_locked(client: Any, repo: str, plan_id: str, confirm: str
             raise SecurityError("The supplied approval_token is invalid or does not match this plan.", {"required": "approval_token"})
     expected_confirm = (
         confirmation_phrase(plan_id, plan["tree"], plan["patch_sha256"],
-                            target_branch=target.get("target_branch"), create_draft_pr=bool(target.get("create_draft_pr")))
-        if target.get("kind") == "new_branch"
+                            target_branch=target.get("target_branch"), create_draft_pr=bool(target.get("create_draft_pr")),
+                            branch_mode=target.get("branch_mode", "append" if target.get("kind") == "existing_branch" else "new"))
+        if target.get("kind") in {"new_branch", "existing_branch"}
         else confirmation_phrase(plan_id, plan["tree"], plan["patch_sha256"])
     )
     confirm_valid = isinstance(confirm, str) and (confirm == plan["confirmation"] or confirm == expected_confirm)
@@ -548,7 +658,13 @@ def _apply_publication_locked(client: Any, repo: str, plan_id: str, confirm: str
         raise ValidationError(f"This plan is in state '{plan['state']}' and cannot be applied.")
     needs_reconcile = plan["state"] in {"unknown_outcome", "applying"}
     record = workspaces.get(plan["workspace_id"], owner, operation="publish")
-    if record["version"] != plan["workspace_version"] or record["tree"] != plan["tree"]:
+    cp_name = plan.get("checkpoint")
+    if cp_name is not None:
+        cp_entry = (record.get("checkpoints") or {}).get(cp_name)
+        if cp_entry is None or cp_entry.get("tree") != plan["tree"] or record["source_tree"] != plan["base_tree"]:
+            raise SecurityError("The planned checkpoint or workspace baseline changed after this plan was made. Create a new plan.",
+                                {"checkpoint": cp_name, "planned_tree": plan["tree"]})
+    elif record["version"] != plan["workspace_version"] or record["tree"] != plan["tree"]:
         raise SecurityError("The workspace changed after this plan was made. Create a new plan for the current tree.",
                             {"planned_version": plan["workspace_version"], "current_version": record["version"]})
     repository = workspaces._repo(plan["workspace_id"])
@@ -565,6 +681,9 @@ def _apply_publication_locked(client: Any, repo: str, plan_id: str, confirm: str
     if target.get("kind") == "new_branch":
         return _apply_new_branch(client, repo, plan, repository, plans=plans, jobs=jobs, workspaces=workspaces,
                                  needs_reconcile=needs_reconcile)
+    if target.get("kind") == "existing_branch":
+        return _apply_existing_branch(client, repo, plan, repository, plans=plans, jobs=jobs, workspaces=workspaces,
+                                      needs_reconcile=needs_reconcile)
 
     if needs_reconcile:
         verdict = _reconcile(repository, plan)
@@ -735,6 +854,87 @@ def _apply_new_branch(client: Any, repo: str, plan: dict[str, Any], repository: 
                    })
 
 
+def _reconcile_existing_branch(client: Any, repo: str, plan: dict[str, Any]) -> dict[str, Any]:
+    """Inspect real remote branch state before retrying an uncertain additive branch commit."""
+    target = plan["target"]
+    dest_branch = target["target_branch"]
+    source_sha = target["source_sha"]
+    ref = _exact_branch_ref(client, repo, dest_branch)
+    if ref is None:
+        return {"state": "missing", "remote_head": None}
+    live_sha = validate_sha(((ref.get("object") or {}).get("sha") or ""), "target branch SHA")
+    if live_sha == source_sha:
+        return {"state": "not_applied", "remote_head": live_sha}
+    commit = client.request("GET", f"repos/{repo}/git/commits/{live_sha}").json()
+    parents = [p.get("sha") for p in (commit.get("parents") or []) if isinstance(p, dict)]
+    tree_sha = (commit.get("tree") or {}).get("sha")
+    if parents == [source_sha] and tree_sha == plan["tree"]:
+        return {"state": "applied", "remote_head": live_sha}
+    return {"state": "diverged", "remote_head": live_sha}
+
+
+def _apply_existing_branch(client: Any, repo: str, plan: dict[str, Any], repository: WorkspaceRepo, *,
+                           plans: PlanStore, jobs: Any | None, workspaces: WorkspaceService,
+                           needs_reconcile: bool = False) -> dict[str, Any]:
+    target = plan["target"]
+    dest_branch = target["target_branch"]
+    source_sha = target["source_sha"]
+    reconciled = False
+
+    if needs_reconcile or plan["state"] in {"unknown_outcome", "applying"}:
+        verdict = _reconcile_existing_branch(client, repo, plan)
+        if verdict["state"] == "applied":
+            return _finish(plans, plan, verdict["remote_head"], target, reconciled=True, jobs=jobs, workspaces=workspaces,
+                           extra_result={
+                               "target_branch": dest_branch,
+                               "branch_mode": "append",
+                               "branch_url": f"https://github.com/{repo}/tree/{dest_branch}",
+                           })
+        if verdict["state"] == "diverged":
+            raise RevisionMismatchError(
+                source_sha, verdict["remote_head"],
+                f"Branch '{dest_branch}' diverged from expected head {source_sha[:12]}; refusing to overwrite.",
+            )
+        if verdict["state"] == "missing":
+            raise ValidationError(f"Target branch '{dest_branch}' no longer exists on remote.")
+        reconciled = True
+    else:
+        dest_ref = _exact_branch_ref(client, repo, dest_branch)
+        if dest_ref is None:
+            raise ValidationError(f"Target branch '{dest_branch}' does not exist on remote.")
+        live_sha = validate_sha(((dest_ref.get("object") or {}).get("sha") or ""), "target branch SHA")
+        if live_sha != source_sha:
+            raise RevisionMismatchError(
+                source_sha, live_sha,
+                f"Branch '{dest_branch}' advanced concurrently on remote; reconcile before publishing.",
+            )
+
+    plan["state"] = "applying"
+    plan["attempts"] = plan.get("attempts", 0) + 1
+    plans.save(plan)
+
+    try:
+        ctx = {"head_repo": repo, "head_ref": dest_branch, "head_sha": source_sha}
+        new_sha = _create_commit(client, plan, ctx, repository)
+    except (APIError, GitOperationError) as exc:
+        outcome = (exc.diagnostic or {}).get("outcome", "unknown") if isinstance(exc, GitOperationError) else "unknown"
+        plan["state"] = "pending" if outcome == "rejected" else "unknown_outcome"
+        plans.save(plan)
+        diag = {**(exc.diagnostic or {}), "outcome": outcome, "plan_id": plan["plan_id"], "plan_state": plan["state"]}
+        message = (
+            "GitHub rejected the additive branch commit; nothing changed." if outcome == "rejected"
+            else "The outcome of the additive branch commit is uncertain. Call publish_apply again with the same plan_id to reconcile."
+        )
+        raise GitOperationError(message, diag) from exc
+
+    return _finish(plans, plan, new_sha, target, reconciled=reconciled, jobs=jobs, workspaces=workspaces,
+                   extra_result={
+                       "target_branch": dest_branch,
+                       "branch_mode": "append",
+                       "branch_url": f"https://github.com/{repo}/tree/{dest_branch}",
+                   })
+
+
 def _create_commit(client: Any, plan: dict[str, Any], context: dict[str, Any], repository: WorkspaceRepo) -> str:
     additions, deletions = _blobs(repository, plan["tree"], plan["files"])
     headline, _, body = plan["commit_message"].partition("\n")
@@ -772,20 +972,41 @@ def _finish(plans: PlanStore, plan: dict[str, Any], new_sha: str, target: dict[s
             workspaces: WorkspaceService, extra_result: dict[str, Any] | None = None) -> dict[str, Any]:
     plan["state"] = "applied"
     plan["applied_at"] = workspaces.clock()
+    ws_id = plan.get("workspace_id")
+    owner = plan.get("owner")
+    continuation: dict[str, Any] = {}
+    should_advance = bool(plan.get("advance_workspace")) or (plan.get("checkpoint") is not None)
+    if ws_id and owner:
+        if should_advance and hasattr(workspaces, "advance_base"):
+            try:
+                advanced = workspaces.advance_base(
+                    ws_id, owner,
+                    new_head_sha=new_sha,
+                    new_base_tree=plan["tree"],
+                    new_branch=target.get("target_branch") or target.get("head_ref"),
+                )
+                continuation = {
+                    "workspace_advanced": True,
+                    "workspace_preserved": True,
+                    "remaining_unpublished_changes": advanced["tree"] != advanced["source_tree"],
+                    "preserved_checkpoints": sorted(advanced.get("checkpoints") or {}),
+                }
+            except Exception as exc:
+                continuation = {"workspace_advanced": False, "workspace_preserved": True, "advance_error": str(exc)[:200]}
+        elif hasattr(workspaces, "close"):
+            try:
+                workspaces.close(ws_id, owner)
+            except Exception:
+                pass
     plan["result"] = {"new_sha": new_sha, "expected_head": target["head_sha"], "head_repo": target["head_repo"], "head_ref": target["head_ref"],
                       "tree_sha": plan["tree"], "commit_url": f"https://github.com/{target['head_repo']}/commit/{new_sha}",
                       "changed_files": [f["path"] for f in plan["files"]], "patch_sha256": plan["patch_sha256"],
                       "reconciled_from_uncertain_attempt": reconciled, "remote_verified": True, "force_push": False, "history_rewritten": False,
                       "validation_at_apply": {"tests_run_by_this_call": False, **plan["validation"]},
+                      **({"checkpoint": plan["checkpoint"]} if plan.get("checkpoint") else {}),
+                      **continuation,
                       **(extra_result or {})}
     plans.save(plan)
-    ws_id = plan.get("workspace_id")
-    owner = plan.get("owner")
-    if ws_id and owner and hasattr(workspaces, "close"):
-        try:
-            workspaces.close(ws_id, owner)
-        except Exception:
-            pass
     return public_plan(plan)
 
 
