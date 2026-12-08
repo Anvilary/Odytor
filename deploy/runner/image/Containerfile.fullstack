@@ -14,11 +14,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
     clang \
+    curl \
     poppler-utils \
     postgresql-16 \
-    postgresql-16-pgvector \
+    postgresql-server-dev-16 \
     redis-server \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://github.com/pgvector/pgvector/archive/refs/tags/v0.8.7.tar.gz -o /tmp/pgvector.tar.gz \
+    && mkdir -p /tmp/pgvector-src \
+    && tar -xzf /tmp/pgvector.tar.gz -C /tmp/pgvector-src --strip-components=1 \
+    && make -C /tmp/pgvector-src OPTFLAGS="" PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config \
+    && make -C /tmp/pgvector-src OPTFLAGS="" PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config install \
+    && rm -rf /tmp/pgvector.tar.gz /tmp/pgvector-src
 
 RUN pip install --no-cache-dir --break-system-packages "playwright==1.63.0" "ruff" "mypy" "build" && \
     python -c "from importlib.metadata import version; print('playwright', version('playwright'))"

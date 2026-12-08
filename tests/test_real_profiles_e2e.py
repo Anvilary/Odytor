@@ -556,12 +556,12 @@ def test_real_disposable_postgres_pgvector_redis_and_env_aliases(tmp_path):
     aliased_id = os.environ["APP_TEST_CLUSTER_ID"]
     assert cluster_id.isdigit() and aliased_id == cluster_id
 
-    # Verify PostgreSQL + pgvector vector similarity query
+    # Verify PostgreSQL + pgvector (vector & halfvec) similarity query
     sql = (
         "CREATE EXTENSION IF NOT EXISTS vector; "
-        "CREATE TABLE items (id serial primary key, emb vector(3)); "
-        "INSERT INTO items (emb) VALUES ('[1,2,3]'), ('[4,5,6]'); "
-        "SELECT id FROM items ORDER BY emb <-> '[1,2,2]' LIMIT 1;"
+        "CREATE TABLE items (id serial primary key, emb vector(3), hemb halfvec(3)); "
+        "INSERT INTO items (emb, hemb) VALUES ('[1,2,3]', '[1,2,3]'), ('[4,5,6]', '[4,5,6]'); "
+        "SELECT id FROM items ORDER BY hemb <-> '[1,2,2]' LIMIT 1;"
     )
     pg_out = subprocess.check_output(["psql", db_url, "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql], text=True).strip()
     assert pg_out.splitlines()[-1] == "1", f"unexpected pgvector output: {pg_out!r}"
