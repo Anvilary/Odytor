@@ -523,3 +523,225 @@ def test_real_sandbox_security_boundaries_and_zero_orphans(runner_root: Path) ->
     assert checks["metadata_blocked"] is True
     # Confirm zero orphan containers remain on host
     assert _containers() == []
+
+
+def test_real_probe_v3_reports_fullstack_services(tmp_path):
+    """Verify probe reports disposable service binaries when running on Containerfile.fullstack."""
+    runner_root = tmp_path / "runner"
+    probe = _probe_raw(runner_root)["probe"]
+    assert probe["image"]["ok"] is True
+    tools = probe["image"]["tools"]
+    if not tools.get("postgres"):
+        pytest.skip("Runner image is not Containerfile.fullstack (lacks PostgreSQL)")
+    assert tools["postgres"] is True
+    assert tools["pgvector"] is True
+    assert tools["redis"] is True
+    assert tools["poppler"] is True
+
+
+def test_real_disposable_postgres_pgvector_redis_and_env_aliases(tmp_path):
+    """Run real ephemeral PostgreSQL 16 + pgvector and Redis inside a --network=none UID 65534 container."""
+    runner_root = tmp_path / "runner"
+    probe = _probe_raw(runner_root)["probe"]
+    tools = probe["image"]["tools"]
+    if not (tools.get("postgres") and tools.get("pgvector") and tools.get("redis")):
+        pytest.skip("Runner image lacks postgres/pgvector/redis")
+
+    script = """
+    import json, os, socket, subprocess
+
+    db_url = os.environ["DATABASE_URL"]
+    redis_url = os.environ["REDIS_URL"]
+    cluster_id = os.environ["REMOTEGEAR_DISPOSABLE_PG_CLUSTER_ID"]
+    aliased_id = os.environ["APP_TEST_CLUSTER_ID"]
+    assert cluster_id.isdigit() and aliased_id == cluster_id
+
+    # Verify PostgreSQL + pgvector vector similarity query
+    sql = (
+        "CREATE EXTENSION IF NOT EXISTS vector; "
+        "CREATE TABLE items (id serial primary key, emb vector(3)); "
+        "INSERT INTO items (emb) VALUES ('[1,2,3]'), ('[4,5,6]'); "
+        "SELECT id FROM items ORDER BY emb <-> '[1,2,2]' LIMIT 1;"
+    )
+    pg_out = subprocess.check_output(["psql", db_url, "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql], text=True).strip()
+    assert pg_out.splitlines()[-1] == "1", f"unexpected pgvector output: {pg_out!r}"
+
+    # Verify Redis PING / SET / GET
+    redis_port = int(redis_url.split(":")[-1].split("/")[0])
+    with socket.create_connection(("127.0.0.1", redis_port), timeout=5) as s:
+        s.sendall(b"*3\\r\\n$3\\r\\nSET\\r\\n$6\\r\\nrg_key\\r\\n$5\\r\\nhello\\r\\n*2\\r\\n$3\\r\\nGET\\r\\n$6\\r\\nrg_key\\r\\n")
+        resp = s.recv(256)
+    assert b"+OK" in resp and b"hello" in resp, f"unexpected redis resp: {resp!r}"
+
+    print("SERVICES_OK:" + json.dumps({"pg": pg_out.splitlines()[-1], "cluster_id_len": len(cluster_id)}), flush=True)
+    """
+    res = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/services",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["tests"], "argv": ["python3", "/in/repro_script.py"], "cwd": ".",
+        "script": {"language": "python", "content": textwrap.dedent(script)},
+        "services": ["postgres", "redis"],
+        "service_env_aliases": {"APP_TEST_CLUSTER_ID": "REMOTEGEAR_DISPOSABLE_PG_CLUSTER_ID"},
+        "timeout_seconds": 60,
+    }, {"README.md": "svc\n"})
+    cls = classify_command(res, "sandbox-exec")
+    assert cls["status"] == "completed", cls
+    assert cls["services"]["postgres"]["ready"] is True
+    assert cls["services"]["postgres"]["pgvector_enabled"] is True
+    assert cls["services"]["redis"]["ready"] is True
+    assert "SERVICES_OK:" in cls["stdout"]["head"]
+    assert _containers() == []
+
+
+def test_real_simultaneous_python_and_node_mounts_with_subdir_and_multistep(tmp_path):
+    """Verify simultaneous /opt/env (Python) and /opt/node_env (Node subdir) mounts in a multi-step run."""
+    runner_root = tmp_path / "runner"
+    pkg_json = json.dumps({"name": "dual-web", "version": "1.0.0", "dependencies": {"ms": "2.1.3"}})
+    pkg_lock = json.dumps({
+        "name": "dual-web", "version": "1.0.0", "lockfileVersion": 3, "requires": True,
+        "packages": {
+            "": {"name": "dual-web", "version": "1.0.0", "dependencies": {"ms": "2.1.3"}},
+            "node_modules/ms": {
+                "version": "2.1.3",
+                "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+                "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+            },
+        },
+    })
+    res = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/dual",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["apps/api/tests"],
+        "argv": ["python3", "-c", "print('fallback')"],
+        "cwd": ".",
+        "requirements": "pytest==8.3.5\n",
+        "node_deps": {
+            "manager": "npm",
+            "package_json": pkg_json,
+            "lockfile": pkg_lock,
+            "subdir": "apps/web",
+        },
+        "steps": [
+            {
+                "name": "py-check",
+                "argv": ["python3", "-c", "import pytest, helper, sys; print('PY_OK', pytest.__version__, helper.VALUE); print('PY_ERR', file=sys.stderr)"],
+                "cwd": ".",
+                "env": {"PYTHONPATH": "apps/api"},
+            },
+            {
+                "name": "node-check",
+                "argv": ["node", "-e", "const ms = require('ms'); console.log('NODE_OK', ms('2s'))"],
+                "cwd": "apps/web",
+            },
+        ],
+        "timeout_seconds": 120,
+    }, {
+        "apps/api/helper.py": "VALUE = 42\n",
+        "apps/web/package.json": pkg_json + "\n",
+    }, timeout=240)
+    cls = classify_command(res, "sandbox-exec")
+    assert cls["status"] == "completed", cls
+    assert cls["steps_total"] == 2
+    assert cls["steps_passed"] == 2
+    assert "PY_OK 8.3.5 42" in cls["steps"][0]["stdout_tail"]
+    assert "PY_ERR" in cls["steps"][0]["stderr_tail"]
+    assert "NODE_OK 2000" in cls["steps"][1]["stdout_tail"]
+    assert cls["environment"]["ecosystem"] == "python"
+    assert cls["environment"]["node_environment"]["ecosystem"] == "node"
+    assert _containers() == []
+
+
+def test_real_build_cache_persistence_isolation_reset_and_noexec(tmp_path):
+    """Verify workspace-scoped build cache persists, isolates workspaces, resets cleanly, and enforces noexec."""
+    runner_root = tmp_path / "runner"
+    key_a = "a" * 40
+    key_b = "b" * 40
+
+    # 1. Write marker + attempt executing a script inside /tmp/build-cache (must fail with EACCES due to noexec)
+    s1 = """
+    import os, subprocess
+    p = "/tmp/build-cache/mypy/marker.txt"
+    with open(p, "w") as f:
+        f.write("ws-a-cached")
+    sh = "/tmp/build-cache/tryexec.sh"
+    with open(sh, "w") as f:
+        f.write("#!/bin/sh\\necho BAD\\n")
+    os.chmod(sh, 0o755)
+    try:
+        subprocess.run([sh], check=True)
+        print("NOEXEC_BROKEN")
+    except PermissionError:
+        print("NOEXEC_ENFORCED")
+    """
+    r1 = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/cache",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["tests"], "argv": ["python3", "/in/repro_script.py"], "cwd": ".",
+        "script": {"language": "python", "content": textwrap.dedent(s1)},
+        "build_cache_key": key_a, "timeout_seconds": 30,
+    }, {"README.md": "c\n"})
+    c1 = classify_command(r1, "sandbox-exec")
+    assert c1["status"] == "completed", c1
+    assert "NOEXEC_ENFORCED" in c1["stdout"]["head"]
+
+    # 2. Second run on workspace A sees cached marker
+    check_script = "import os; print('SEEN=' + (open('/tmp/build-cache/mypy/marker.txt').read() if os.path.exists('/tmp/build-cache/mypy/marker.txt') else 'NONE'))"
+    r2 = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/cache",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["tests"], "argv": ["python3", "-c", check_script], "cwd": ".",
+        "build_cache_key": key_a, "timeout_seconds": 30,
+    }, {"README.md": "c\n"})
+    assert "SEEN=ws-a-cached" in classify_command(r2, "sandbox-exec")["stdout"]["head"]
+
+    # 3. Workspace B is completely isolated from workspace A's build cache
+    r3 = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/cache",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["tests"], "argv": ["python3", "-c", check_script], "cwd": ".",
+        "build_cache_key": key_b, "timeout_seconds": 30,
+    }, {"README.md": "c\n"})
+    assert "SEEN=NONE" in classify_command(r3, "sandbox-exec")["stdout"]["head"]
+
+    # 4. reset_build_cache=True clears workspace A's cache
+    r4 = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/cache",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["tests"], "argv": ["python3", "-c", check_script], "cwd": ".",
+        "build_cache_key": key_a, "reset_build_cache": True, "timeout_seconds": 30,
+    }, {"README.md": "c\n"})
+    assert "SEEN=NONE" in classify_command(r4, "sandbox-exec")["stdout"]["head"]
+    assert _containers() == []
+
+
+def test_real_oom_and_multistep_timeout_classification(tmp_path):
+    """Verify OOM is classified as resource_exhausted and multi-step timeout leaves zero orphans."""
+    runner_root = tmp_path / "runner"
+    # Multi-step timeout
+    r_to = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/limits",
+        "profile": "sandbox-exec", "profile_version": PROFILES["sandbox-exec"],
+        "test_dirs": ["tests"], "argv": ["python3", "-c", "pass"], "cwd": ".",
+        "steps": [
+            {"name": "fast", "argv": ["python3", "-c", "print('STEP1_OK')"], "cwd": "."},
+            {"name": "slow", "argv": ["python3", "-c", "import time; time.sleep(60)"], "cwd": "."},
+        ],
+        "timeout_seconds": 3,
+    }, {"README.md": "t\n"}, timeout=30)
+    c_to = classify_command(r_to, "sandbox-exec")
+    assert c_to["status"] == "timeout", c_to
+    assert c_to["steps"][0]["ok"] is True
+    assert c_to["steps"][1]["timed_out"] is True
+
+    # Memory exhaustion inside a 128 MiB container
+    r_oom = _run_raw(runner_root, {
+        "schema": 1, "job_id": new_run_id(), "repo": "acme/limits",
+        "profile": "repo-task", "profile_version": PROFILES["repo-task"],
+        "task_name": "oom-test", "test_dirs": ["tests"],
+        "argv": ["python3", "-c", "a = bytearray(300 * 1024 * 1024); print(len(a))"],
+        "cwd": ".", "memory_mib": 128, "timeout_seconds": 30,
+    }, {"README.md": "o\n"}, timeout=60)
+    c_oom = classify_command(r_oom, "repo-task")
+    assert c_oom["status"] == "failed", c_oom
+    assert c_oom["failure"]["kind"] == "resource_exhausted", c_oom
+    assert _containers() == []

@@ -874,6 +874,21 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+def _rmtree_cache_dir(cfg: RunnerConfig, target: Path) -> None:
+    """Remove a build-cache directory, including files owned by rootless container subuids."""
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return
+    shutil.rmtree(target, ignore_errors=True)
+    if target.exists():
+        with contextlib.suppress(Exception):
+            _engine(cfg, "unshare", "rm", "-rf", str(target), timeout=30)
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def _prepare_build_cache_dir(cfg: RunnerConfig, job: dict) -> Path | None:
     key = job.get("build_cache_key")
     if not key:
@@ -887,7 +902,7 @@ def _prepare_build_cache_dir(cfg: RunnerConfig, job: dict) -> Path | None:
     if target.is_symlink():
         target.unlink(missing_ok=True)
     if job.get("reset_build_cache") and target.exists():
-        shutil.rmtree(target, ignore_errors=True)
+        _rmtree_cache_dir(cfg, target)
     target.mkdir(parents=True, exist_ok=True, mode=0o777)
     with contextlib.suppress(OSError):
         os.chmod(target, 0o777)
@@ -895,12 +910,12 @@ def _prepare_build_cache_dir(cfg: RunnerConfig, job: dict) -> Path | None:
     return target
 
 
-def _prune_oversized_build_cache(target: Path | None) -> None:
+def _prune_oversized_build_cache(cfg: RunnerConfig, target: Path | None) -> None:
     if target is None or not target.is_dir():
         return
     with contextlib.suppress(OSError):
         if _dir_size_bytes(target) > _BUILD_CACHE_MAX_ENTRY_BYTES:
-            shutil.rmtree(target, ignore_errors=True)
+            _rmtree_cache_dir(cfg, target)
 
 
 def _sweep_build_caches(cfg: RunnerConfig, *, keep: frozenset[str] = frozenset()) -> int:
@@ -922,7 +937,7 @@ def _sweep_build_caches(cfg: RunnerConfig, *, keep: frozenset[str] = frozenset()
         with contextlib.suppress(OSError):
             mtime = entry.stat().st_mtime
             if entry.name not in keep and now - mtime > ttl:
-                shutil.rmtree(entry, ignore_errors=True)
+                _rmtree_cache_dir(cfg, entry)
                 removed += 1
                 continue
             survivors.append((mtime, _dir_size_bytes(entry), entry))
@@ -933,7 +948,7 @@ def _sweep_build_caches(cfg: RunnerConfig, *, keep: frozenset[str] = frozenset()
                 break
             if entry.name in keep:
                 continue
-            shutil.rmtree(entry, ignore_errors=True)
+            _rmtree_cache_dir(cfg, entry)
             total -= sz
             removed += 1
     return removed
@@ -1013,7 +1028,7 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
     try:
         outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
     finally:
-        _prune_oversized_build_cache(build_cache_dir)
+        _prune_oversized_build_cache(cfg, build_cache_dir)
     result["sandbox"] = {
         "engine_exit_code": outcome.returncode, "timed_out": outcome.timed_out, "output_overflow": outcome.overflowed,
         "container_seconds": seconds, "engine_stderr_tail": outcome.stderr_tail.decode("utf-8", "replace")[-1024:],

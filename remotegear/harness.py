@@ -975,14 +975,18 @@ class _DisposableServices:
             self._capture_pg_log()
             raise RuntimeError(f"PostgreSQL failed to start: {self.logs.get('postgres', '')[-400:]}")
         psql = os.path.join(pg_bin, "psql")
-        setup_sql = (
-            f"ALTER USER {pg_user} WITH PASSWORD '{pg_pass}'; "
-            f"CREATE DATABASE {pg_db} OWNER {pg_user};"
-        )
-        subprocess.run(
-            [psql, "-h", "127.0.0.1", "-p", str(pg_port), "-U", pg_user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", setup_sql],
-            env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, check=True,
-        )
+        for sql in (
+            f"ALTER USER {pg_user} WITH PASSWORD '{pg_pass}';",
+            f"CREATE DATABASE {pg_db} OWNER {pg_user};",
+        ):
+            sql_res = subprocess.run(
+                [psql, "-h", "127.0.0.1", "-p", str(pg_port), "-U", pg_user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+            )
+            if sql_res.returncode != 0:
+                self._capture_pg_log()
+                out = sql_res.stdout.decode("utf-8", "replace")[-400:]
+                raise RuntimeError(f"PostgreSQL setup SQL failed (exit {sql_res.returncode}): {out}")
         cid_res = subprocess.run(
             [psql, "-h", "127.0.0.1", "-p", str(pg_port), "-U", pg_user, "-d", "postgres", "-tA", "-c",
              "SELECT system_identifier::text FROM pg_control_system();"],

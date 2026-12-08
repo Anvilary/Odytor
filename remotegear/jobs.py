@@ -350,6 +350,9 @@ def _sanitize_environment(raw: Any) -> dict[str, Any]:
         out["manager"] = _str(raw["manager"], 20)
     if type(raw.get("lifecycle_scripts_allowed")) is bool:
         out["lifecycle_scripts_allowed"] = raw["lifecycle_scripts_allowed"]
+    if isinstance(raw.get("node_environment"), dict):
+        nested = {k: v for k, v in raw["node_environment"].items() if k != "node_environment"}
+        out["node_environment"] = _sanitize_environment(nested)
     return out
 
 
