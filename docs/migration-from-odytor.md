@@ -57,7 +57,7 @@ repository, update that exact entry to the canonical slug.
 
 1. Install RemoteGear into your virtual environment from the canonical checkout:
    ```bash
-   git switch feat/remotegear-v0.1.0
+   git switch main
    .venv/bin/pip install --upgrade .
    .venv/bin/remotegear --version
    ```

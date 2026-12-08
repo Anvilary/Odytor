@@ -19,7 +19,7 @@ Local stdio mode is the simplest way to run RemoteGear alongside desktop coding 
 
 1. **Clone and install:**
    ```bash
-   git clone --branch feat/remotegear-v0.1.0 https://github.com/Anvilary/RemoteGear.git
+   git clone https://github.com/Anvilary/RemoteGear.git
    cd RemoteGear
    python3 -m venv .venv
    .venv/bin/pip install -e '.[dev]'

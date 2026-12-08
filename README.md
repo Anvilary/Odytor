@@ -69,7 +69,7 @@ flowchart LR
 ### 1. Install and Verify Locally
 
 ```bash
-git clone --branch feat/remotegear-v0.1.0 https://github.com/Anvilary/RemoteGear.git
+git clone https://github.com/Anvilary/RemoteGear.git
 cd RemoteGear
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
