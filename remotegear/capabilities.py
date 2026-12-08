@@ -198,7 +198,9 @@ def describe(
     facts = runner_state.get("facts") or {}
     # Derive accurate profile availability from raw observed image tools when available so an older runner
     # image probe that only checked python/node never misreports ruff/mypy/eslint/tsc as installed.
-    raw_tools = (facts.get("image") or {}).get("tools") if isinstance(facts.get("image"), dict) else None
+    raw_image = facts.get("image") if isinstance(facts.get("image"), dict) else {}
+    raw_tools = raw_image.get("tools") if isinstance(raw_image.get("tools"), dict) else None
+    raw_pythons = list(raw_image.get("pythons") or ()) if isinstance(raw_image.get("pythons"), list) else None
     if isinstance(raw_tools, dict):
         runner_profiles = profile_availability(raw_tools)
     else:
@@ -235,11 +237,34 @@ def describe(
     profiles = []
     browser_settings = policy.extra.get(BROWSER_PROFILE, {}) if policy else {}
     app_configured = bool(browser_settings.get("serve"))
+    has_python_deps = bool(
+        policy and (
+            policy.requirements
+            or "python-deps" in policy.extra
+            or (isinstance(policy.extra.get("python-build"), dict) and policy.extra["python-build"].get("build_requirements"))
+        )
+    )
     for name, spec in sorted(REGISTRY.items()):
         seen = runner_profiles.get(name) if isinstance(runner_profiles.get(name), dict) else {}
         installed_on_runner = seen.get("installed") if "installed" in seen else None
         missing_tools = seen.get("missing_tools", []) if "installed" in seen else None
         unobserved_tools = seen.get("unobserved_tools") if "unobserved_tools" in seen else None
+        if policy is not None and isinstance(raw_tools, dict):
+            prof_cfg = policy.extra.get(name) if isinstance(policy.extra.get(name), dict) else {}
+            override_tools: tuple[str, ...] | None = None
+            if name == "python-typecheck":
+                if prof_cfg.get("needs_env") and has_python_deps:
+                    override_tools = ("python",)
+                elif prof_cfg.get("tool") in {"ty", "pyright", "mypy"}:
+                    override_tools = ("python", str(prof_cfg["tool"]))
+            elif name == "python-lint" and prof_cfg.get("needs_env") and has_python_deps:
+                override_tools = ("python",)
+            elif name == "python-build" and prof_cfg.get("needs_env") and has_python_deps:
+                override_tools = ("python",)
+            if override_tools is not None:
+                unobserved_tools = [t for t in override_tools if t not in raw_tools] or None
+                missing_tools = [t for t in override_tools if t in raw_tools and not raw_tools[t]]
+                installed_on_runner = False if missing_tools else (None if unobserved_tools else True)
         enabled_for_repo = None if policy is None else (name in policy.profiles)
         prof_qualified = (
             None if repo is None else (
@@ -401,7 +426,62 @@ def describe(
             row["remediation"] = remediation
         return row
 
+    def _repo_execution_evidence() -> dict[str, Any]:
+        ev: dict[str, Any] = {
+            "dep_env_prepared": None,
+            "workflow_verified": None,
+            "last_setup_error": None,
+            "verified_profiles": [],
+        }
+        if service is None or repo is None or not hasattr(service, "store"):
+            return ev
+        try:
+            records = service.store.records()
+        except Exception:
+            return ev
+        matching = [
+            r for r in records
+            if isinstance(r, dict)
+            and r.get("repo", "").casefold() == repo.casefold()
+            and (principal is None or r.get("owner") == principal)
+        ]
+        matching.sort(key=lambda r: ((r.get("timestamps") or {}).get("created_at") or 0.0, r.get("run_id") or ""), reverse=True)
+        verified_profs: list[str] = []
+        failed_profs: list[str] = []
+        dep_prepared: bool | None = None
+        last_setup: dict[str, Any] | None = None
+        for rec in matching:
+            st = rec.get("status")
+            prof = rec.get("profile")
+            res = rec.get("result") or {}
+            cache_st = ((res.get("environment") or {}).get("cache") or {}).get("status")
+            fail = res.get("failure") or {}
+            fail_kind = fail.get("kind")
+            if st == "passed" and isinstance(prof, str) and prof not in verified_profs:
+                verified_profs.append(prof)
+            elif st in {"setup_error", "failed"} and isinstance(prof, str) and prof not in failed_profs:
+                failed_profs.append(prof)
+            if dep_prepared is None:
+                if cache_st in {"hit", "built"} or st in {"passed", "failed", "completed"}:
+                    if rec.get("requirements_sha256"):
+                        dep_prepared = True
+                elif st == "setup_error" and fail_kind in {"dependency_installation", "dependency_resolution", "runtime_incompatible", "resource_exhausted"}:
+                    dep_prepared = False
+                    last_setup = {
+                        "run_id": rec.get("run_id"),
+                        "profile": prof,
+                        "kind": fail_kind,
+                        "message": fail.get("message"),
+                    }
+        ev["dep_env_prepared"] = dep_prepared
+        ev["workflow_verified"] = bool(verified_profs) if matching else None
+        ev["verified_profiles"] = sorted(verified_profs)
+        ev["failed_profiles"] = sorted(failed_profs)
+        ev["last_setup_error"] = last_setup
+        return ev
+
     engineering_readiness = None
+    repo_evidence = _repo_execution_evidence() if repo is not None else None
     if repo is not None:
         prof_by_name = {p["name"]: p for p in profiles}
         enabled_set = set(policy.profiles) if policy else set()
@@ -494,9 +574,47 @@ def describe(
         else:
             inc_pub_r = _readiness_row("ready")
 
+        if repo_allowed is False:
+            dep_r = _readiness_row("not_authorized", f"Repository '{repo}' is not allowed.")
+        elif runs is None:
+            dep_r = _readiness_row("misconfigured", "Isolated runner is not configured.")
+        elif policy is None:
+            dep_r = _readiness_row("policy_disabled", f"No execution policy entry for '{repo}'.")
+        elif not has_python_deps and "node-deps" not in policy.extra:
+            dep_r = _readiness_row("ready", "No Python or Node dependency preparation required by policy.")
+        elif repo_evidence and repo_evidence["last_setup_error"] is not None:
+            err = repo_evidence["last_setup_error"]
+            dep_r = _readiness_row(
+                "setup_error",
+                f"Configured dependency preparation failed on {err.get('run_id')} ({err.get('kind')}): {err.get('message')}",
+                "Inspect prep.log / test_result or adjust [python-deps] / runtime requirements in policy.toml.",
+            )
+            dep_r["last_setup_error"] = err
+        elif repo_evidence and repo_evidence["dep_env_prepared"] is True:
+            dep_r = _readiness_row("ready")
+            dep_r["env_prepared"] = True
+        elif operational is False:
+            dep_r = _readiness_row("misconfigured", "Runner failed live probe.")
+        elif runner_facts is None:
+            dep_r = _readiness_row("unprobed", "Dependency manifest configured; pass probe_runner=true or execute a run to verify preparation.")
+        else:
+            dep_r = _readiness_row("configured", "Dependency manifest configured and runner is operational, but environment has not yet been prepared cleanly in observed runs.")
+            dep_r["env_prepared"] = False
+
+        if unit_r.get("status") == "ready" and repo_evidence is not None:
+            unit_r["dep_env_prepared"] = repo_evidence["dep_env_prepared"]
+            unit_r["workflow_verified"] = repo_evidence["workflow_verified"]
+            if repo_evidence["last_setup_error"] is not None:
+                unit_r["last_setup_error"] = repo_evidence["last_setup_error"]
+        if build_r.get("status") == "ready" and repo_evidence is not None:
+            build_verified = "python-build" in repo_evidence["verified_profiles"]
+            build_failed = "python-build" in repo_evidence.get("failed_profiles", ())
+            build_r["workflow_verified"] = True if build_verified else (False if build_failed else None)
+
         engineering_readiness = {
             "code_inspection": insp,
             "editing": edit_r,
+            "dependency_preparation": dep_r,
             "unit_testing": unit_r,
             "integration_testing": integ_r,
             "building": build_r,
@@ -504,6 +622,13 @@ def describe(
             "browser_testing": browser_r,
             "incremental_publication": inc_pub_r,
         }
+        if repo_evidence is not None:
+            engineering_readiness["verification_summary"] = {
+                "configured_and_operational": unit_r.get("status") == "ready",
+                "dep_env_prepared": repo_evidence["dep_env_prepared"],
+                "workflow_verified": repo_evidence["workflow_verified"],
+                "verified_profiles": repo_evidence["verified_profiles"],
+            }
 
     include_full_limits = detailed or (repo is not None)
     report: dict[str, Any] = {
@@ -516,6 +641,7 @@ def describe(
         "operations_unavailable": unavailable,
         "capabilities": [execution, workspace, browser, publication],
         "execution_profiles": profiles,
+        **({"available_pythons": raw_pythons} if raw_pythons is not None else {}),
         **({"services": service_tools} if include_full_limits else {}),
         "runner_protocol": RUNNER_PROTOCOL,
         "limits": {
@@ -550,7 +676,21 @@ def describe(
                 "allow_services": list((policy.extra.get(SANDBOX_EXEC_PROFILE) or {}).get("allow_services", ())),
             },
             "node_deps_configured": "node-deps" in policy.extra,
-            "python_requirements_configured": bool(policy.requirements),
+            "python_requirements_configured": has_python_deps,
+            **(
+                {
+                    "python_deps": {
+                        k: v for k, v in (policy.extra.get("python-deps") or {}).items()
+                        if k in {
+                            "source", "kind", "manager", "only_binary", "allow_source_distributions",
+                            "allowed_sdist_packages", "groups", "extras", "python_version", "requires_python",
+                        }
+                    }
+                }
+                if "python-deps" in policy.extra
+                else {}
+            ),
+            "build_requirements_configured": bool((policy.extra.get("python-build") or {}).get("build_requirements")),
             "application_launchers": sorted(browser_settings.get("profiles", {})) if app_configured else [],
             **({"source_exclude_prefixes": list(policy.source_exclude_prefixes)} if policy.source_exclude_prefixes else {}),
         }

@@ -461,6 +461,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                       steps: list[dict[str, Any]] | None = None,
                       use_build_cache: bool = True,
                       reset_build_cache: bool = False,
+                      reset_dep_cache: bool = False,
                       timeout_seconds: Annotated[int | None, Field(ge=1, le=3600)] = None,
                       wait_seconds: Annotated[float, Field(ge=0.0, le=60.0)] = 0.0,
                       wait_mode: Literal["completion", "progress"] = "completion",
@@ -472,6 +473,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             policies=current_policies(), owner=owner, cfg=runs, profile=profile, selectors=selectors, test_title=test_title,
             task=task, extra_args=extra_args, command=command, cwd=cwd, script=script, script_language=script_language,
             env=env, services=services, steps=steps, use_build_cache=use_build_cache, reset_build_cache=reset_build_cache,
+            reset_dep_cache=reset_dep_cache,
             timeout_seconds=timeout_seconds, wait_seconds=wait_seconds, wait_mode=wait_mode,
             idempotency_key=idempotency_key), limit=262144)
 
@@ -626,6 +628,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
           description="Drive Chromium against the application in a workspace, inside the isolated sandbox with no network. The exact current workspace tree is served (expected_version must match); steps are typed and bounded: goto (a path like /index.html), click, fill, type, press, select, check, uncheck, hover, wait_for, wait_ms, screenshot (name), snapshot (accessibility tree and text), assert_visible, assert_hidden, assert_text, assert_count, assert_requests (count requests to an exact path), reset_network_counts. There is no arbitrary JavaScript and no external navigation. mocks fake API responses ({path, json|body, status}). The first call opens a session (session_id in the result); pass session_id to continue: earlier accepted steps are replayed in a fresh sandbox and only steps that succeed join the history. Returns step results, console and page errors, network summary (requests per path), snapshots and screenshots as native image content. Status 'passed' needs every step ok and at least one assertion; 'completed' means exploration without assertions and is not a validation result. Requires a configured runner whose image has Chromium and a maintainer policy enabling browser-playwright for the repository.")
     def browser_run(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], steps: list[dict[str, Any]],
                     session_id: Annotated[str | None, Field(pattern=r"^bs-[0-9a-f]{32}$")] = None,
+                    app_profile: str | None = None,
                     mocks: list[dict[str, Any]] | None = None, viewport: dict[str, int] | None = None, locale: str | None = None,
                     timezone: str | None = None, color_scheme: Literal["light", "dark"] | None = None, trace: bool | None = None,
                     video: bool | None = None,
@@ -643,7 +646,8 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             if not cfg.is_repo_allowed(record["repo"]):
                 raise SecurityError("This workspace's repository is no longer permitted by RemoteGear configuration.")
             submitted = submit_browser_run(record["repo"], workspace_id, expected_version, steps, workspaces=workspaces, sessions=sessions,
-                                           service=service, policies=current_policies(), owner=owner, cfg=runs, session_id=session_id, mocks=mocks,
+                                           service=service, policies=current_policies(), owner=owner, cfg=runs, session_id=session_id,
+                                           app_profile=app_profile, mocks=mocks,
                                            viewport=viewport, locale=locale, timezone=timezone, color_scheme=color_scheme, trace=trace,
                                            video=video)
             final = wait_for_run(service, submitted["run_id"], wait_seconds)
@@ -657,7 +661,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 delivered = artifact_store.content(meta["artifact_id"], owner) if artifact_store else {}
                 if "image" in delivered:
                     images.append(delivered["image"])
-            return as_result({**view, "session": session}, images, limit=16000)
+            return as_result({**view, "session": session}, images, limit=65536)
         except GitPlusError as err:
             return as_result(err.to_dict())
 

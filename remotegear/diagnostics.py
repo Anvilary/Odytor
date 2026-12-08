@@ -61,7 +61,7 @@ _SENSITIVE_QUERY_KEYS = frozenset({
 _SECRET_RE = re.compile(
     r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|credential|api[_-]?key))"
     r"((?:[\w-]+)[\"']?\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s&;,]+)"
+    r"(\"[^\"]*\"|'[^']*'|(?:\[\]|{}|[^\s&;,\}\]]+))"
 )
 _SOURCE_SECRET_ASSIGN_RE = re.compile(
     r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|passwd|credential|api[_-]?key))"
@@ -206,7 +206,13 @@ def redact_text(value: str) -> str:
     text = _TOKEN_RE.sub("[REDACTED]", text)
     text = _URL_USER_RE.sub(r"\1[REDACTED]@", text)
     text = _URL_WITH_QUERY_RE.sub(lambda m: _redact_url_query(m.group(0), source_mode=False)[0], text)
-    text = _SECRET_RE.sub(r"\1[REDACTED]", text)
+    def _sub_secret_text(match: re.Match[str]) -> str:
+        val = match.group(2).strip()
+        if val in {"[]", "{}", "true", "false", "null", "None", "True", "False", '""', "''"}:
+            return match.group(0)
+        return f"{match.group(1)}[REDACTED]"
+
+    text = _SECRET_RE.sub(_sub_secret_text, text)
     return text
 
 

@@ -187,6 +187,21 @@ def validate_mock(mock: Any, index: int) -> dict[str, Any]:
     return out
 
 
+try:
+    from remotegear.envvars import ALL_PREFIXES as _INTERNAL_ENV_PREFIXES
+except ImportError:  # standalone inside sandbox container
+    _INTERNAL_ENV_PREFIXES = ("REMOTEGEAR_",)
+
+_SERVE_FORBIDDEN_ENV = frozenset({
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DEBUG",
+    "PATH", "HOME", "TMPDIR", "SHELL", "IFS", "BASH_ENV", "ENV", "CDPATH",
+    "PYTHONSTARTUP", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE",
+    "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_PATH",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "GITHUB_TOKEN", "GH_TOKEN",
+})
+
+
 def validate_serve(serve: Any, *, allowed_kinds: tuple[str, ...] = _SERVE_KINDS) -> dict[str, Any]:
     """The operator's serve policy (static directory or an approved command); never taken from a caller."""
     if not isinstance(serve, dict) or serve.get("kind") not in allowed_kinds:
@@ -208,6 +223,31 @@ def validate_serve(serve: Any, *, allowed_kinds: tuple[str, ...] = _SERVE_KINDS)
                 or not all(isinstance(a, str) and a and len(a) <= 300 and "\0" not in a for a in argv)):
             _fail("serve.argv", "must be a non-empty list of strings.")
         out["argv"] = argv
+        if "cwd" in serve and serve["cwd"] not in (None, "", "."):
+            cwd = serve["cwd"]
+            if (not isinstance(cwd, str) or len(cwd) > 200 or cwd.startswith("/") or "\\" in cwd
+                    or any(part in {"", "..", ".git"} or part.startswith(".git") for part in cwd.split("/"))):
+                _fail("serve.cwd", "must be a plain relative directory.")
+            out["cwd"] = cwd
+        if "env" in serve and serve["env"] is not None:
+            raw_env = serve["env"]
+            if not isinstance(raw_env, dict) or len(raw_env) > 32:
+                _fail("serve.env", "must be a mapping of at most 32 environment variables.")
+            cleaned_env: dict[str, str] = {}
+            for k, v in raw_env.items():
+                if not isinstance(k, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", k):
+                    _fail("serve.env", f"invalid variable name {k!r}.")
+                if k in _SERVE_FORBIDDEN_ENV or k.startswith(("DYLD_", *_INTERNAL_ENV_PREFIXES)):
+                    _fail("serve.env", f"environment variable '{k}' is forbidden.")
+                if not isinstance(v, str) or "\0" in v or "\n" in v or "\r" in v or len(v.encode("utf-8")) > 1024:
+                    _fail("serve.env", f"invalid value for '{k}'.")
+                cleaned_env[k] = v
+            out["env"] = cleaned_env
+        if "services" in serve and serve["services"] is not None:
+            svcs = serve["services"]
+            if not isinstance(svcs, list) or any(s not in {"postgres", "redis"} for s in svcs):
+                _fail("serve.services", "may only request 'postgres' or 'redis'.")
+            out["services"] = list(dict.fromkeys(svcs))
     return out
 
 
