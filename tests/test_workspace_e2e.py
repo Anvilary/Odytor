@@ -20,16 +20,16 @@ import uvicorn
 from fastmcp import Client
 from unittest.mock import Mock
 
-from odytor.config import ArtifactSettings, RunSettings, Settings, WorkspaceSettings
-from odytor.profile import requirements_digest
-from odytor.server import create_server
+from remotegear.config import ArtifactSettings, RunSettings, Settings, WorkspaceSettings
+from remotegear.profile import requirements_digest
+from remotegear.server import create_server
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
-IMAGE = os.environ.get('ODYTOR_TEST_RUNNER_IMAGE')
+IMAGE = os.environ.get('REMOTEGEAR_TEST_RUNNER_IMAGE') or os.environ.get('ODYTOR_TEST_RUNNER_IMAGE')
 pytestmark = pytest.mark.skipif(not (shutil.which('podman') and IMAGE),
-                                reason='needs podman and ODYTOR_TEST_RUNNER_IMAGE (a pinned local image)')
-PYTEST_PIN = os.environ.get('ODYTOR_TEST_PYTEST_PIN', 'pytest==8.3.5')
-STAGE_RUNNER_COMMAND = os.environ.get('ODYTOR_TEST_STAGE_RUNNER_COMMAND')
+                                reason='needs podman and REMOTEGEAR_TEST_RUNNER_IMAGE (a pinned local image)')
+PYTEST_PIN = os.environ.get('REMOTEGEAR_TEST_PYTEST_PIN') or os.environ.get('ODYTOR_TEST_PYTEST_PIN', 'pytest==8.3.5')
+STAGE_RUNNER_COMMAND = os.environ.get('REMOTEGEAR_TEST_STAGE_RUNNER_COMMAND') or os.environ.get('ODYTOR_TEST_STAGE_RUNNER_COMMAND')
 TERMINAL = {'passed', 'failed', 'no_tests_collected', 'no_tests_executed', 'setup_error', 'timeout', 'canceled'}
 SLOW_OVERLAY = ('diff --git a/tests/test_calc.py b/tests/test_calc.py\n'
                 '--- a/tests/test_calc.py\n+++ b/tests/test_calc.py\n'
@@ -82,13 +82,13 @@ def stack(tmp_path, monkeypatch, local_fetch, runner_root, request):
     def fake_client(cfg, remote=False, *, repo=None):
         yield client
 
-    monkeypatch.setattr('odytor.server.github_client', fake_client)
-    monkeypatch.setattr('odytor.server.GitHubClient', lambda **kwargs: client)
+    monkeypatch.setattr('remotegear.server.github_client', fake_client)
+    monkeypatch.setattr('remotegear.server.GitHubClient', lambda **kwargs: client)
     cfg = Settings(
         github_token='t', github_api_url='https://api.github.com', auth_token=None, default_max_diff_lines=500, default_max_diff_bytes=1048576,
         allowed_repositories=('owner/repo',),
         testing=RunSettings(runner_command=tuple(json.loads(STAGE_RUNNER_COMMAND)) if STAGE_RUNNER_COMMAND else
-                            (sys.executable, '-m', 'odytor.sandbox'), policies_path=str(policy_dir / 'policy.toml'),
+                            (sys.executable, '-m', 'remotegear.sandbox'), policies_path=str(policy_dir / 'policy.toml'),
                             data_dir=str(tmp_path / 'runs'), default_timeout=getattr(request, 'param', 120), max_timeout=300),
         artifacts=ArtifactSettings(data_dir=str(tmp_path / 'artifacts')),
         workspaces=WorkspaceSettings(data_dir=str(tmp_path / 'ws'), min_free_bytes=64 * 1024 * 1024))
@@ -119,7 +119,7 @@ def wait_terminal(server, run_id, timeout=240):
 
 def gp_containers():
     out = subprocess.run(['podman', 'ps', '-a', '--format', '{{.Names}}'], capture_output=True, text=True).stdout.split()
-    return [n for n in out if n.startswith('gp-')]
+    return [n for n in out if n.startswith(('rg-', 'gp-'))]
 
 
 @pytest.fixture
@@ -144,7 +144,8 @@ def mcp_url(stack):
 
 
 @pytest.mark.parametrize('profile', ['python-pytest', pytest.param('playwright-spec', marks=pytest.mark.skipif(
-    not os.environ.get('ODYTOR_TEST_PLAYWRIGHT_SPEC'), reason='needs the runner image with npm @playwright/test'))])
+    not (os.environ.get('REMOTEGEAR_TEST_PLAYWRIGHT_SPEC') or os.environ.get('ODYTOR_TEST_PLAYWRIGHT_SPEC')),
+    reason='needs the runner image with npm @playwright/test'))])
 def test_http_observes_first_completion_during_later_test(stack, mcp_url, profile):
     _, head = stack
 
@@ -281,9 +282,9 @@ def test_campaign_reconciles_after_active_control_plane_is_killed(stack, runner_
             def workspaces():
                 return list((runner_root / 'jobs').glob('job-*'))
         deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and not any(name.startswith('gp-run-') for name in containers()):
+        while time.monotonic() < deadline and not any(name.startswith(('rg-run-', 'gp-run-')) for name in containers()):
             time.sleep(0.25)
-        assert any(name.startswith('gp-run-') for name in containers()), 'sandbox never started'
+        assert any(name.startswith(('rg-run-', 'gp-run-')) for name in containers()), 'sandbox never started'
         campaign_file = server.workspace_service.root / 'campaigns' / f'{cid}.json'
         original = json.loads(campaign_file.read_text())
         rid = original['current_run_id']
@@ -366,9 +367,9 @@ def test_repeated_outcomes_release_runtime_resources_and_retain_evidence(stack, 
             rid = submitted['run_id']
             started = time.monotonic()
             if expected == 'canceled':
-                while time.monotonic() - started < 60 and not any(name.startswith('gp-run-') for name in containers()):
+                while time.monotonic() - started < 60 and not any(name.startswith(('rg-run-', 'gp-run-')) for name in containers()):
                     time.sleep(0.2)
-                assert any(name.startswith('gp-run-') for name in containers())
+                assert any(name.startswith(('rg-run-', 'gp-run-')) for name in containers())
                 assert data(server, 'test_cancel', run_id=rid)['outcome'] == 'canceling'
                 started = time.monotonic()
             terminal = wait_terminal(server, rid, timeout=90)
@@ -457,7 +458,7 @@ def test_cancel_tears_down_the_running_container_and_leaves_nothing_behind(stack
     deadline = time.time() + 180
     while time.time() < deadline and not gp_containers():  # wait until the sandbox container really exists
         time.sleep(0.5)
-    assert any(n.startswith('gp-run-') for n in gp_containers()), 'the test container never started'
+    assert any(n.startswith(('rg-run-', 'gp-run-')) for n in gp_containers()), 'the test container never started'
     cancel = data(server, 'test_cancel', run_id=run_id)
     assert cancel['outcome'] in {'canceling', 'canceled'}
     final = wait_terminal(server, run_id, timeout=60)
@@ -475,6 +476,6 @@ def test_other_callers_cannot_cancel_or_read_a_run(stack, monkeypatch):
     server, head = stack
     w = data(server, 'workspace_create', repo='owner/repo', number=1, expected_head=head)['workspace_id']
     run_id = data(server, 'workspace_run', workspace_id=w, expected_version=0)['run_id']
-    monkeypatch.setattr('odytor.server.caller_principal', lambda cfg, remote: 'mallory')
+    monkeypatch.setattr('remotegear.server.caller_principal', lambda cfg, remote: 'mallory')
     monkeypatch.setattr(server.test_service, 'cancel', lambda rid: (_ for _ in ()).throw(AssertionError('must not reach the service')))
     assert data(server, 'test_cancel', run_id=run_id)['error'] == 'Unknown run_id.'

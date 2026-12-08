@@ -1,8 +1,8 @@
 """Browser scenario schema, the sandbox origin policy, and evidence helpers (no browser needed)."""
 import pytest
 
-from odytor import browser_driver as driver
-from odytor.browser_spec import MAX_STEPS, SpecError, validate_mock, validate_scenario, validate_serve, validate_step
+from remotegear import browser_driver as driver
+from remotegear.browser_spec import MAX_STEPS, SpecError, validate_mock, validate_scenario, validate_serve, validate_step
 
 
 def scenario(**over):

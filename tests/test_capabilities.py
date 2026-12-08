@@ -8,11 +8,11 @@ import textwrap
 
 import pytest
 
-from odytor.capabilities import RUNNER_TOOLS, WORKSPACE_TOOLS, describe
-from odytor.config import RunSettings, Settings
-from odytor.jobs import JobService
-from odytor.profile import RepoPolicy, requirements_digest
-from odytor.server import create_server
+from remotegear.capabilities import RUNNER_TOOLS, WORKSPACE_TOOLS, describe
+from remotegear.config import RunSettings, Settings
+from remotegear.jobs import JobService
+from remotegear.profile import RepoPolicy, requirements_digest
+from remotegear.server import create_server
 
 SECRET = 'ghp_super_secret_token_value'
 
@@ -48,13 +48,13 @@ def test_catalogue_matches_registered_tools(tmp_path):
     cfg = settings(tmp_path, runner=['true'])
     server = create_server(cfg)
     registered = {t.name for t in asyncio.run(server.list_tools())}
-    report = server and asyncio.run(server.call_tool('odytor_capabilities', {})).structured_content
+    report = server and asyncio.run(server.call_tool('remotegear_capabilities', {})).structured_content
     assert set(report['operations']) == registered  # derived from registration, so it cannot drift
     assert set(RUNNER_TOOLS) | set(WORKSPACE_TOOLS) <= registered
 
 
 def test_unconfigured_runner_is_reported_as_unavailable_never_operational():
-    report = asyncio.run(create_server(settings()).call_tool('odytor_capabilities', {'repo': 'owner/repo'})).structured_content
+    report = asyncio.run(create_server(settings()).call_tool('remotegear_capabilities', {'repo': 'owner/repo'})).structured_content
     run = report['capabilities'][0]
     assert run['configured'] is False and run['operational'] is None and run['available'] is False and 'not configured' in run['reason']
     assert {'test_run', 'test_result', 'workspace_run', 'test_cancel'} <= {u['name'] for u in report['operations_unavailable']}
@@ -63,25 +63,25 @@ def test_unconfigured_runner_is_reported_as_unavailable_never_operational():
 
 def test_report_never_contains_credentials_commands_or_paths(tmp_path):
     cfg = settings(tmp_path, runner=['ssh', '-i', '/home/secret/key', 'runner@internal-host'])
-    text = json.dumps(asyncio.run(create_server(cfg).call_tool('odytor_capabilities', {'repo': 'owner/repo'})).structured_content)
+    text = json.dumps(asyncio.run(create_server(cfg).call_tool('remotegear_capabilities', {'repo': 'owner/repo'})).structured_content)
     for forbidden in (SECRET, '/home/secret', 'internal-host', str(tmp_path), 'ssh'):
         assert forbidden not in text
 
 
 def test_configured_but_unprobed_runner_has_unknown_operational_state(tmp_path):
-    report = asyncio.run(create_server(settings(tmp_path, runner=['true'])).call_tool('odytor_capabilities', {})).structured_content
+    report = asyncio.run(create_server(settings(tmp_path, runner=['true'])).call_tool('remotegear_capabilities', {})).structured_content
     run = report['capabilities'][0]
     assert run['configured'] is True and run['operational'] is None and run['runner']['state'] == 'not_probed'
 
 
 def test_forbidden_repository_is_reported_as_not_authorized(tmp_path):
-    report = asyncio.run(create_server(settings(tmp_path, runner=['true'])).call_tool('odytor_capabilities', {'repo': 'other/repo'})).structured_content
+    report = asyncio.run(create_server(settings(tmp_path, runner=['true'])).call_tool('remotegear_capabilities', {'repo': 'other/repo'})).structured_content
     run = report['capabilities'][0]
     assert run['authorized'] is False and run['available'] is False and 'not permitted' in run['reason']
 
 
 def test_invalid_repo_is_a_validation_error(tmp_path):
-    result = asyncio.run(create_server(settings(tmp_path, runner=['true'])).call_tool('odytor_capabilities', {'repo': '../x'})).structured_content
+    result = asyncio.run(create_server(settings(tmp_path, runner=['true'])).call_tool('remotegear_capabilities', {'repo': '../x'})).structured_content
     assert 'error' in result
 
 
@@ -119,7 +119,7 @@ def test_probe_requires_an_authorized_policy_for_available(tmp_path):
 
 
 def test_policy_reload_is_atomic_and_revokes_publication_exceptions(tmp_path, monkeypatch):
-    from odytor.quick_fix import _validate_path
+    from remotegear.quick_fix import _validate_path
 
     cfg = settings(tmp_path, runner=['true'])
     server = create_server(cfg)
@@ -136,22 +136,22 @@ def test_policy_reload_is_atomic_and_revokes_publication_exceptions(tmp_path, mo
         _validate_path('src/auth_client.py', repo=repo, path_exemptions=path_exemptions)
         return {'accepted': True}
 
-    monkeypatch.setattr('odytor.server.apply_quick_fix', observe)
+    monkeypatch.setattr('remotegear.server.apply_quick_fix', observe)
 
     def call(tool, payload):
         return asyncio.run(server.call_tool(tool, payload)).structured_content
 
     assert call('quick_fix', args)['accepted'] is True
-    assert call('odytor_capabilities', {'repo': 'owner/repo'})['caller']['test_policy_present'] is True
+    assert call('remotegear_capabilities', {'repo': 'owner/repo'})['caller']['test_policy_present'] is True
     policy.write_text(base + publish + '[repos."other/invalid"]\nrequirements = "missing.txt"\n')
     refused = call('quick_fix', args)
     assert refused['diagnostic']['classification'] == 'invalid_policy'
     assert 'other/invalid' in refused['error'] and 'approved requirements' in refused['error']
-    report = call('odytor_capabilities', {'repo': 'owner/repo'})
+    report = call('remotegear_capabilities', {'repo': 'owner/repo'})
     assert report['policy_reload']['state'] == 'invalid' and report['caller']['test_policy_present'] is False
     policy.write_text(base)
     os.utime(policy, ns=(original_mtime, original_mtime))
     assert 'sensitive keyword' in call('quick_fix', args)['error']
-    assert call('odytor_capabilities', {'repo': 'owner/repo'})['policy_reload']['state'] == 'loaded'
+    assert call('remotegear_capabilities', {'repo': 'owner/repo'})['policy_reload']['state'] == 'loaded'
     requirements.write_text('invalid\n')
     assert call('test_run', {k: args[k] for k in ('repo', 'number', 'expected_head')})['diagnostic']['classification'] == 'invalid_policy'

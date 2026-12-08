@@ -5,12 +5,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from odytor.campaign import CampaignRecord, CampaignStore, run_validation_campaign
-from odytor.config import RunSettings, Settings, WorkspaceSettings
-from odytor.errors import SecurityError, ValidationError
-from odytor.profile import RepoPolicy
-from odytor.publish import PlanStore, apply_publication
-from odytor.workspace import WorkspaceService
+from remotegear.campaign import CampaignRecord, CampaignStore, run_validation_campaign
+from remotegear.config import RunSettings, Settings, WorkspaceSettings
+from remotegear.errors import SecurityError, ValidationError
+from remotegear.profile import RepoPolicy
+from remotegear.publish import PlanStore, apply_publication
+from remotegear.workspace import WorkspaceService
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
 
@@ -89,7 +89,7 @@ def test_campaign_orchestration_and_guaranteed_cleanup(test_env, monkeypatch):
 
     # Mock wait_for_run to report passed run
     monkeypatch.setattr(
-        "odytor.campaign.wait_for_run",
+        "remotegear.campaign.wait_for_run",
         lambda svc, run_id, timeout: {
             "status": "passed",
             "failure": None,
@@ -194,7 +194,7 @@ def test_empty_profiles_does_not_silently_run_pytest(test_env, monkeypatch):
 
     called_runs = []
     monkeypatch.setattr(
-        "odytor.campaign.submit_workspace_run",
+        "remotegear.campaign.submit_workspace_run",
         lambda *args, **kwargs: called_runs.append(kwargs.get("profile")),
     )
 
@@ -224,7 +224,7 @@ def test_empty_profiles_does_not_silently_run_pytest(test_env, monkeypatch):
 
 
 def test_setup_error_does_not_label_requested_revisions_as_tested(test_env):
-    from odytor.errors import RevisionMismatchError
+    from remotegear.errors import RevisionMismatchError
     client = test_env["client"]
     ws_service = test_env["ws_service"]
     store = test_env["store"]
@@ -282,7 +282,7 @@ def test_campaign_propose_push_flow(test_env, monkeypatch):
     cfg = test_env["cfg"]
 
     monkeypatch.setattr(
-        "odytor.campaign.wait_for_run",
+        "remotegear.campaign.wait_for_run",
         lambda svc, run_id, timeout: {
             "status": "passed",
             "failure": None,
@@ -432,7 +432,7 @@ def test_campaign_propose_push_cleans_up_on_failure(test_env, monkeypatch):
 
     # Mock failing test run
     monkeypatch.setattr(
-        "odytor.campaign.wait_for_run",
+        "remotegear.campaign.wait_for_run",
         lambda svc, run_id, timeout: {
             "status": "failed",
             "failure": {"message": "assertion failed"},
@@ -463,3 +463,20 @@ def test_campaign_propose_push_cleans_up_on_failure(test_env, monkeypatch):
     assert result["status"] == "failed"
     assert result["push_plan"] is None
     assert result["workspace_cleaned"] is True
+
+
+def test_campaign_playwright_selection_is_bounded_and_validates_every_path():
+    from remotegear.campaign import MAX_PLAYWRIGHT_RUNS, _playwright_campaign_selectors
+    from remotegear.profile import PLAYWRIGHT_SPEC_PROFILE, ProfileError, RepoPolicy
+
+    profile = PLAYWRIGHT_SPEC_PROFILE
+    policy = RepoPolicy("owner/repo", profile, ("tests",), "", "", {
+        profile: {"spec_dirs": ("tests/e2e",), "default_spec": "tests/e2e/a.spec.ts"},
+    })
+    specs = ["tests/e2e/a.spec.ts", "tests/e2e/b.spec.ts::a literal title"]
+    assert _playwright_campaign_selectors(policy, None) == [[specs[0]]]
+    assert _playwright_campaign_selectors(policy, specs) == [[spec] for spec in specs]
+    with pytest.raises(ProfileError, match="approved"):
+        _playwright_campaign_selectors(policy, [specs[0], "outside.spec.ts"])
+    with pytest.raises(ProfileError, match="up to"):
+        _playwright_campaign_selectors(policy, [specs[0]] * (MAX_PLAYWRIGHT_RUNS + 1))

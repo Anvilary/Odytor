@@ -1,7 +1,7 @@
 """Playwright's JSON reporter nests project tests under specs."""
 import pytest
 
-from odytor.harness import _parse_playwright_json
+from remotegear.harness import _parse_playwright_json
 
 
 def report(result, *, file="a/example.spec.ts", status="expected"):

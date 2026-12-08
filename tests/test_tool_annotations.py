@@ -12,18 +12,19 @@ from types import SimpleNamespace
 from fastmcp import Client
 import pytest
 
-from odytor.artifacts import ArtifactStore
-from odytor.campaign import CampaignRecord, CampaignStore
-from odytor.config import ArtifactSettings, RunSettings, Settings, WorkspaceSettings
-from odytor.git_workspace import GitWorkspace
-from odytor.jobs import JobService, RunStore
-from odytor.publish import PlanStore
-from odytor.server import create_server
-from odytor.workspace import WorkspaceService
+from remotegear.artifacts import ArtifactStore
+from remotegear.campaign import CampaignRecord, CampaignStore
+from remotegear.config import ArtifactSettings, RunSettings, Settings, WorkspaceSettings
+from remotegear.git_workspace import GitWorkspace
+from remotegear.jobs import JobService, RunStore
+from remotegear.publish import PlanStore
+from remotegear.server import create_server
+from remotegear.workspace import WorkspaceService
 
 
 READ_ONLY_ALLOWLIST = frozenset({
     "pr_evidence",
+    "pr_triage",
     "ci_diagnose",
     "pr_conflicts",
     "pr_rebase_preview",
@@ -32,11 +33,12 @@ READ_ONLY_ALLOWLIST = frozenset({
     "workspace_read",
     "workspace_search",
     "workspace_diff",
+    "workspace_history",
     "workspace_list",
     "workspace_status",
     "campaign_status",
     "artifact_get",
-    "odytor_capabilities",
+    "remotegear_capabilities",
 })
 
 DESTRUCTIVE_ALLOWLIST = frozenset({
@@ -59,6 +61,7 @@ IDEMPOTENT_ALLOWLIST = READ_ONLY_ALLOWLIST | frozenset({
 
 OPEN_WORLD_ALLOWLIST = frozenset({
     "pr_evidence",
+    "pr_triage",
     "ci_diagnose",
     "quick_fix",
     "pr_conflicts",
@@ -69,7 +72,9 @@ OPEN_WORLD_ALLOWLIST = frozenset({
     "test_run_list",
     "test_result",
     "workspace_create",
+    "workspace_history",
     "workspace_run",
+    "workspace_manage",
     "test_cancel",
     "browser_run",
     "validation_campaign",
@@ -78,7 +83,7 @@ OPEN_WORLD_ALLOWLIST = frozenset({
     "publish_apply",
     "pr_body_plan",
     "pr_body_apply",
-    "odytor_capabilities",
+    "remotegear_capabilities",
 })
 
 
@@ -139,9 +144,9 @@ def test_all_tools_have_strict_boolean_annotations_and_titles(tmp_path) -> None:
 
     tools = asyncio.run(inspect())
     try:
-        assert len(tools) == 31
+        assert len(tools) == 33
         by_name = {t.name: t for t in tools}
-        assert len(by_name) == 31
+        assert len(by_name) == 33
 
         titles: set[str] = set()
         read_only_tools: set[str] = set()
@@ -209,8 +214,8 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
     policies_path.write_text('[repos."owner/repo"]\nrequirements = "req.txt"\ntest_dirs = ["tests"]\n')
 
     def fetch_tip(self, target, ref, label, **kwargs):
-        _git(self.path, "-c", "protocol.file.allow=always", "fetch", "-q", str(repo_dir), f"{ref}:refs/odytor/{label}")
-        return _git(self.path, "rev-parse", f"refs/odytor/{label}")
+        _git(self.path, "-c", "protocol.file.allow=always", "fetch", "-q", str(repo_dir), f"{ref}:refs/remotegear/{label}")
+        return _git(self.path, "rev-parse", f"refs/remotegear/{label}")
 
     def fetch(self, target, ref, expected, label, **kwargs):
         actual = fetch_tip(self, target, ref, label)
@@ -272,6 +277,18 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
         def graphql(self, query: str, variables: dict | None = None) -> dict:
             if "mutation" in query.lower():
                 raise AssertionError("GraphQL mutation attempted during read-only tool call")
+            if "pullRequests(" in query:
+                return {"repository": {"defaultBranchRef": {"name": "main", "target": {"oid": live_base_sha}},
+                                       "pullRequests": {"totalCount": 1, "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                                        "nodes": [{"number": 1, "title": "Sample PR", "url": "https://github.com/owner/repo/pull/1",
+                                                                   "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01T00:00:00Z",
+                                                                   "updatedAt": "2026-01-01T00:00:00Z", "author": {"login": "alice"},
+                                                                   "headRefName": "feature", "headRefOid": head_sha, "baseRefName": "main",
+                                                                   "baseRefOid": live_base_sha, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                                                                   "reviewDecision": "APPROVED", "changedFiles": 1, "additions": 1, "deletions": 1,
+                                                                   "files": {"totalCount": 1, "nodes": [{"path": "src/foo.py"}]},
+                                                                   "reviewThreads": {"totalCount": 0, "nodes": []},
+                                                                   "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"totalCount": 0, "nodes": []}}}}]}}]}}}
             return {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
 
         def get_check_runs(self, repo: str, ref: str) -> dict:
@@ -316,8 +333,8 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
     def fake_github_client(cfg, remote=False, *, repo=None):
         yield gh_client
 
-    monkeypatch.setattr("odytor.server.github_client", fake_github_client)
-    monkeypatch.setattr("odytor.server.caller_principal", lambda cfg, remote=False: "local")
+    monkeypatch.setattr("remotegear.server.github_client", fake_github_client)
+    monkeypatch.setattr("remotegear.server.caller_principal", lambda cfg, remote=False: "local")
 
     server = create_server(_settings(tmp_path, policies_path=policies_path))
     try:
@@ -420,6 +437,7 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
 
         calls = [
             ("pr_evidence", {"repo": "owner/repo", "number": 1}),
+            ("pr_triage", {"repo": "owner/repo", "limit": 5}),
             ("ci_diagnose", {"repo": "owner/repo", "number": 1}),
             ("pr_conflicts", {"repo": "owner/repo", "number": 1, "expected_head": head_sha}),
             ("pr_rebase_preview", {"repo": "owner/repo", "number": 1, "expected_head": head_sha, "expected_base": live_base_sha}),
@@ -428,12 +446,13 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
             ("workspace_read", {"workspace_id": ws_id, "mode": "file", "path": "src/foo.py"}),
             ("workspace_search", {"workspace_id": ws_id, "pattern": "feature"}),
             ("workspace_diff", {"workspace_id": ws_id}),
+            ("workspace_history", {"workspace_id": ws_id, "mode": "log"}),
             ("workspace_list", {}),
             ("workspace_status", {"workspace_id": ws_id}),
             ("campaign_status", {"campaign_id": cmp_id}),
             ("artifact_get", {"artifact_id": ar_id}),
-            ("odytor_capabilities", {"repo": "owner/repo", "probe_runner": False}),
-            ("odytor_capabilities", {"repo": "owner/repo", "probe_runner": True}),
+            ("remotegear_capabilities", {"repo": "owner/repo", "probe_runner": False}),
+            ("remotegear_capabilities", {"repo": "owner/repo", "probe_runner": True}),
         ]
         assert {name for name, _ in calls} == READ_ONLY_ALLOWLIST
 
@@ -450,6 +469,7 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
 
         results = asyncio.run(exercise())
         assert results[("pr_evidence", None)]["head_sha"] == head_sha
+        assert results[("pr_triage", None)]["count"] == 1 and results[("pr_triage", None)]["live_merge_simulations_performed"] is False
         assert results[("ci_diagnose", None)]["total_failed_jobs"] == 1
         assert results[("pr_conflicts", None)]["conflicting"] is False
         assert results[("pr_rebase_preview", None)]["status"] == "rebased"
@@ -458,12 +478,13 @@ def test_read_only_tools_succeed_when_github_and_storage_fail_on_writes(tmp_path
         assert results[("workspace_read", None)]["lines"][1]["text"] == "feature line 2"
         assert results[("workspace_search", None)]["matches"][0]["path"] == "src/foo.py"
         assert results[("workspace_diff", None)]["changed"] is True
+        assert results[("workspace_history", None)]["count"] >= 1
         assert [w["workspace_id"] for w in results[("workspace_list", None)]["workspaces"]] == [ws_id]
         assert results[("workspace_status", None)]["version"] == 1
         assert results[("campaign_status", None)]["campaign_id"] == cmp_id
         assert results[("artifact_get", None)]["text"] == "ok\n"
-        assert results[("odytor_capabilities", False)]["capabilities"][0]["operational"] is None
-        assert results[("odytor_capabilities", True)]["capabilities"][0]["operational"] is True
+        assert results[("remotegear_capabilities", False)]["capabilities"][0]["operational"] is None
+        assert results[("remotegear_capabilities", True)]["capabilities"][0]["operational"] is True
 
         assert _snapshot_tree(tmp_path / "ws") == ws_before
         assert _snapshot_tree(tmp_path / "runs") == runs_before
@@ -542,8 +563,8 @@ def test_pr_body_apply_is_idempotent_with_single_patch(tmp_path, monkeypatch) ->
     def fake_github_client(cfg, remote=False, *, repo=None):
         yield DraftPRClient()
 
-    monkeypatch.setattr("odytor.server.github_client", fake_github_client)
-    monkeypatch.setattr("odytor.server.caller_principal", lambda cfg, remote=False: "local")
+    monkeypatch.setattr("remotegear.server.github_client", fake_github_client)
+    monkeypatch.setattr("remotegear.server.caller_principal", lambda cfg, remote=False: "local")
 
     (tmp_path / "req.txt").write_text("pytest==8.3.5\n")
     (tmp_path / "policies.toml").write_text('[repos."owner/repo"]\nrequirements = "req.txt"\ntest_dirs = ["tests"]\n')

@@ -7,11 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from odytor.auth import create_auth, github_client
-from odytor.config import Settings
-from odytor.errors import APIError, SecurityError
-from odytor.git_workspace import GitWorkspace, pr_context
-from odytor.github import GitHubClient
+from remotegear.auth import create_auth, github_client
+from remotegear.config import Settings
+from remotegear.errors import APIError, SecurityError
+from remotegear.git_workspace import GitWorkspace, pr_context
+from remotegear.github import GitHubClient
 
 
 TARGET = "odysseus-dev/odysseus"
@@ -64,7 +64,7 @@ def test_pat_used_only_for_exact_authenticated_identity_and_target():
         created.append(kwargs)
         return MagicMock()
     with _with_mocked_oauth_token("maintainer", "normal-upstream"), patch(
-        "odytor.auth.GitHubClient", side_effect=capture
+        "remotegear.auth.GitHubClient", side_effect=capture
     ):
         with github_client(settings(), remote=True, repo=TARGET):
             pass
@@ -79,7 +79,7 @@ def test_pat_used_only_for_exact_authenticated_identity_and_target():
 
 def test_pat_never_used_for_another_allowed_identity():
     with _with_mocked_oauth_token("another-user", "their-upstream"), patch(
-        "odytor.auth.GitHubClient", return_value=MagicMock()
+        "remotegear.auth.GitHubClient", return_value=MagicMock()
     ) as factory:
         with pytest.raises(SecurityError):
             with github_client(settings(allowed_github_users=("maintainer",)), remote=True, repo=TARGET):
@@ -189,7 +189,7 @@ def test_scoped_api_refuses_same_origin_redirect_to_other_repo():
 
 def test_non_pat_oauth_identity_can_still_use_its_own_token():
     with _with_mocked_oauth_token("bob", "bob-oauth"), patch(
-        "odytor.auth.GitHubClient", return_value=MagicMock()
+        "remotegear.auth.GitHubClient", return_value=MagicMock()
     ) as factory:
         with github_client(settings(allowed_github_users=("maintainer", "bob")), remote=True, repo=TARGET):
             pass

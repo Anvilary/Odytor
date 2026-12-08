@@ -1,8 +1,8 @@
-# Odytor runner image: Python (harness, pytest profile), Node (node-test profile) and Chromium (browser profile).
+# RemoteGear runner image: Python (harness, pytest, lint, typecheck, build), Node (node-test, npm, pnpm) and Chromium (browser profiles).
 #
-# Build, load on the runner host, then pin the resulting image by digest in ODYTOR_RUNNER_IMAGE:
-#   podman build -t odytor-runner:full -f deploy/runner/image/Containerfile deploy/runner/image
-#   podman image inspect odytor-runner:full --format '{{.Id}}'
+# Build, load on the runner host, then pin the resulting image by digest in REMOTEGEAR_RUNNER_IMAGE:
+#   podman build -t remotegear-runner:full -f deploy/runner/image/Containerfile deploy/runner/image
+#   podman image inspect remotegear-runner:full --format '{{.Id}}'
 #
 # The base images are pinned by digest. Refresh them deliberately (and re-test) rather than following a moving tag.
 # Nothing in this image holds credentials; test containers run it with no network, a read-only root and no capabilities.
@@ -24,7 +24,7 @@ COPY --from=docker.io/library/node:22-bookworm-slim@sha256:47725aca53d3295ec2d3b
 COPY --from=docker.io/library/node:22-bookworm-slim@sha256:47725aca53d3295ec2d3be8f62726599b3033cc262edc2c7e429909b3ac599fc /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
     ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
-    npm install -g --force @playwright/test@1.63.0 && \
+    npm install -g --force @playwright/test@1.63.0 pnpm@9.15.4 && \
     echo "/opt/env/site" > /usr/local/lib/python3.12/dist-packages/opt_env.pth
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \

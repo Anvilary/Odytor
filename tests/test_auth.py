@@ -4,9 +4,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from odytor.auth import create_auth, github_client
-from odytor.config import Settings
-from odytor.errors import SecurityError
+from remotegear.auth import create_auth, github_client
+from remotegear.config import Settings
+from remotegear.errors import SecurityError
 
 
 def settings(**overrides):
@@ -46,7 +46,7 @@ def test_remote_oauth_requires_nonempty_user_allowlist():
 
 def test_github_client_closes_its_per_call_session():
     client = MagicMock()
-    with patch("odytor.auth.GitHubClient", return_value=client) as factory:
+    with patch("remotegear.auth.GitHubClient", return_value=client) as factory:
         with github_client(settings()) as result:
             assert result is client
         factory.assert_called_once_with(token="local-token", base_url="https://api.github.com", timeout=120.0)
@@ -70,7 +70,7 @@ def test_oauth_clients_use_each_request_identity_without_fallback():
     def factory(**kwargs):
         created.append(kwargs['token'])
         return MagicMock()
-    with patch('fastmcp.server.dependencies.get_access_token', side_effect=[alice, bob]), patch('odytor.auth.GitHubClient', side_effect=factory):
+    with patch('fastmcp.server.dependencies.get_access_token', side_effect=[alice, bob]), patch('remotegear.auth.GitHubClient', side_effect=factory):
         # Keep both contexts open to prove identity is not shared across calls.
         with github_client(oauth_settings(), remote=True) as a, github_client(oauth_settings(), remote=True) as b:
             assert a is not b
@@ -82,7 +82,7 @@ def test_oauth_rejects_absent_or_unapproved_identity(token):
     from fastmcp.server.auth import AccessToken
     access = None if token is None else AccessToken(token='' if token == 'missing-upstream' else 'upstream',
                 client_id='3', scopes=['repo'], claims={'login': 'mallory' if token == 'unauthorized' else 'alice'})
-    with patch('fastmcp.server.dependencies.get_access_token', return_value=access), patch('odytor.auth.GitHubClient') as factory:
+    with patch('fastmcp.server.dependencies.get_access_token', return_value=access), patch('remotegear.auth.GitHubClient') as factory:
         with pytest.raises(SecurityError):
             with github_client(oauth_settings(), remote=True):
                 pass
@@ -90,7 +90,7 @@ def test_oauth_rejects_absent_or_unapproved_identity(token):
 
 
 def test_oauth_discovery_and_unauthenticated_http_rejection(tmp_path, monkeypatch):
-    from odytor.server import create_server
+    from remotegear.server import create_server
     from starlette.testclient import TestClient
     monkeypatch.setenv('FASTMCP_HOME', str(tmp_path))
     server = create_server(oauth_settings(), remote=True)
@@ -104,7 +104,7 @@ def test_oauth_discovery_and_unauthenticated_http_rejection(tmp_path, monkeypatc
 
 
 def test_authenticated_streamable_http_tool_discovery():
-    from odytor.server import create_server
+    from remotegear.server import create_server
     from starlette.testclient import TestClient
     configured = settings(auth_token='test-service-token', allowed_repositories=('owner/repo',))
     server = create_server(configured, remote=True)
@@ -113,8 +113,8 @@ def test_authenticated_streamable_http_tool_discovery():
         response = client.post('/mcp', headers=headers, json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
         assert response.status_code == 200
         tools = response.json()['result']['tools']
-        assert {t['name'] for t in tools} == {'pr_evidence', 'ci_diagnose', 'quick_fix', 'pr_conflicts', 'pr_rebase', 'pr_rebase_preview', 'ci_control', 'test_run', 'test_result', 'test_run_list',
-        'odytor_capabilities', 'browser_run', 'browser_close', 'artifact_get', 'publish_plan', 'publish_apply', 'workspace_create', 'workspace_read', 'workspace_search', 'workspace_edit', 'workspace_diff', 'workspace_run', 'workspace_manage', 'workspace_list', 'workspace_status', 'test_cancel', 'validation_campaign',
+        assert {t['name'] for t in tools} == {'pr_evidence', 'pr_triage', 'ci_diagnose', 'quick_fix', 'pr_conflicts', 'pr_rebase', 'pr_rebase_preview', 'ci_control', 'test_run', 'test_result', 'test_run_list',
+        'remotegear_capabilities', 'browser_run', 'browser_close', 'artifact_get', 'publish_plan', 'publish_apply', 'workspace_create', 'workspace_read', 'workspace_search', 'workspace_edit', 'workspace_diff', 'workspace_history', 'workspace_run', 'workspace_manage', 'workspace_list', 'workspace_status', 'test_cancel', 'validation_campaign',
         'campaign_status', 'campaign_cancel', 'pr_body_plan', 'pr_body_apply'}
         rejected = client.post('/mcp', headers={**headers, 'Authorization': 'Bearer wrong'},
                                json={'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})
@@ -137,7 +137,7 @@ def test_static_auth_cannot_fall_back_without_request_credentials():
 
 
 def test_streamable_http_rejects_untrusted_origin():
-    from odytor.server import create_server
+    from remotegear.server import create_server
     from starlette.testclient import TestClient
     server = create_server(settings(auth_token='test-service-token', allowed_repositories=('owner/repo',)), remote=True)
     app = server.http_app(stateless_http=True, host_origin_protection=True,
@@ -150,7 +150,7 @@ def test_streamable_http_rejects_untrusted_origin():
 
 def test_http_calls_keep_oauth_identities_separate_and_enforce_user_allowlist(tmp_path, monkeypatch):
     from fastmcp.server.auth import AccessToken
-    from odytor.server import create_server
+    from remotegear.server import create_server
     from starlette.testclient import TestClient
     from unittest.mock import AsyncMock
     monkeypatch.setenv('FASTMCP_HOME', str(tmp_path))
@@ -165,7 +165,7 @@ def test_http_calls_keep_oauth_identities_separate_and_enforce_user_allowlist(tm
     def evidence(client, repo, number, **kwargs):
         observed.append(client.token)
         return {'repo': repo, 'number': number}
-    with patch('odytor.server.get_pr_evidence', side_effect=evidence):
+    with patch('remotegear.server.get_pr_evidence', side_effect=evidence):
         with TestClient(server.http_app(stateless_http=True, json_response=True)) as client:
             for identity in identities:
                 response = client.post('/mcp', headers={'Authorization': f'Bearer {identity}',
@@ -192,7 +192,7 @@ def test_quick_fix_limits_default_to_practical_bounded_values(monkeypatch):
 
 
 def test_quick_fix_limits_are_configurable_within_ceilings(monkeypatch):
-    from odytor.errors import ValidationError
+    from remotegear.errors import ValidationError
     monkeypatch.setenv("ODYTOR_QUICK_FIX_MAX_FILES", "20")
     assert Settings.load().quick_fix_max_files == 20
     for name, bad in (("MAX_FILES", "51"), ("MAX_FILES", "0"), ("MAX_CHANGED_LINES", "5001"),

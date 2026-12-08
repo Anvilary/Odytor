@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from odytor.config import RunSettings
-from odytor.errors import ValidationError
-from odytor.jobs import JobService, QueueFullError, QueuedJob, RunStore, classify, new_run_id, runner_environment
+from remotegear.config import RunSettings
+from remotegear.errors import ValidationError
+from remotegear.jobs import JobService, QueueFullError, QueuedJob, RunStore, classify, new_run_id, runner_environment
 
 SPEC = 'a' * 64
 
@@ -290,7 +290,7 @@ def test_run_ids_are_validated_before_touching_the_filesystem(tmp_path):
     ('kill -9 $$', 'runner'), ('echo not-json', 'protocol'), ('echo "[1]"', 'protocol'), ('echo boom >&2; exit 3', 'runner'),
     ('head -c 5000000 /dev/zero', 'runner'), ('sleep 30', 'runner')])
 def test_runner_transport_failures_are_setup_errors(tmp_path, script, stage):
-    from odytor.jobs import make_subprocess_runner
+    from remotegear.jobs import make_subprocess_runner
     spool = tmp_path / 'spool'
     spool.mkdir()
     (spool / 'source.tar').write_bytes(b'x' * 100)
@@ -302,7 +302,7 @@ def test_runner_transport_failures_are_setup_errors(tmp_path, script, stage):
 
 
 def test_transport_cancellation_kills_the_runner(tmp_path):
-    from odytor.jobs import make_subprocess_runner
+    from remotegear.jobs import make_subprocess_runner
     spool = tmp_path / 'spool'
     spool.mkdir()
     (spool / 'source.tar').write_bytes(b'x')
@@ -314,7 +314,7 @@ def test_transport_cancellation_kills_the_runner(tmp_path):
 
 
 def test_operator_drain_blocks_new_work_and_waits_for_reservations_and_campaigns(tmp_path):
-    from odytor.jobs import execution_drain
+    from remotegear.jobs import execution_drain
 
     cfg = settings(tmp_path)
     primary = JobService(cfg, runner=lambda job, cancel: payload())

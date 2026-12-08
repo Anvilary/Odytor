@@ -1,4 +1,4 @@
-# Maintainer test policy: repositories not listed here cannot be tested. Requirements files sit beside this file.
+# Maintainer test policy. The repository access allowlist is enforced separately.
 
 [templates.standard-python]
 profile = "python-pytest"
@@ -15,6 +15,16 @@ profiles = [
     "node-test", "node-lint", "node-typecheck", "node-build",
     "cmake-build", "make-build", "c-test"
 ]
+
+# Browser-only fallback. Set app launch settings only on reviewed exact repositories.
+[templates.owner-browser]
+profile = "browser-playwright"
+
+[templates.owner-browser.playwright-spec]
+spec_dirs = ["tests/e2e", "e2e", "playwright"]
+
+[repos."example-org/*"]
+template = "owner-browser"
 
 [repos."example-org/webapp"]
 profile = "python-pytest"

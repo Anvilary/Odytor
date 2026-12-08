@@ -4,14 +4,14 @@ import io
 import zipfile
 from unittest.mock import MagicMock
 import pytest
-from odytor.ci_diagnose import (
+from remotegear.ci_diagnose import (
     archive_logs,
     classify_diagnostic,
     diagnose_ci,
     extract_failure_excerpts,
 )
-from odytor.errors import APIError, RevisionMismatchError, ValidationError
-from odytor.github import GitHubClient
+from remotegear.errors import APIError, RevisionMismatchError, ValidationError
+from remotegear.github import GitHubClient
 
 
 def test_classify_diagnostic() -> None:

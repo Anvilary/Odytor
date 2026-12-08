@@ -2,9 +2,9 @@
 
 from unittest.mock import MagicMock
 import pytest
-from odytor.errors import APIError, RevisionMismatchError, ValidationError
-from odytor.github import GitHubClient
-from odytor.pr_evidence import get_pr_evidence
+from remotegear.errors import APIError, RevisionMismatchError, ValidationError
+from remotegear.github import GitHubClient
+from remotegear.pr_evidence import get_pr_evidence
 
 
 @pytest.fixture

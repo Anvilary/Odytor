@@ -6,8 +6,8 @@ import zlib
 
 import pytest
 
-from odytor.artifacts import ArtifactLimits, ArtifactStore, sniff
-from odytor.errors import ValidationError
+from remotegear.artifacts import ArtifactLimits, ArtifactStore, sniff
+from remotegear.errors import ValidationError
 
 
 def png(width=2, height=2, noise=False):
@@ -172,7 +172,7 @@ def test_delete_for_run_and_restart_persistence(store, tmp_path, clock):
 
 
 def test_normalize_artifact_name_handles_extensions_and_duplicates():
-    from odytor.artifacts import normalize_artifact_name
+    from remotegear.artifacts import normalize_artifact_name
     assert normalize_artifact_name('screenshot.png.png', mime='image/png', kind='screenshot') == 'screenshot.png'
     assert normalize_artifact_name('screenshot', mime='image/png', kind='screenshot') == 'screenshot.png'
     assert normalize_artifact_name('screenshot.png', mime='image/png', kind='screenshot') == 'screenshot.png'

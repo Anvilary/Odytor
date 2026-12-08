@@ -1,6 +1,6 @@
 from test_git_workspace import client_for, run, repository, local_fetch
-from odytor.pr_conflicts import get_pr_conflicts
-from odytor.errors import GitOperationError, RevisionMismatchError
+from remotegear.pr_conflicts import get_pr_conflicts
+from remotegear.errors import GitOperationError, RevisionMismatchError
 import pytest
 
 
@@ -171,6 +171,6 @@ def test_live_tip_works_when_the_snapshot_is_not_an_ancestor(local_fetch):
 
 def test_unknown_merge_target_is_rejected(local_fetch):
     _, head = local_fetch
-    from odytor.errors import ValidationError
+    from remotegear.errors import ValidationError
     with pytest.raises(ValidationError):
         get_pr_conflicts(client_for(head), 'owner/repo', 1, head, merge_target='current')

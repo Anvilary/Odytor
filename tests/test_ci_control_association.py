@@ -13,9 +13,9 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
-from odytor.ci_control import control_ci
-from odytor.errors import RevisionMismatchError, SecurityError, ValidationError
-from odytor.github import GitHubClient
+from remotegear.ci_control import control_ci
+from remotegear.errors import RevisionMismatchError, SecurityError, ValidationError
+from remotegear.github import GitHubClient
 
 REPO, NUMBER, RUN, JOB = "acme/website", 1, 44350223757, 99
 REPO_ID = 1297682797

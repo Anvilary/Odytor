@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from odytor.artifacts import ArtifactLimits, ArtifactStore
-from odytor.config import RunSettings
-from odytor.jobs import JobService, classify_browser, classify_job, classify_node, classify_playwright_spec
+from remotegear.artifacts import ArtifactLimits, ArtifactStore
+from remotegear.config import RunSettings
+from remotegear.jobs import JobService, classify_browser, classify_job, classify_node, classify_playwright_spec
 
 SEL = ('tests',)
 HEAD = {'harness': 1, 'kind': 'node_test', 'extract': {'ok': True}, 'argv': ['node', '--test', '--test-reporter=tap', 'tests'],

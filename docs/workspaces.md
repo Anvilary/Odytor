@@ -9,7 +9,7 @@ A workspace is a private Git object store plus a JSON state record, owned by the
 state is a **tree object** and a **version number**. Nothing is ever checked out: paths exist only as tree entries, so
 there is no directory to escape from, no symlink to follow and no file mode to abuse on the control plane. Reads
 (`ls-tree`, `cat-file`, `grep <tree>`) and writes (`update-index --cacheinfo`, `write-tree`) go through the same
-hardened Git configuration as the rest of Odytor: no inherited configuration, hooks, filters or credentials,
+hardened Git configuration as the rest of RemoteGear: no inherited configuration, hooks, filters or credentials,
 literal pathspecs, and no auto-gc.
 
 Every result echoes `workspace_id`, `version` and `tree`, so the exact state an answer refers to is never ambiguous.
@@ -54,15 +54,15 @@ Every result echoes `workspace_id`, `version` and `tree`, so the exact state an 
 
 | Setting | Default |
 |---|---|
-| `ODYTOR_WORKSPACE_TTL_HOURS` / `_MAX_TTL_HOURS` | 24 h, extendable to 72 h from creation |
-| `ODYTOR_WORKSPACE_MAX_PER_OWNER` | 5 |
-| `ODYTOR_WORKSPACE_MAX_MIB` / `_MAX_TOTAL_MIB` | 512 MiB each, 4096 MiB overall |
-| `ODYTOR_WORKSPACE_MAX_FILE_BYTES` | 1 MiB per edited file |
-| `ODYTOR_WORKSPACE_MAX_CHANGED_FILES` | 300 files differing from the source |
-| `ODYTOR_WORKSPACE_MAX_CHECKPOINTS` | 20 |
-| `ODYTOR_WORKSPACE_MAX_RUNS` | 40 test or browser runs per workspace |
-| `ODYTOR_WORKSPACE_DIR` | `$XDG_STATE_HOME/odytor/workspaces` (put it on a persistent volume in production) |
-| `ODYTOR_WORKSPACES=off` | disables the feature |
+| `REMOTEGEAR_WORKSPACE_TTL_HOURS` / `_MAX_TTL_HOURS` | 24 h, extendable to 72 h from creation |
+| `REMOTEGEAR_WORKSPACE_MAX_PER_OWNER` | 5 |
+| `REMOTEGEAR_WORKSPACE_MAX_MIB` / `_MAX_TOTAL_MIB` | 512 MiB each, 4096 MiB overall |
+| `REMOTEGEAR_WORKSPACE_MAX_FILE_BYTES` | 1 MiB per edited file |
+| `REMOTEGEAR_WORKSPACE_MAX_CHANGED_FILES` | 300 files differing from the source |
+| `REMOTEGEAR_WORKSPACE_MAX_CHECKPOINTS` | 20 |
+| `REMOTEGEAR_WORKSPACE_MAX_RUNS` | 40 test or browser runs per workspace |
+| `REMOTEGEAR_WORKSPACE_DIR` | `$XDG_STATE_HOME/odytor/workspaces` (put it on a persistent volume in production) |
+| `REMOTEGEAR_WORKSPACES=off` | disables the feature |
 
 ## Authorization scope
 
@@ -75,9 +75,30 @@ lifetime; the repository allowlist is re-checked on every call.
 ## Lifecycle, cleanup and recovery
 
 * State is one atomically replaced JSON file per workspace; the object store holds immutable objects. A restart loses
-  nothing; a second Odytor process on the same directory is safe because mutations use cross-process file locks.
+  nothing; a second RemoteGear process on the same directory is safe because mutations use cross-process file locks.
 * Expired workspaces are removed lazily (at most once a minute) and on creation. A creation that crashed before its
   state file was written leaves a directory without state, which is removed after an hour.
 * `workspace_manage(action="close")` deletes the workspace immediately and reports whether it held unpublished changes.
 * Runs reference their workspace by id; after a workspace closes or expires the run stays readable and reports
   `workspace_state: closed_or_expired`.
+
+
+## RemoteGear 0.1.0 Enhancements
+
+### Source Content Integrity (`RG-201`)
+
+- `workspace_read` returns `blob_sha`, `content_sha256`, `representation_sha256`, `complete`, `truncated`, `redacted`, `redaction_count`, `lossless`, and `reconstruction_warning` alongside numbered lines.
+- Benign Markdown badges, non-sensitive URL query parameters, textbook placeholders, and Unicode are preserved losslessly; genuine credentials (including multi-line PEM private keys across partial line reads) remain redacted.
+- `workspace_edit(operation="write")` refuses overwrites that introduce `[REDACTED]`, `[REDACTED PRIVATE KEY]`, or `[output truncated]` markers unless `allow_lossy_markers=true` is explicitly provided.
+
+### Atomic Heterogeneous Batch Editing (`RG-401`)
+
+- `workspace_edit(operation="batch", operations=[...])` applies an ordered list of `write`, `replace`, `delete`, `rename`, and `patch` operations under one `expected_version`.
+- If any operation fails, nothing is committed and diagnostics report the failing `operation_index`, `operation`, and `stage`.
+
+### Bounded History, Multi-Repo Management, and Reconciliation (`RG-402`, `RG-405`, `RG-502`)
+
+- `workspace_history(workspace_id, mode="log" | "commit" | "blame", fetch_depth=...)` inspects bounded Git history without mutating the workspace and discloses `shallow` and `history_complete`.
+- `workspace_create` and `workspace_manage(action="label")` support `label`, `purpose`, and `protected` guards (`close` requires `force=true` on protected workspaces). `workspace_list` supports filtering by `repo`, `label`, and `purpose`, and returns `quota`.
+- `workspace_manage(action="export_patch")` persists the complete canonical patch into owner-bound artifact storage.
+- `workspace_manage(action="reconcile_preview" | "reconcile")` previews upstream drift and creates a **new** candidate workspace on the newer source revision while leaving the original workspace untouched and clearing stale run evidence.

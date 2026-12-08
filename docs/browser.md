@@ -74,7 +74,7 @@ Screenshots (`png`/`jpeg`), an optional Playwright trace (`trace: true`) and the
 ## Configuration
 
 * **Image.** Build `deploy/runner/image/Containerfile` (Python harness, Node 22, Playwright 1.63 with Chromium on an
-  Ubuntu base pinned by digest), load it on the runner host and pin it by digest in `ODYTOR_RUNNER_IMAGE`. The runner
+  Ubuntu base pinned by digest), load it on the runner host and pin it by digest in `REMOTEGEAR_RUNNER_IMAGE`. The runner
   *observes* what the image contains (Python, Node, Playwright, Chromium); a profile whose tools are missing is reported
   `installed: false` and refused with `profile_unavailable`.
 * **Policy.** Browser runs exist only for repositories whose maintainer policy enables them:
@@ -89,7 +89,7 @@ Screenshots (`png`/`jpeg`), an optional Playwright trace (`trace: true`) and the
 
   Repository files cannot change this table, the image, the limits or the network policy.
 * **Limits.** 60 new steps per call, 8 screenshots per run, 20 mocks, 64 KiB per mock body, 24 MiB of artifacts per run
-  (16 MiB each), `ODYTOR_TEST_*` timeouts, and the runner's CPU, memory and PID limits.
+  (16 MiB each), `REMOTEGEAR_TEST_*` timeouts, and the runner's CPU, memory and PID limits.
 
 ## Known limitations
 

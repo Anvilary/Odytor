@@ -8,13 +8,13 @@ import time
 
 import pytest
 
-from odytor.config import RunSettings, Settings
-from odytor.errors import GitPlusError, RevisionMismatchError, SecurityError, ValidationError
-from odytor.git_workspace import GitWorkspace
-from odytor.jobs import JobService, QueueFullError
-from odytor.profile import load_policies
-from odytor.run_tests import fetch_test_result, submit_test_run
-from odytor.server import create_server
+from remotegear.config import RunSettings, Settings
+from remotegear.errors import GitPlusError, RevisionMismatchError, SecurityError, ValidationError
+from remotegear.git_workspace import GitWorkspace
+from remotegear.jobs import JobService, QueueFullError
+from remotegear.profile import load_policies
+from remotegear.run_tests import fetch_test_result, submit_test_run
+from remotegear.server import create_server
 from test_git_workspace import client_for, local_fetch, repository, run
 from test_jobs import payload, wait_for
 
@@ -194,6 +194,38 @@ def test_clean_prospective_merge_tests_the_exact_merge_tree(stack):
     assert files['base_only.py'] == b'BASE = 1\n' and b'# head' in files['tests/test_a.py']
 
 
+@pytest.mark.parametrize("merge", [False, True])
+def test_direct_playwright_uses_shared_selector_and_runner_header(stack, merge):
+    profile = "playwright-spec"
+    spec = "tests/e2e/browser.spec.ts"
+    stack.policies[REPO].extra[profile] = {
+        "specs": (spec,), "default_spec": spec, "config": "playwright.config.ts",
+    }
+    kwargs = {}
+    if merge:
+        base, head = diverge(stack, conflict=False)
+        kwargs = {"expected_head": head, "mode": "prospective_merge", "expected_base": base}
+    queued = submit(stack, profile=profile, test_title="sort [cached] rows", idempotency_key="browser", **kwargs)
+    assert submit(stack, profile=profile, test_title="sort [cached] rows",
+                  idempotency_key="browser", **kwargs)["run_id"] == queued["run_id"]
+    done = wait_for(stack.service, queued["run_id"], {"setup_error"})
+    assert done["trees"]["effective_tree"] == queued["trees"]["merge_tree" if merge else "pr_tree"]
+    job = stack.jobs[0]
+    assert job.header["requirements"] == ""
+    assert job.header["selectors"] == [f"{spec}::sort [cached] rows"]
+    assert job.header["playwright_spec"]["config"] == "playwright.config.ts"
+    assert ("base_only.py" in tar_files(job.captured_tar)) == merge
+
+
+def test_direct_playwright_route_refuses_outside_specs_and_redirects_browser_steps(stack):
+    stack.policies[REPO].extra["playwright-spec"] = {"spec_dirs": ("tests/e2e",)}
+    with pytest.raises(ValidationError, match="maintainer-approved"):
+        submit(stack, profile="playwright-spec", selectors=["tests/unit/other.spec.ts"])
+    with pytest.raises(ValidationError, match="browser_run.*expected_version.*steps"):
+        submit(stack, profile="browser-playwright")
+    assert not stack.service.store.records()
+
+
 def test_conflicting_merge_reports_conflict_and_never_runs(stack):
     base, head = diverge(stack, conflict=True)
     result = submit(stack, expected_head=head, mode='prospective_merge', expected_base=base)
@@ -230,7 +262,7 @@ def test_result_is_bound_to_the_submitting_principal(stack):
 
 
 def test_result_withheld_when_repository_access_cannot_be_verified(stack):
-    from odytor.errors import APIError
+    from remotegear.errors import APIError
     queued = submit(stack)
     wait_for(stack.service, queued['run_id'], {'passed'})
     stack.client.get_pr.side_effect = APIError('forbidden', 403)
@@ -269,7 +301,7 @@ def test_non_green_results_are_never_green(stack):
 
 # --- MCP layer -------------------------------------------------------------------------------
 def make_server(stack, monkeypatch, *, principal='alice', allowed=()):
-    import odytor.server as server_module
+    import remotegear.server as server_module
     stack.client.principal = principal
 
     @contextlib.contextmanager
@@ -358,16 +390,16 @@ def test_unconfigured_runner_explains_how_to_enable_it_and_that_other_tools_are_
                    tool(plain, 'test_result').fn(run_id='test-' + '1' * 32)):
         assert result['error_type'] == 'ValidationError'
         assert result['diagnostic']['classification'] == 'runner_not_configured'
-        assert result['diagnostic']['enable'] == ['ODYTOR_TEST_RUNNER_COMMAND', 'ODYTOR_TEST_POLICIES']
-        assert 'ODYTOR_TEST_RUNNER_COMMAND' in result['error'] and 'docs/test-runner.md' in result['error']
+        assert result['diagnostic']['enable'] == ['REMOTEGEAR_TEST_RUNNER_COMMAND', 'REMOTEGEAR_TEST_POLICIES']
+        assert 'REMOTEGEAR_TEST_RUNNER_COMMAND' in result['error'] and 'docs/test-runner.md' in result['error']
         assert 'do not need a runner' in result['error'] and 'workspace' in result['error']
     names = {t.name for t in asyncio.run(plain.list_tools())}
     assert {'test_run', 'test_result', 'test_run_list'} <= names
 
 
 def test_submit_workspace_run_playwright_spec(tmp_path):
-    from odytor.profile import PLAYWRIGHT_SPEC_PROFILE, load_policies
-    from odytor.run_tests import submit_workspace_run
+    from remotegear.profile import PLAYWRIGHT_SPEC_PROFILE, load_policies
+    from remotegear.run_tests import submit_workspace_run
 
     pol_file = tmp_path / "policy.toml"
     pol_file.write_text(
@@ -409,7 +441,7 @@ def test_submit_workspace_run_playwright_spec(tmp_path):
                 "artifact": {"artifact_id": "art-1", "name": "source.tar", "kind": "source_tar", "sha256": "0" * 64, "size_bytes": 9},
             }
 
-    from odytor.config import RunSettings
+    from remotegear.config import RunSettings
     cfg = RunSettings(runner_command=("echo",), policies_path=str(pol_file), data_dir=str(tmp_path / "runs"), default_timeout=60, max_timeout=300)
 
     res = submit_workspace_run(

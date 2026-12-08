@@ -5,9 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from odytor.errors import RevisionMismatchError, SecurityError, ValidationError
-from odytor.git_workspace import GitWorkspace, pr_context, validate_ref
-from odytor.github import GitHubClient
+from remotegear.errors import RevisionMismatchError, SecurityError, ValidationError
+from remotegear.git_workspace import GitWorkspace, pr_context, validate_ref
+from remotegear.github import GitHubClient
 
 
 def run(path, *args, input=None):
@@ -99,7 +99,7 @@ def test_workspace_cleanup_failure_never_replaces_the_operation_result(monkeypat
         real(path, ignore_errors=True)
         if not ignore_errors:
             raise OSError(16, 'Device or resource busy')  # what an unguarded cleanup would hit
-    monkeypatch.setattr('odytor.git_workspace.shutil.rmtree', strict_rmtree)
+    monkeypatch.setattr('remotegear.git_workspace.shutil.rmtree', strict_rmtree)
     with GitWorkspace(Mock(token=None)) as work:
         assert work.path.is_dir()
         result = {'applied': True, 'remote_verified': True}

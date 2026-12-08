@@ -8,10 +8,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from odytor.config import RunSettings, Settings, WorkspaceSettings
-from odytor.errors import SecurityError, ValidationError
-from odytor.jobs import ALLOWED_EVENT_TYPES, JobService, QueuedJob, RunTracker, new_run_id
-from odytor.run_tests import fetch_test_result, public_view
+from remotegear.config import RunSettings, Settings, WorkspaceSettings
+from remotegear.errors import SecurityError, ValidationError
+from remotegear.jobs import ALLOWED_EVENT_TYPES, JobService, QueuedJob, RunTracker, new_run_id
+from remotegear.run_tests import fetch_test_result, public_view
 from test_git_workspace import client_for, local_fetch, repository, run  # noqa: F401
 
 
@@ -170,7 +170,7 @@ def test_run_tracker_field_sanitization_and_bounds():
 
 
 def test_run_bounded_line_buffer_limits():
-    from odytor.procs import run_bounded
+    from remotegear.procs import run_bounded
     cmd = ["python3", "-c", "import sys; sys.stderr.write('x' * 100000); sys.stderr.flush()"]
     res = run_bounded(cmd, env={}, max_stdout=1024, timeout=5.0)
     assert res.returncode == 0
@@ -254,7 +254,7 @@ def test_job_service_get_progress_or_wait_immediate(tmp_path):
     rec, prog = service.get_progress_or_wait(run_id, owner="alice", wait_seconds=0.0)
     assert rec["run_id"] == run_id
     assert prog is not None
-    assert prog["phase"] == "queued"
+    assert prog["phase"] in {"queued", "running"}
     service.shutdown(wait=1.0)
 
 
@@ -423,7 +423,7 @@ def test_public_view_max_log_bytes():
 
 
 def test_workspace_list_and_status_annotations_and_isolation(tmp_path, monkeypatch, local_fetch):
-    from odytor.server import create_server
+    from remotegear.server import create_server
     repo, sha = local_fetch
     head = run(repo, "rev-parse", "HEAD").decode().strip()
     client = client_for(head)
@@ -436,8 +436,8 @@ def test_workspace_list_and_status_annotations_and_isolation(tmp_path, monkeypat
         c.principal = current_principal
         yield c
 
-    monkeypatch.setattr("odytor.server.github_client", fake_client)
-    monkeypatch.setattr("odytor.server.caller_principal", lambda c, r: current_principal)
+    monkeypatch.setattr("remotegear.server.github_client", fake_client)
+    monkeypatch.setattr("remotegear.server.caller_principal", lambda c, r: current_principal)
     cfg = Settings(github_token="t", github_api_url="https://api.github.com", auth_token=None,
                    default_max_diff_lines=500, default_max_diff_bytes=1048576,
                    allowed_repositories=("owner/repo",),

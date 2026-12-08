@@ -5,17 +5,17 @@ import sys
 import pytest
 from pathlib import Path
 
-from odytor import browser_spec, profile, jobs
-from odytor.browser_driver import AppPreflightError, Server, _clean_env
-from odytor.browser import submit_browser_run
-from odytor.jobs import classify_browser, QueuedJob, new_run_id
-from odytor.sandbox import validate_header, RunnerConfig
+from remotegear import browser_spec, profile, jobs
+from remotegear.browser_driver import AppPreflightError, Server, _clean_env
+from remotegear.browser import submit_browser_run
+from remotegear.jobs import classify_browser, QueuedJob, new_run_id
+from remotegear.sandbox import validate_header, RunnerConfig
 
 
 def test_clean_env_sets_pythonpath_when_env_site_exists(tmp_path, monkeypatch):
     env_site = tmp_path / "site"
     env_site.mkdir()
-    monkeypatch.setattr("odytor.browser_driver.harness.ENV_SITE", str(env_site))
+    monkeypatch.setattr("remotegear.browser_driver.harness.ENV_SITE", str(env_site))
     env = _clean_env()
     assert env["PYTHONPATH"] == str(env_site)
 
@@ -197,7 +197,7 @@ def test_submit_browser_run_attaches_requirements_for_command_profiles(tmp_path,
         def add_pending(self, *a): pass
         def public(self, s): return s
 
-    from odytor.config import RunSettings
+    from remotegear.config import RunSettings
     cfg = RunSettings(runner_command=("echo",), policies_path=str(pol_file), data_dir=str(tmp_path / "runs"), default_timeout=60, max_timeout=300)
 
     res = submit_browser_run(

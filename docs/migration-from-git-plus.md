@@ -1,6 +1,9 @@
-# Migration from Git Plus to OdyTor
+# Migration from Git Plus (Historical)
 
-OdyTor is the canonical name of the project previously developed as Git Plus. In OdyTor `0.1.0`, the original tool names, schemas, authorization boundaries, and isolated runner protocol remain compatible while the `ODYTOR_*` configuration namespace and `odytor` / `odytor-runner` commands are standard.
+> [!NOTE]
+> The active product name is now **RemoteGear** (`Anvilary/RemoteGear`, `REMOTEGEAR_*`). For current upgrade instructions covering both OdyTor and Git Plus deployments, see [docs/migration-from-odytor.md](migration-from-odytor.md).
+
+This document preserves the original Git Plus to OdyTor transition notes for historical reference. In RemoteGear `0.1.0`, `REMOTEGEAR_*` takes highest precedence, followed by `ODYTOR_*`, then `GIT_PLUS_*`, with fail-closed conflict detection when tiers disagree.
 
 ## Identity
 

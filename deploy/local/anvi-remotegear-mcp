@@ -1,0 +1,86 @@
+#!/bin/bash
+# Shared stdio launcher for the RemoteGear MCP server (one installation, used by every agent profile).
+# - GitHub credentials come from the GitHub CLI at launch time; nothing is stored or printed.
+# - The repository allowlist is fixed here: RemoteGear treats an empty allowlist as unrestricted, so it is never left to chance.
+# - stdout stays clean for the MCP protocol; diagnostics go to stderr. exec keeps signals and exit status intact.
+#
+# Install by symlinking or copying to ~/.local/bin/anvi-remotegear-mcp (or ~/.local/bin/remotegear-mcp).
+# The checkout location can be configured via REMOTEGEAR_HOME (or legacy ODYTOR_HOME); otherwise the launcher
+# automatically checks the script's repository location and common project paths.
+set -euo pipefail
+export PATH="$PATH:/usr/local/bin:/usr/bin:/bin"   # agent hosts may start us with a sparse PATH
+
+REAL_HOME="$(getent passwd "$(id -u)" | cut -d: -f6 2>/dev/null || echo "${HOME:-}")"   # agent profiles run with their own HOME
+CHECKOUT="${REMOTEGEAR_HOME:-${ODYTOR_HOME:-}}"
+if [ -z "$CHECKOUT" ]; then
+  # If the script is run from or symlinked to a checkout, resolve that directory.
+  SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+  CANDIDATE="$(cd "$(dirname "$SCRIPT_PATH")/../.." 2>/dev/null && pwd -P || true)"
+  if [ -n "$CANDIDATE" ] && { [ -x "$CANDIDATE/.venv/bin/remotegear" ] || [ -x "$CANDIDATE/.venv/bin/odytor" ] || [ -x "$CANDIDATE/.venv/bin/git-plus" ]; }; then
+    CHECKOUT="$CANDIDATE"
+  fi
+fi
+if [ -z "$CHECKOUT" ]; then
+  for candidate in \
+    "$REAL_HOME/Projects/Anvilary-Tools/Gear/RemoteGear" \
+    "$REAL_HOME/Projects/RemoteGear" \
+    "$REAL_HOME/Projects/remotegear" \
+    "$REAL_HOME/Projects/Odytor" \
+    "$REAL_HOME/Projects/odytor"; do
+    if [ -x "$candidate/.venv/bin/remotegear" ] || [ -x "$candidate/.venv/bin/odytor" ] || [ -x "$candidate/.venv/bin/git-plus" ]; then
+      CHECKOUT="$candidate"
+      break
+    fi
+  done
+fi
+CHECKOUT="${CHECKOUT:-$REAL_HOME/Projects/RemoteGear}"
+ALLOWED_REPOSITORIES="Anvilary/*,owner/repo"
+
+fail() { echo "anvi-remotegear-mcp: $*" >&2; exit 1; }
+
+# Canonical command with fallback for installations that have not been reinstalled yet.
+EXE="$CHECKOUT/.venv/bin/remotegear"
+[ -x "$EXE" ] || EXE="$CHECKOUT/.venv/bin/odytor"
+[ -x "$EXE" ] || EXE="$CHECKOUT/.venv/bin/git-plus"
+[ -x "$EXE" ] || fail "RemoteGear executable not found in $CHECKOUT/.venv/bin (set REMOTEGEAR_HOME to your checkout directory)"
+GH="$(command -v gh || true)"; [ -n "$GH" ] || fail "GitHub CLI (gh) not found"
+
+# Non-interactive, profile-independent GitHub CLI authentication.
+export GH_CONFIG_DIR="$REAL_HOME/.config/gh" GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
+USER_BUS="/run/user/$(id -u)/bus"
+if [ -S "$USER_BUS" ]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$USER_BUS"; fi
+unset GNOME_KEYRING_CONTROL
+TOKEN="$(timeout 15 "$GH" auth token --hostname github.com </dev/null 2>/dev/null)" || fail "GitHub CLI is not authenticated or its keyring is unavailable (run: gh auth login)"
+[ -n "$TOKEN" ] || fail "GitHub CLI returned no token"
+
+# Local stdio mode uses exactly this credential: drop anything that could select another auth path, under any spelling.
+unset GH_TOKEN
+for suffix in AUTH_TOKEN SERVER_PAT SERVER_PAT_LOGIN SERVER_PAT_REPOSITORY ODYSSEUS_PAT ODYSSEUS_PAT_LOGIN GITHUB_CLIENT_ID \
+              GITHUB_CLIENT_SECRET OAUTH_SIGNING_KEY PUBLIC_URL ALLOWED_GITHUB_USERS ALLOWED_REPOSITORIES; do
+  unset "REMOTEGEAR_$suffix" "ODYTOR_$suffix" "GIT_PLUS_$suffix"
+done
+unset ODYTOR_WORKSPACE_ALLOW_PUBLISH_APPLY GIT_PLUS_WORKSPACE_ALLOW_PUBLISH_APPLY
+for suffix in TEST_DATA_DIR WORKSPACE_DIR ARTIFACT_DIR TEST_RUNNER_COMMAND TEST_POLICIES; do
+  unset "ODYTOR_$suffix" "GIT_PLUS_$suffix"
+done
+export GITHUB_TOKEN="$TOKEN"
+unset TOKEN
+# Set all spellings to the identical allowlist so mixed-version installations remain fail-closed and conflict-free.
+export REMOTEGEAR_ALLOWED_REPOSITORIES="$ALLOWED_REPOSITORIES" \
+       ODYTOR_ALLOWED_REPOSITORIES="$ALLOWED_REPOSITORIES" \
+       GIT_PLUS_ALLOWED_REPOSITORIES="$ALLOWED_REPOSITORIES"
+
+SHARE_DIR="$REAL_HOME/.local/share/remotegear"
+if [ ! -d "$SHARE_DIR" ] && [ -d "$REAL_HOME/.local/share/odytor" ]; then
+  SHARE_DIR="$REAL_HOME/.local/share/odytor"
+fi
+
+if [ -z "${REMOTEGEAR_TEST_RUNNER_COMMAND:-}" ] && [ -f "$SHARE_DIR/runner-ssh/runner_key" ] && [ -f "$SHARE_DIR/policies/policy.toml" ] && [ -n "${REMOTEGEAR_RUNNER_SSH_TARGET:-}" ]; then
+  export REMOTEGEAR_TEST_RUNNER_COMMAND='["ssh","-T","-i","'"$SHARE_DIR"'/runner-ssh/runner_key","-o","IdentitiesOnly=yes","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","UserKnownHostsFile='"$SHARE_DIR"'/runner-ssh/known_hosts","-o","ConnectTimeout=10","-o","ServerAliveInterval=15","-o","ServerAliveCountMax=3","'"$REMOTEGEAR_RUNNER_SSH_TARGET"'"]'
+  export REMOTEGEAR_TEST_POLICIES="${REMOTEGEAR_TEST_POLICIES:-$SHARE_DIR/policies/policy.toml}"
+fi
+export REMOTEGEAR_TEST_DATA_DIR="${REMOTEGEAR_TEST_DATA_DIR:-$SHARE_DIR/test-data}"
+export REMOTEGEAR_WORKSPACE_DIR="${REMOTEGEAR_WORKSPACE_DIR:-$SHARE_DIR/workspaces}"
+export REMOTEGEAR_ARTIFACT_DIR="${REMOTEGEAR_ARTIFACT_DIR:-$SHARE_DIR/artifacts}"
+
+exec "$EXE" --transport stdio "$@"
