@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && make -C /tmp/pgvector-src OPTFLAGS="" PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config install \
     && rm -rf /tmp/pgvector.tar.gz /tmp/pgvector-src
 
-RUN pip install --no-cache-dir --break-system-packages "playwright==1.63.0" "ruff" "mypy" "build" && \
+RUN pip install --no-cache-dir --break-system-packages "playwright==1.63.0" "ruff" "mypy" "ty" "build" "uv" "setuptools" "wheel" && \
     python -c "from importlib.metadata import version; print('playwright', version('playwright'))"
 
 COPY --from=docker.io/library/node:22-bookworm-slim@sha256:47725aca53d3295ec2d3be8f62726599b3033cc262edc2c7e429909b3ac599fc /usr/local/bin/node /usr/local/bin/node

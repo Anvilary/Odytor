@@ -9,8 +9,8 @@ unprivileged user, resource limits, and a source tree that arrives as a credenti
 
 1. The exact current workspace tree is exported and sent to the runner (`expected_version` must match).
 2. In a fresh container the driver serves the tree on `127.0.0.1` (a static directory, or an operator-approved
-   command), waits for readiness, and launches Chromium with a fresh context: fixed viewport, locale, timezone and
-   color scheme, service workers blocked, downloads refused, no permissions.
+   command selected via optional `app_profile`, supporting `cwd`, `env`, disposable `postgres`/`redis` `services`, and prepared Python/Node dependency environments), waits for readiness, and launches Chromium with a fresh context: fixed viewport, locale, timezone and
+   color scheme, service workers blocked, downloads refused, no permissions. On command startup failures, sanitized `server_log` tails are returned alongside `failure`.
 3. The typed steps run in order. A failing step stops the run; the driver still captures a failure screenshot and a
    final snapshot.
 4. Evidence is reported back; screenshots and the optional trace become artifacts.

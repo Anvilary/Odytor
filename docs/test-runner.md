@@ -100,11 +100,7 @@ test_dirs = ["tests"]
 requirements = "owner-repo.requirements.txt"   # approved pins only
 ```
 
-The approved requirements are the only dependency source. They must pin `pytest` and otherwise contain only
-`name==version` lines (optional `--hash`, optional environment marker). URLs, paths, editable installs, `-r`,
-index options and unpinned requirements are rejected. Contributor manifests are never used; pin the
-transitive closure (with hashes, if desired) so rebuilds are reproducible. Packages install with
-`pip --only-binary=:all:`, so no sdist build code runs.
+The approved dependency source can be configured either via a traditional pinned `requirements` file or via `[repos."owner/repo".python-deps]` (using policy-pinned `lockfile` + `pyproject`, `source = "repo"` with repository `pyproject.toml` + `uv.lock`, `groups`, `extras`, `allow_source_distributions`, `allowed_sdist_packages`, `manager`, and `python_version`). Requirements files must pin `pytest` (when `python-pytest` is enabled) and contain only `name==version` lines (optional `--hash`, optional environment marker); URLs, paths, editable installs, `-r`, index options, and unpinned requirements are rejected. Wheel-only installation (`--only-binary=:all:` / `--only-binary :all:`) is the conservative default; source distributions require explicit `allow_source_distributions = true` in trusted policy (and can be scoped to `allowed_sdist_packages = [...]` while keeping all other packages wheel-only). Approved PEP 517 build tools for `python-build` can be pinned separately via `[repos."owner/repo".python-build].build_requirements`. Failed dependency preparations preserve full sanitized logs in the retrievable `prep.log` artifact and retain the terminal installer error in `error_summary` / `output_tail`.
 
 Runner (`remotegear-runner`, environment of the runner account):
 
@@ -133,7 +129,7 @@ size and cumulative hit/miss counters.
 
 ### Approved dependency policies (`deploy/policies/`)
 
-`deploy/policies/` contains example maintainer policy configuration (`policy.toml`) and approved requirement files (`example-webapp.requirements.txt`, `smoke-test.requirements.txt`). They are the only dependency source for `python-pytest`: a PR cannot add, change, or remove dependencies through its own manifest files. For production use, generate a full transitive closure pinned with `name==version` and `--hash=sha256:...` for your target runner platform so pip enforces hash-checking mode with `--only-binary=:all:`. To update a repository's approved dependencies, regenerate its requirements file from a reviewed base branch, inspect the diff, and replace it; the new digest produces a new cache key and the old environment ages out.
+`deploy/policies/` contains example maintainer policy configuration (`policy.toml`) and approved requirement files (`example-webapp.requirements.txt`, `smoke-test.requirements.txt`). They are the only dependency source for `python-pytest`: a PR cannot add, change, or remove dependencies through its own manifest files. For production use, generate a full transitive closure pinned with `name==version` and `--hash=sha256:...` (either via a pinned requirements file or `[repos."owner/repo".python-deps]` referencing `pyproject.toml` + `uv.lock`) for your target runner platform so pip or uv enforces hash-checking mode. To update a repository's approved dependencies, regenerate its requirements or lockfile from a reviewed base branch, inspect the diff, and replace it (or authorize `source = "repo"` with `[python-deps]` against hashed `uv.lock`); the new digest produces a new cache key and the old environment ages out.
 
 ## Cleanup and storage
 
@@ -196,7 +192,7 @@ On the RemoteGear host (not the runner): create a dedicated key (`ssh-keygen -t 
 `REMOTEGEAR_TEST_RUNNER_COMMAND` as above, `REMOTEGEAR_TEST_POLICIES` and `REMOTEGEAR_TEST_DATA_DIR`, and review every
 policy requirements file. Do not put the SSH key material in the command line or logs; the command names files.
 
-Dependency preparation (the only step with network) runs `pip --only-binary=:all:` for pins from the maintainer
+Dependency preparation (the only step with network) installs pins from the maintainer policy or validated hashed `uv.lock` using strict wheel-only mode by default (or per-package `--no-binary` / `--prefer-binary` only when explicitly authorized by `allow_source_distributions = true`), validates interpreter compatibility against `requires-python` / `python_version`, and preserves complete sanitized `prep.log` diagnostics on failure.
 policy, never from a contributor branch. It runs as container root, which is the unprivileged `gp-runner` user
 through the user namespace, so the environment files belong to the runner account and are mounted read-only
 into test jobs. Prefer hash-pinned requirements and a package mirror (`REMOTEGEAR_RUNNER_PIP_INDEX_URL`) in production.

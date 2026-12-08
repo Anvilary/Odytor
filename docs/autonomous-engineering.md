@@ -27,7 +27,9 @@ RemoteGear supports full-stack remote software engineering inside rootless, netw
 
 4. **Context-Efficient Inspection and Readiness Diagnostics**:
    - `workspace_read(file_ranges=[...])`, `workspace_read(file_kind="stat", paths=[...])`, `workspace_tree(include_symbols=true)`, multi-pattern paginated `workspace_search(patterns=[...], offset=...)`, checkpoint-to-checkpoint `workspace_diff(against=..., target=...)`, combined `workspace_status`, and `test_result(failures_only=true)`.
-   - `remotegear_capabilities(repo="owner/repo", probe_runner=true)` returns an 8-dimension `engineering_readiness` summary (`code_inspection`, `editing`, `unit_testing`, `integration_testing`, `building`, `application_launch`, `browser_testing`, `incremental_publication`).
+   - `remotegear_capabilities(repo="owner/repo", probe_runner=true)` returns an `engineering_readiness` summary covering `code_inspection`, `editing`, `dependency_preparation`, `unit_testing`, `integration_testing`, `building`, `application_launch`, `browser_testing`, and `incremental_publication`, along with `available_pythons` and `verification_summary` separating policy/runner readiness from verified dependency environments and workflows.
+   - `python-deps` supports both policy-approved `requirements` files and deterministic `pyproject.toml` + `uv.lock` workflows (`groups`, `extras`, `manager = "auto"|"uv"|"pip"`, wheel-only default with opt-in `allow_source_distributions` + optional `allowed_sdist_packages`, `python_version`, and `requires-python` enforcement), plus policy-pinned `[python-build].build_requirements` and full sanitized setup logs (`prep.log`) on setup failures.
+   - `python-pytest` accepts bounded safe `extra_args` (such as `--no-cov`, `-q`, `-x`, `-k`, `-m`), `python-typecheck` supports `tool = "ty" | "pyright" | "mypy"` and `needs_env = true`, and `browser_run(..., app_profile=...)` selects named application launchers configured with custom `cwd`, `env`, and disposable `services`.
 
 ## 2. Deployment Configuration
 
