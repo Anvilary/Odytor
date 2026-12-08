@@ -277,3 +277,35 @@ config = "e2e/playwright.config.ts"
     path.write_text(content.replace('template = "browser"', 'template = "browser"\nrequirements = "pins.txt"'))
     with pytest.raises(ProfileError, match="only enable browser profiles"):
         load_policies(path)
+
+    # Explicit maintainer opt-in allows full engineering capabilities on an owner wildcard
+    (tmp_path / "pins.txt").write_text("pytest==8.3.5\n")
+    opt_in = """
+[repos."org/*"]
+allow_owner_wildcard_execution = true
+profile = "python-pytest"
+test_dirs = ["tests"]
+requirements = "pins.txt"
+profiles = ["python-pytest", "python-lint", "python-typecheck", "python-build", "python-syntax", "sandbox-exec", "browser-playwright"]
+[repos."org/*".sandbox-exec]
+enabled = true
+command_families = ["python"]
+needs_env = true
+[repos."org/*".publish]
+allow_existing_branch_publish = true
+allowed_branch_prefixes = ["feature/"]
+protected_branches = ["main"]
+[repos."org/exact-node"]
+profile = "node-syntax"
+inherit_browser = true
+"""
+    path.write_text(opt_in)
+    loaded = load_policies(path)
+    wild = loaded.get("org/any-repo")
+    assert wild.repo == "org/*"
+    assert "python-pytest" in wild.profiles and "sandbox-exec" in wild.profiles and "browser-playwright" in wild.profiles
+    assert wild.extra["publish"]["allow_existing_branch_publish"] is True
+    # inherit_browser must ONLY inherit browser profiles, never sandbox-exec or python-pytest
+    exact = loaded.get("org/exact-node")
+    assert "browser-playwright" in exact.profiles
+    assert "sandbox-exec" not in exact.profiles and "python-pytest" not in exact.profiles

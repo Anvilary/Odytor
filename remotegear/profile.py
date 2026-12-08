@@ -1023,14 +1023,21 @@ def load_policies(path: str | Path) -> RepoPolicies:
         enabled = entry.get("profiles", [])
         if not isinstance(enabled, list) or any(not isinstance(p, str) or p not in PROFILES for p in enabled):
             raise ProfileError(f"Invalid enabled profiles for {repo}.")
-        if owner_default and (
-            set(entry) - {"template", "profile", "test_dirs", "profiles", BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE}
+        owner_exec_opt_in = entry.get("allow_owner_wildcard_execution", False)
+        if "allow_owner_wildcard_execution" in entry:
+            if not owner_default or type(owner_exec_opt_in) is not bool:
+                raise ProfileError(f"allow_owner_wildcard_execution must be boolean and is only valid on owner policies ({repo}).")
+        if owner_default and not owner_exec_opt_in and (
+            set(entry) - {"template", "profile", "test_dirs", "profiles", BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, "allow_owner_wildcard_execution"}
             or profile not in {BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE}
             or any(p not in {BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE} for p in enabled)
             or BROWSER_PROFILE in entry
             or any(k in entry.get(PLAYWRIGHT_SPEC_PROFILE, {}) for k in ("launcher", "needs_env", "suites"))
         ):
-            raise ProfileError(f"Owner policy {repo} may only enable browser profiles without custom launchers or dependency preparation.")
+            raise ProfileError(
+                f"Owner policy {repo} may only enable browser profiles without custom launchers or dependency preparation "
+                f"(set allow_owner_wildcard_execution = true to explicitly opt in)."
+            )
         if profile not in PROFILES:
             raise ProfileError(f"Unknown profile '{profile}' for {repo}.")
         dirs = entry.get("test_dirs", ["tests"])
@@ -1383,6 +1390,7 @@ def load_policies(path: str | Path) -> RepoPolicies:
             extra["node-deps"] = nd_spec
         if inherited is not None:
             for enabled_profile in inherited.profiles:
-                extra.setdefault(enabled_profile, inherited.extra.get(enabled_profile, {}))
+                if enabled_profile in {BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE}:
+                    extra.setdefault(enabled_profile, inherited.extra.get(enabled_profile, {}))
         policies[repo.casefold()] = RepoPolicy(repo, profile, tuple(roots), text, requirements_digest(text), extra)
     return policies
