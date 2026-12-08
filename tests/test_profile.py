@@ -76,10 +76,11 @@ def test_requirements_reject_unsafe_lines(line):
 
 
 def test_requirements_must_pin_pytest_and_stay_bounded():
+    from remotegear.profile import MAX_REQUIREMENT_LINES
     with pytest.raises(ProfileError):
         validate_requirements('attrs==23.1.0\n')
     with pytest.raises(ProfileError):
-        validate_requirements('pytest==8.3.5\n' + 'a==1\n' * 600)
+        validate_requirements('pytest==8.3.5\n' + 'a==1\n' * (MAX_REQUIREMENT_LINES + 50))
 
 
 def test_policy_file(tmp_path):

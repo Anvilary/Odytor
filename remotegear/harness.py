@@ -316,17 +316,71 @@ class _ProgressTap:
             self.buf.clear()
 
 
-def _attach_log_artifact(report):
-    """When the report's log snippets are not the whole log, keep a bounded copy as an artifact that can be fetched."""
-    candidates = [lg for lg in _LOGS if lg.total > len(lg.head) + len(b"".join(lg.tail)[-LOG_TAIL:])]
-    if not candidates or isinstance(report.get("artifacts"), list) and any(a.get("name") == "run.log" for a in report["artifacts"]):
+def _attach_log_artifact(report, *, name="run.log", always=False):
+    """When the report's log snippets are not the whole log (or always on setup failure), keep a bounded copy as an artifact."""
+    if always:
+        candidates = [lg for lg in _LOGS if lg.total > 0]
+    else:
+        candidates = [lg for lg in _LOGS if lg.total > len(lg.head) + len(b"".join(lg.tail)[-LOG_TAIL:])]
+    if not candidates or isinstance(report.get("artifacts"), list) and any(a.get("name") == name for a in report["artifacts"]):
         return
     log = max(candidates, key=lambda lg: lg.total)
     data, complete = log.retained()
-    report.setdefault("artifacts", []).append({"name": "run.log", "kind": "log", "b64": base64.b64encode(data).decode("ascii")})
+    report.setdefault("artifacts", []).append({"name": name, "kind": "log", "b64": base64.b64encode(data).decode("ascii")})
     if isinstance(report.get("log"), dict):
         report["log"]["retained_bytes"] = len(data)
         report["log"]["retained_complete"] = complete
+
+
+def _prepend_env_site_paths(env):
+    path_parts = []
+    site_bin = os.path.join(ENV_SITE, "bin")
+    if os.path.isdir(site_bin):
+        path_parts.append(site_bin)
+    if env.get("PATH"):
+        path_parts.append(env["PATH"])
+    env["PATH"] = ":".join(path_parts) if path_parts else "/usr/local/bin:/usr/bin:/bin"
+
+
+def _resolve_python_executable(spec):
+    exe = spec.get("python_executable")
+    if isinstance(exe, str) and exe and os.path.isfile(exe):
+        return exe
+    return sys.executable
+
+
+def _apply_python_executable(argv, py_exe):
+    if not argv or py_exe == sys.executable:
+        return list(argv)
+    out = list(argv)
+    if out[0] in {"python", "python3"}:
+        out[0] = py_exe
+    return out
+
+
+def _extract_terminal_error(text, max_chars=1200):
+    """Extract the actionable terminal error lines from installer or runner output, keeping the end."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    error_indices = [
+        i for i, ln in enumerate(lines)
+        if any(tok in ln for tok in (
+            "ERROR:", "error:", "npm error", "ERR_PNPM", "Traceback (most recent call last):",
+            "ModuleNotFoundError:", "ImportError:", "SyntaxError:", "No matching distribution",
+            "Could not find a version", "ResolutionImpossible", "fatal:",
+        ))
+    ]
+    if error_indices:
+        start = max(0, error_indices[-1] - 3)
+        snippet = "\n".join(lines[start:]).strip()
+        if len(snippet) <= max_chars:
+            return snippet
+        return "...\n" + snippet[-(max_chars - 4):]
+    tail = "\n".join(lines[-20:]).strip()
+    if len(tail) <= max_chars:
+        return tail
+    return "...\n" + tail[-(max_chars - 4):]
 
 
 def _run_tests(spec):
@@ -340,15 +394,30 @@ def _run_tests(spec):
     except Exception as exc:
         report["error"] = {"stage": "extract", "message": f"{type(exc).__name__}: {exc}"[:400]}
         return report
+    py_exe = _resolve_python_executable(spec)
+    src_dir = os.path.join(WORK, "src")
+    py_path_parts = [ENV_SITE, INPUT]
+    if os.path.isdir(src_dir):
+        py_path_parts.append(src_dir)
+    py_path_parts.append(WORK)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
-           "LANG": "C.UTF-8", "PYTHONPATH": f"{ENV_SITE}:{INPUT}", "PYTHONDONTWRITEBYTECODE": "1",
+           "LANG": "C.UTF-8", "PYTHONPATH": ":".join(py_path_parts), "PYTHONDONTWRITEBYTECODE": "1",
            "PYTHONUNBUFFERED": "1", "REMOTEGEAR_EVENTS": EVENTS, "REMOTEGEAR_STREAM_EVENTS": "1",
            "ODYTOR_EVENTS": EVENTS, "ODYTOR_STREAM_EVENTS": "1"}
+    _prepend_env_site_paths(env)
+    if isinstance(spec.get("env"), dict):
+        for k, v in spec["env"].items():
+            if isinstance(k, str) and isinstance(v, str):
+                if k == "PYTHONPATH":
+                    env["PYTHONPATH"] = f"{v}:{env['PYTHONPATH']}"
+                else:
+                    env[k] = v
     log, started = _Log(), time.monotonic()
-    report["argv"] = spec["argv"]
+    argv = _apply_python_executable(spec["argv"], py_exe)
+    report["argv"] = argv
     _emit_progress(type="phase", phase="collecting", message="Collecting pytest tests")
     try:
-        proc = subprocess.Popen(spec["argv"], cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(argv, cwd=WORK, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
         report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
@@ -642,31 +711,92 @@ def _egress_proxy_relay(sock_path="/proxy/egress.sock"):
 
 
 def _prep(spec):
-    report = {"harness": 1, "kind": "prep", "python": platform.python_version(), "machine": platform.machine()}
+    py_exe = _resolve_python_executable(spec)
+    py_ver = platform.python_version()
+    if py_exe != sys.executable:
+        with contextlib.suppress(Exception):
+            vp = subprocess.run([py_exe, "-c", "import platform;print(platform.python_version())"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+            if vp.returncode == 0 and vp.stdout.decode().strip():
+                py_ver = vp.stdout.decode().strip()
+    only_binary = bool(spec.get("only_binary", True))
+    allowed_sdist = [
+        re.sub(r"[-_.]+", "-", str(p)).lower()
+        for p in (spec.get("allowed_sdist_packages") or ())
+        if isinstance(p, str) and p.strip()
+    ]
+    req_mgr = spec.get("manager", "auto")
+    uv_bin = shutil.which("uv")
+    use_uv = (req_mgr == "uv" and bool(uv_bin)) or (req_mgr == "auto" and bool(uv_bin) and spec.get("prefer_uv", True))
+    manager = "uv" if use_uv else "pip"
+    req_path = os.path.join(INPUT, "requirements.txt")
+    if use_uv:
+        if only_binary:
+            bin_flags = ["--only-binary", ":all:"]
+        elif allowed_sdist:
+            bin_flags = ["--only-binary", ":all:", *(arg for pkg in allowed_sdist for arg in ("--no-binary", pkg))]
+        else:
+            bin_flags = []
+        install = [uv_bin, "pip", "install", "--python", py_exe, "--target", ENV_SITE, "--no-cache",
+                   *bin_flags, "-r", req_path]
+    else:
+        if only_binary:
+            bin_flags = ["--only-binary=:all:"]
+        elif allowed_sdist:
+            bin_flags = ["--only-binary=:all:", f"--no-binary={','.join(allowed_sdist)}"]
+        else:
+            bin_flags = ["--prefer-binary"]
+        install = [py_exe, "-m", "pip", "install", *bin_flags, "--target", ENV_SITE, "-r", req_path]
+    report = {
+        "harness": 1, "kind": "prep", "phase": "preparing_python_dependencies",
+        "python": py_ver, "interpreter_path": py_exe, "machine": platform.machine(),
+        "manager": manager, "only_binary": only_binary, "allowed_sdist_packages": allowed_sdist, "command": install,
+    }
     os.makedirs("/tmp/home", exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.startswith("PIP_") or k in {"PATH", "LANG"}}
     env.update(HOME="/tmp/home", TMPDIR="/tmp", PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1")
-    install = [sys.executable, "-m", "pip", "install", "--only-binary=:all:", "--target", ENV_SITE,
-               "-r", os.path.join(INPUT, "requirements.txt")]
-    output = b""
+    if use_uv and env.get("PIP_INDEX_URL"):
+        env["UV_DEFAULT_INDEX"] = env["PIP_INDEX_URL"]
+    log = _Log()
+    code = 1
     try:
         with _egress_proxy_relay() as proxy_url:
             if proxy_url:
                 env.update(HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url, http_proxy=proxy_url, https_proxy=proxy_url, NO_PROXY="", no_proxy="")
             result = subprocess.run(install, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, timeout=spec["timeout"])
-        output, code = result.stdout, result.returncode
-        if code == 0:
-            check = subprocess.run([sys.executable, "-m", "pytest", "--version"],
+        out_bytes = result.stdout or b""
+        log.feed(out_bytes)
+        code = result.returncode
+        if code == 0 and spec.get("require_pytest", True):
+            report["phase"] = "verifying_python_environment"
+            check = subprocess.run([py_exe, "-m", "pytest", "--version"],
                                    env={**env, "PYTHONPATH": ENV_SITE}, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-            output += check.stdout
+            chk_bytes = check.stdout or b""
+            log.feed(chk_bytes)
             code = check.returncode
+            if code != 0:
+                report["command"] = [py_exe, "-m", "pytest", "--version"]
+        if code == 0:
+            subprocess.run(["chmod", "-R", "a+rX", ENV_SITE], check=False, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         report["exit"] = code
+    except OSError as exc:
+        err_b = f"{type(exc).__name__}: {exc}\n".encode("utf-8", "replace")
+        log.feed(err_b)
+        report["exit"] = 127
     except subprocess.TimeoutExpired as exc:
-        output = exc.stdout or b""
+        out_bytes = exc.stdout or b""
+        log.feed(out_bytes)
         report["exit"], report["timed_out"] = None, True
-    report["output_tail"] = output[-4096:].decode("utf-8", "replace")
+    rendered = log.render()
+    report["log"] = rendered
+    report["output_tail"] = rendered["tail"][-4096:] if rendered["tail"] else rendered["head"][-4096:]
+    if report.get("exit") != 0 or report.get("timed_out"):
+        full_tail = (rendered["head"] + "\n" + rendered["tail"]).strip() if rendered["truncated"] else (rendered["head"] + rendered["tail"])
+        report["error_summary"] = _extract_terminal_error(full_tail)
+        _attach_log_artifact(report, name="prep.log", always=True)
     return report
 
 
@@ -696,12 +826,24 @@ def _parse_diagnostics(text, max_items=50):
 
 
 def _prep_node(spec):
-    report = {"harness": 1, "kind": "prep_node", "manager": spec.get("manager", "npm"), "machine": platform.machine()}
+    mgr = spec.get("manager", "npm")
+    allow_scripts = bool(spec.get("allow_lifecycle_scripts", False))
+    if mgr == "pnpm":
+        argv = ["pnpm", "install", "--frozen-lockfile", "--store-dir=/tmp/pnpm-store", "--node-linker=hoisted"]
+        if not allow_scripts:
+            argv.append("--ignore-scripts")
+    else:
+        argv = ["npm", "ci", "--no-audit", "--no-fund"]
+        if not allow_scripts:
+            argv.append("--ignore-scripts")
+    report = {
+        "harness": 1, "kind": "prep_node", "phase": "preparing_node_dependencies",
+        "manager": mgr, "machine": platform.machine(), "command": argv,
+    }
     os.makedirs("/tmp/home", exist_ok=True)
     work = "/tmp/node-prep"
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work, exist_ok=True)
-    mgr = spec.get("manager", "npm")
     lock_name = spec.get("lockfile_name") or ("pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json")
     shutil.copyfile(os.path.join(INPUT, "package.json"), os.path.join(work, "package.json"))
     shutil.copyfile(os.path.join(INPUT, lock_name), os.path.join(work, lock_name))
@@ -718,16 +860,7 @@ def _prep_node(spec):
     )
     if spec.get("registry_url"):
         env["npm_config_registry"] = spec["registry_url"]
-    allow_scripts = bool(spec.get("allow_lifecycle_scripts", False))
-    if mgr == "pnpm":
-        argv = ["pnpm", "install", "--frozen-lockfile", "--store-dir=/tmp/pnpm-store", "--node-linker=hoisted"]
-        if not allow_scripts:
-            argv.append("--ignore-scripts")
-    else:
-        argv = ["npm", "ci", "--no-audit", "--no-fund"]
-        if not allow_scripts:
-            argv.append("--ignore-scripts")
-    output = b""
+    log = _Log()
     try:
         with _egress_proxy_relay() as proxy_url:
             if proxy_url:
@@ -738,7 +871,8 @@ def _prep_node(spec):
                 )
             result = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=spec["timeout"])
-        output, code = result.stdout, result.returncode
+        out_bytes, code = result.stdout or b"", result.returncode
+        log.feed(out_bytes)
         src_nm = os.path.join(work, "node_modules")
         dst_nm = "/opt/env/node_modules"
         if code == 0 and os.path.isdir(src_nm):
@@ -757,11 +891,17 @@ def _prep_node(spec):
         report["exit"] = code
     except OSError as exc:
         report["exit"] = 127
-        output = str(exc).encode("utf-8", "replace")
+        log.feed(str(exc).encode("utf-8", "replace"))
     except subprocess.TimeoutExpired as exc:
-        output = exc.stdout or b""
+        log.feed(exc.stdout or b"")
         report["exit"], report["timed_out"] = None, True
-    report["output_tail"] = output[-4096:].decode("utf-8", "replace")
+    rendered = log.render()
+    report["log"] = rendered
+    report["output_tail"] = rendered["tail"][-4096:] if rendered["tail"] else rendered["head"][-4096:]
+    if report.get("exit") != 0 or report.get("timed_out"):
+        full_tail = (rendered["head"] + "\n" + rendered["tail"]).strip() if rendered["truncated"] else (rendered["head"] + rendered["tail"])
+        report["error_summary"] = _extract_terminal_error(full_tail)
+        _attach_log_artifact(report, name="prep.log", always=True)
     return report
 
 
@@ -1091,12 +1231,18 @@ def _run_cmd(spec):
         report["error"] = {"stage": "extract", "message": f"{type(exc).__name__}: {exc}"[:400]}
         return report
 
+    py_exe = _resolve_python_executable(spec)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
            "LANG": "C.UTF-8", "CI": "1", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
+    _prepend_env_site_paths(env)
+    src_dir = os.path.join(WORK, "src")
+    py_parts = []
     if os.path.isdir(ENV_SITE):
-        env["PYTHONPATH"] = f"{ENV_SITE}:{WORK}"
-    else:
-        env["PYTHONPATH"] = WORK
+        py_parts.append(ENV_SITE)
+    if os.path.isdir(src_dir):
+        py_parts.append(src_dir)
+    py_parts.append(WORK)
+    env["PYTHONPATH"] = ":".join(py_parts)
 
     if os.path.isdir("/tmp/build-cache"):
         env["XDG_CACHE_HOME"] = "/tmp/build-cache"
@@ -1140,8 +1286,9 @@ def _run_cmd(spec):
         step_specs = [{"name": "command", "argv": spec["argv"], "cwd": rel_cwd, "env": {}, "continue_on_error": False}]
 
     combined_log, stdout_log, stderr_log = _Log(), _Log(), _Log()
-    report["argv"] = spec["argv"]
+    report["argv"] = _apply_python_executable(spec["argv"], py_exe)
     report["cwd"] = rel_cwd
+    report["executed_env_keys"] = sorted(set(env.keys()) | set(services.env_overrides.keys()))
     step_results = []
     final_exit = 0
     timed_out = False
@@ -1194,7 +1341,7 @@ def _run_cmd(spec):
                             st_env["PYTHONPATH"] = f"{v}:{st_env['PYTHONPATH']}" if st_env.get("PYTHONPATH") else v
                         else:
                             st_env[k] = v
-            st_argv = st["argv"]
+            st_argv = _apply_python_executable(st["argv"], py_exe)
             st_name = st.get("name") or f"step-{idx + 1}"
             st_started = time.monotonic()
             _emit_progress(type="phase", phase="executing", message=f"Running {spec.get('profile') or 'command'}: {st_name}")
@@ -1273,6 +1420,7 @@ def _run_cmd(spec):
 
     rendered_log = combined_log.render()
     diagnostics = _parse_diagnostics(rendered_log.get("tail", "") + "\n" + rendered_log.get("head", ""))
+    report["executed_env_keys"] = sorted(env.keys())
     report.update({
         "exit": final_exit,
         "timed_out": timed_out,
@@ -1283,12 +1431,70 @@ def _run_cmd(spec):
         "diagnostics": diagnostics,
         "diagnostics_count": len(diagnostics),
     })
+    if spec.get("profile") == "python-build" and final_exit == 0 and not timed_out:
+        build_artifacts = _inspect_python_build_outputs(run_cwd, py_exe, env, combined_log)
+        if build_artifacts:
+            report["build_artifacts"] = build_artifacts
     if raw_steps:
         report["steps"] = step_results
         report["steps_total"] = len(step_specs)
         report["steps_executed"] = len(step_results)
         report["steps_passed"] = sum(1 for s in step_results if s["ok"])
     return report
+
+
+def _inspect_python_build_outputs(run_cwd: str, py_exe: str, env: dict[str, str], combined_log: _Log) -> list[dict]:
+    """Verify generated wheel/sdist metadata and run offline no-deps wheel install smoke test."""
+    import email.parser
+    import hashlib
+    import zipfile
+
+    dist_dir = os.path.join(run_cwd, "dist")
+    if not os.path.isdir(dist_dir):
+        return []
+    artifacts: list[dict] = []
+    smoke_dir = "/tmp/rg-wheel-smoke"
+    for fname in sorted(os.listdir(dist_dir))[:16]:
+        fpath = os.path.join(dist_dir, fname)
+        if not os.path.isfile(fpath) or os.path.islink(fpath):
+            continue
+        h = hashlib.sha256()
+        with open(fpath, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        item: dict = {"name": fname, "size_bytes": os.path.getsize(fpath), "sha256": h.hexdigest()}
+        if fname.endswith(".whl"):
+            item["kind"] = "wheel"
+            with contextlib.suppress(Exception):
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                    if meta_names:
+                        parsed = email.parser.Parser().parsestr(zf.read(meta_names[0]).decode("utf-8", "replace"))
+                        item["package_name"] = parsed.get("Name", "")
+                        item["version"] = parsed.get("Version", "")
+            shutil.rmtree(smoke_dir, ignore_errors=True)
+            os.makedirs(smoke_dir, exist_ok=True)
+            inst = subprocess.run(
+                [py_exe, "-m", "pip", "install", "--no-deps", "--no-index", "--target", smoke_dir, fpath],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+            )
+            if inst.returncode == 0 and item.get("package_name"):
+                chk = subprocess.run(
+                    [py_exe, "-c", f"import importlib.metadata as m; print(m.version({item['package_name']!r}))"],
+                    env={**env, "PYTHONPATH": smoke_dir}, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+                )
+                item["isolated_install_ok"] = chk.returncode == 0
+                if chk.returncode == 0:
+                    item["installed_version"] = chk.stdout.decode("utf-8", "replace").strip()
+            else:
+                item["isolated_install_ok"] = False
+            combined_log.feed(f"[python-build smoke] {fname}: ok={item.get('isolated_install_ok')} version={item.get('version')}\n".encode())
+            shutil.rmtree(smoke_dir, ignore_errors=True)
+        elif fname.endswith(".tar.gz"):
+            item["kind"] = "sdist"
+        artifacts.append(item)
+    return artifacts
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
@@ -1411,6 +1617,7 @@ def _run_playwright_spec(spec):
     }
     if os.path.exists(ENV_SITE):
         env["PYTHONPATH"] = ENV_SITE
+    _prepend_env_site_paths(env)
 
     # Write .pth into user site packages so even if run_notes_qa.py pops PYTHONPATH,
     # child Python processes (uvicorn, openai_stub) can import from ENV_SITE and WORK

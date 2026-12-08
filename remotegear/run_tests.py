@@ -20,11 +20,13 @@ from remotegear.github import GitHubClient, validate_repo, validate_sha
 from remotegear.jobs import TERMINAL, JobService, QueuedJob, new_run_id
 from remotegear.overlay import apply_overlay, validate_overlay
 from remotegear.pr_conflicts import inspect_merge
-from remotegear.profile import (BROWSER_PROFILE, NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY,
+from remotegear.profile import (BROWSER_PROFILE, MAX_PYTHON_LOCKFILE_BYTES, MAX_REQUIREMENT_BYTES,
+                                NODE_PROFILE, PLAYWRIGHT_SPEC_PROFILE, PROFILE_NAME, PROFILES, REGISTRY,
                                 REPO_TASK_PROFILE, SANDBOX_EXEC_PROFILE, ProfileError, RepoPolicy,
                                 playwright_settings_for_path,
                                 validate_node_selectors, validate_path_selectors, validate_playwright_spec_selectors,
-                                validate_sandbox_exec_request, validate_selectors, validate_task_request)
+                                validate_pytest_extra_args, validate_sandbox_exec_request, validate_selectors,
+                                validate_task_request, validate_uv_lock_spec)
 
 MODES = ("head", "prospective_merge")
 SCHEMA = 1
@@ -208,6 +210,8 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
             record["artifact"] = work.export_tree(effective, spool / "source.tar", max_bytes=cfg.max_source_bytes,
                                                   exclude_prefixes=policy.source_exclude_prefixes)
             verify_context(client, repo, number, context)
+        _apply_repo_python_deps_from_tar(spool / "source.tar", profile_fields)
+        record["requirements_sha256"] = dependency_digest(policy, profile_fields)
         if "playwright_spec" in profile_fields:
             record["playwright_spec"] = profile_fields["playwright_spec"]
         header = {"schema": 1, "job_id": run_id, "repo": repo, "profile": profile, "profile_version": PROFILES[profile],
@@ -246,16 +250,92 @@ def workspace_playwright_selectors(policy: RepoPolicy, selectors: Any, test_titl
     )
 
 
+def _python_deps_header(policy: RepoPolicy) -> dict[str, Any] | None:
+    pd = policy.extra.get("python-deps")
+    if not isinstance(pd, dict):
+        return None
+    return {
+        k: pd[k]
+        for k in ("source", "kind", "groups", "extras", "only_binary",
+                  "allow_source_distributions", "allowed_sdist_packages",
+                  "manager", "python_version", "requires_python", "require_pytest",
+                  "build_requirements_sha256", "sha256")
+        if k in pd
+    }
+
+
+def _resolve_repo_python_deps(source_tar: Path, py_deps: dict[str, Any]) -> None:
+    """Resolve and validate repository pyproject.toml + uv.lock into exported requirements before queueing."""
+    import tarfile
+
+    wanted = {"pyproject.toml": MAX_REQUIREMENT_BYTES, "uv.lock": MAX_PYTHON_LOCKFILE_BYTES}
+    found: dict[str, str] = {}
+    with tarfile.open(source_tar, "r:*") as tf:
+        for member in tf:
+            norm = member.name.lstrip("./")
+            if norm not in wanted:
+                continue
+            if not member.isreg() or member.issym() or member.islnk():
+                raise ValidationError(f"'{norm}' in source archive must be a regular file.")
+            if member.size > wanted[norm]:
+                raise ValidationError(f"'{norm}' exceeds the size limit.")
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            raw_bytes = fh.read(wanted[norm] + 1)
+            if len(raw_bytes) > wanted[norm]:
+                raise ValidationError(f"'{norm}' exceeds the size limit.")
+            try:
+                found[norm] = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValidationError(f"'{norm}' is not valid UTF-8.") from exc
+            if len(found) == 2:
+                break
+    if "pyproject.toml" not in found or "uv.lock" not in found:
+        raise ValidationError("Repository python-deps source='repo' requires both pyproject.toml and uv.lock in the workspace tree.")
+    try:
+        spec = validate_uv_lock_spec(
+            found["pyproject.toml"],
+            found["uv.lock"],
+            groups=tuple(py_deps.get("groups") or ()),
+            extras=tuple(py_deps.get("extras") or ()),
+            only_binary=py_deps.get("only_binary"),
+            allow_source_distributions=bool(py_deps.get("allow_source_distributions", False)),
+            allowed_sdist_packages=tuple(py_deps.get("allowed_sdist_packages") or ()),
+            manager=str(py_deps.get("manager", "auto")),
+            python_version=py_deps.get("python_version"),
+            require_pytest=bool(py_deps.get("require_pytest", True)),
+        )
+    except ProfileError as exc:
+        raise ValidationError(str(exc)) from exc
+    py_deps["exported_requirements"] = spec["exported_requirements"]
+    py_deps["requires_python"] = spec.get("requires_python", "")
+    py_deps["sha256"] = spec["sha256"]
+
+
+def _apply_repo_python_deps_from_tar(source_tar: Path, profile_fields: dict[str, Any]) -> None:
+    py_deps = profile_fields.get("python_deps")
+    if isinstance(py_deps, dict) and py_deps.get("source") == "repo" and not profile_fields.get("requirements"):
+        _resolve_repo_python_deps(source_tar, py_deps)
+        profile_fields["requirements"] = py_deps.pop("exported_requirements")
+
+
 def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_title: str | None):
     """Resolve selectors and runner fields shared by PR and workspace execution."""
     spec = REGISTRY[profile]
     dirs = policy.test_dirs
     fields: dict[str, Any] = {"requirements": ""}
+    py_deps = _python_deps_header(policy)
     if test_title is not None and profile != PLAYWRIGHT_SPEC_PROFILE:
         raise ProfileError("test_title is only supported by playwright-spec.")
     if spec.kind == "pytest":
         selected = validate_selectors(selectors, dirs)
         fields["requirements"] = policy.requirements
+        if py_deps is not None:
+            fields["python_deps"] = dict(py_deps)
+        prof_cfg = policy.extra.get(profile)
+        if isinstance(prof_cfg, dict) and prof_cfg.get("env"):
+            fields["env"] = dict(prof_cfg["env"])
     elif spec.kind == "node_test":
         node_cfg = policy.extra.get(NODE_PROFILE, {})
         dirs = node_cfg.get("test_dirs", dirs)
@@ -273,14 +353,46 @@ def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_titl
         }
         if settings.get("needs_env"):
             fields["requirements"] = policy.requirements
+            if py_deps is not None:
+                fields["python_deps"] = dict(py_deps)
     else:
         selected = validate_path_selectors(selectors)
         prof_cfg = policy.extra.get(profile)
         if isinstance(prof_cfg, dict):
+            cleaned_pcfg = {
+                k: prof_cfg[k]
+                for k in ("tool", "argv", "needs_env", "allow_extra_args", "cwd", "env")
+                if k in prof_cfg
+            }
+            if cleaned_pcfg:
+                fields["profile_cfg"] = cleaned_pcfg
             if prof_cfg.get("cwd"):
                 fields["cwd"] = prof_cfg["cwd"]
             if prof_cfg.get("env"):
                 fields["env"] = dict(prof_cfg["env"])
+            if prof_cfg.get("build_requirements"):
+                fields["requirements"] = prof_cfg["build_requirements"]
+                fields["python_deps"] = {
+                    "source": "policy",
+                    "kind": "build_requirements",
+                    "only_binary": bool(prof_cfg.get("only_binary", True)),
+                    "allow_source_distributions": bool(prof_cfg.get("allow_source_distributions", False)),
+                    "allowed_sdist_packages": list(prof_cfg.get("allowed_sdist_packages") or ()),
+                    "manager": (py_deps or {}).get("manager", "auto"),
+                    "python_version": (py_deps or {}).get("python_version"),
+                    "require_pytest": False,
+                    "build_requirements_sha256": prof_cfg["build_requirements_sha256"],
+                    "sha256": prof_cfg["build_requirements_sha256"],
+                }
+            elif prof_cfg.get("needs_env"):
+                if not policy.requirements and py_deps is None:
+                    raise ProfileError(f"Profile '{profile}' sets needs_env=true, which requires approved Python dependencies.")
+                fields["requirements"] = policy.requirements
+                if py_deps is not None:
+                    b_deps = dict(py_deps)
+                    if profile == "python-build":
+                        b_deps["require_pytest"] = False
+                    fields["python_deps"] = b_deps
     if spec.runtime in {"node", "browser"} and "node-deps" in policy.extra:
         fields["node_deps"] = {k: v for k, v in policy.extra["node-deps"].items()
                                if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url", "subdir"}}
@@ -288,7 +400,10 @@ def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_titl
 
 
 def dependency_digest(policy: RepoPolicy, fields: dict[str, Any]) -> str:
-    if fields["requirements"]:
+    py_deps = fields.get("python_deps")
+    if isinstance(py_deps, dict) and py_deps.get("sha256"):
+        return str(py_deps["sha256"])
+    if fields.get("requirements"):
         return policy.requirements_sha256
     if fields.get("node_deps"):
         return policy.extra["node-deps"]["sha256"]
@@ -325,6 +440,7 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
                          env: dict[str, str] | None = None, services: list[str] | None = None,
                          steps: list[dict[str, Any]] | None = None,
                          use_build_cache: bool = True, reset_build_cache: bool = False,
+                         reset_dep_cache: bool = False,
                          timeout_seconds: int | None = None,
                          wait_seconds: float = 0.0, wait_mode: str = "completion",
                          idempotency_key: str | None = None) -> dict[str, Any]:
@@ -351,6 +467,15 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
         profile_fields: dict[str, Any] = {"requirements": ""}
         if profile in DIRECT_PROFILES:
             test_dirs, selected, profile_fields = execution_inputs(policy, profile, selectors, test_title)
+            if extra_args is not None:
+                if profile != PROFILE_NAME:
+                    raise ProfileError("extra_args is only supported by python-pytest and repo-task.")
+                prof_cfg = policy.extra.get(PROFILE_NAME, {})
+                if isinstance(prof_cfg, dict) and not prof_cfg.get("allow_extra_args", True):
+                    raise ProfileError("The maintainer policy for this repository disallows extra_args on python-pytest.")
+                validated_extra = validate_pytest_extra_args(extra_args)
+                if validated_extra:
+                    profile_fields["extra_args"] = list(validated_extra)
         elif test_title is not None:
             raise ProfileError("test_title is only supported by playwright-spec.")
         elif spec.kind == "repo_task":
@@ -404,15 +529,19 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
         now = service.clock()
         task_execution = task_spec or exec_spec
         if task_execution and task_execution["needs_env"]:
-            if not policy.requirements:
+            if not policy.requirements and "python-deps" not in policy.extra:
                 raise ValidationError("This profile or task requires approved Python requirements in the repository policy.")
             profile_fields["requirements"] = policy.requirements
+            py_deps = _python_deps_header(policy)
+            if py_deps is not None:
+                profile_fields["python_deps"] = dict(py_deps)
         if task_execution and task_execution["needs_node_env"]:
             node_deps = policy.extra.get("node-deps")
             if not node_deps:
                 raise ValidationError("This task or command requires an approved [node-deps] table in the repository policy.")
             profile_fields["node_deps"] = {k: v for k, v in node_deps.items()
                                            if k in {"manager", "package_json", "lockfile", "allow_lifecycle_scripts", "registry_url", "subdir"}}
+        _apply_repo_python_deps_from_tar(spool / "source.tar", profile_fields)
         record: dict[str, Any] = {
             "schema": SCHEMA, "kind": "workspace", "run_id": run_id, "owner": owner, "repo": repo, "pr": ws["pr"], "mode": "workspace",
             "profile": profile, "profile_version": PROFILES[profile], "status": "queued",
@@ -432,6 +561,8 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
             "test_dirs": list(test_dirs), "selectors": list(selected), "overlay_paths": [],
             "timeout_seconds": run_timeout, **profile_fields,
         }
+        if reset_dep_cache:
+            header["reset_dep_cache"] = True
         if use_build_cache:
             bck = hashlib.sha256(f"{owner}\0{repo.casefold()}\0{workspace_id}".encode("utf-8")).hexdigest()[:40]
             header["build_cache_key"] = bck

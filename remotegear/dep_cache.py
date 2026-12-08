@@ -31,12 +31,18 @@ class EnvIdentity:
     platform: str
     ecosystem: str = "python"
     manager: str = "pip"
+    interpreter_path: str = ""
+    contract_sha256: str = ""
 
     def key(self) -> str:
         items = [self.repo.casefold(), self.requirements_sha256, self.python, self.image_id,
                  self.profile_version, self.platform]
         if self.ecosystem != "python" or self.manager != "pip":
             items.extend([self.ecosystem, self.manager])
+        if self.interpreter_path:
+            items.append(f"interp:{self.interpreter_path}")
+        if self.contract_sha256:
+            items.append(f"contract:{self.contract_sha256}")
         material = json.dumps(items, separators=(",", ":"))
         return hashlib.sha256(material.encode()).hexdigest()[:40]
 
@@ -99,7 +105,7 @@ def _flock(path: Path, *, exclusive: bool, wait: float | None) -> Iterator[None]
 
 
 @contextlib.contextmanager
-def acquire(root: Path, identity: EnvIdentity, prepare: Callable[[Path], dict]) -> Iterator[EnvHandle]:
+def acquire(root: Path, identity: EnvIdentity, prepare: Callable[[Path], dict], *, force_rebuild: bool = False) -> Iterator[EnvHandle]:
     """Yield a ready environment, holding a shared use lock so eviction cannot remove it.
 
     `prepare(tmp)` populates `tmp/site`; failures leave nothing behind. The final directory
@@ -111,16 +117,22 @@ def acquire(root: Path, identity: EnvIdentity, prepare: Callable[[Path], dict]) 
     final = envs / key
     with _flock(envs / f"{key}.use", exclusive=False, wait=None):
         status, seconds = "hit", 0.0
-        meta = is_ready(final, identity)
+        meta = None if force_rebuild else is_ready(final, identity)
         if meta is None:
             with _flock(envs / f"{key}.prep", exclusive=True, wait=PREP_LOCK_WAIT):
-                meta = is_ready(final, identity)
+                meta = None if force_rebuild else is_ready(final, identity)
                 if meta is not None:
                     status = "hit_after_wait"
                 else:
                     status = "miss"
-                    if final.exists():  # present but incomplete or mismatched: never reuse
-                        shutil.rmtree(final, ignore_errors=True)
+                    if final.exists():  # present but incomplete or mismatched or forced rebuild: never reuse
+                        victim = envs / f".evict-{key}-{os.getpid()}-rebuild"
+                        with contextlib.suppress(OSError):
+                            shutil.rmtree(victim, ignore_errors=True)
+                            os.replace(final, victim)
+                            shutil.rmtree(victim, ignore_errors=True)
+                        if final.exists():
+                            shutil.rmtree(final, ignore_errors=True)
                     tmp = envs / f".prep-{key}"
                     shutil.rmtree(tmp, ignore_errors=True)  # stale leftover; we hold the preparation lock
                     tmp.mkdir(mode=0o755)
@@ -159,6 +171,21 @@ def _try_lock(path: Path, *, exclusive: bool) -> int | None:
     except BlockingIOError:
         os.close(fd)
         return None
+
+
+def invalidate(root: Path, identity: EnvIdentity) -> bool:
+    """Explicitly invalidate one cached environment if not currently held by another job."""
+    envs = root / "envs"
+    key = identity.key()
+    final = envs / key
+    if not final.exists():
+        return False
+    return _evict(envs, key)
+
+
+def is_cached_ready(root: Path, identity: EnvIdentity) -> bool:
+    """Return True if a valid ready environment exists for this exact identity (read-only)."""
+    return is_ready(root / "envs" / identity.key(), identity) is not None
 
 
 def bump_stats(root: Path, **increments: int) -> dict:

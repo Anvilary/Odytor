@@ -121,8 +121,9 @@ PROFILES = {name: spec.version for name, spec in REGISTRY.items()}
 
 MAX_SELECTORS = 20
 MAX_SELECTOR_BYTES = 512
-MAX_REQUIREMENT_LINES = 500
-MAX_REQUIREMENT_BYTES = 65536
+MAX_REQUIREMENT_LINES = 2000
+MAX_REQUIREMENT_BYTES = 262144
+MAX_PYTHON_LOCKFILE_BYTES = 8 * 1024 * 1024
 
 WORK_DIR = "/work"
 ENV_DIR = "/opt/env"
@@ -323,11 +324,74 @@ def selector_matches(selector: str, nodeid: str) -> bool:
     return nodeid == selector or nodeid.startswith((selector + "::", selector + "["))
 
 
-def build_argv(selectors: tuple[str, ...]) -> list[str]:
-    """The only pytest invocation the profile permits; callers contribute selectors alone."""
+_PYTEST_BOOL_FLAGS = frozenset({
+    "-q", "--quiet", "-v", "--verbose", "-vv", "-x", "--exitfirst",
+    "--lf", "--last-failed", "--ff", "--failed-first",
+    "--no-cov", "--no-header", "--collect-only", "-s", "--capture=no",
+    "--tb=short", "--tb=long", "--tb=line", "--tb=no", "--tb=auto", "--tb=native",
+    "--import-mode=importlib", "--import-mode=prepend", "--import-mode=append",
+})
+_PYTEST_VALUE_FLAGS = frozenset({"-k", "-m", "--maxfail", "-n", "-p"})
+_PYTEST_SAFE_EXPR = re.compile(r"^[A-Za-z0-9_.: \t()\[\]=!+-]{1,256}$")
+_PYTEST_PLUGIN_NAME = re.compile(r"^(?:no:)?[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+def validate_pytest_extra_args(extra_args: object, *, max_args: int = 12) -> tuple[str, ...]:
+    """Validate bounded safe pytest flags for python-pytest without permitting arbitrary option injection."""
+    if extra_args is None:
+        return ()
+    if not isinstance(extra_args, (list, tuple)):
+        raise ProfileError("extra_args must be a list of strings.")
+    if len(extra_args) > max_args:
+        raise ProfileError(f"At most {max_args} extra pytest arguments are allowed.")
+    cleaned: list[str] = []
+    idx = 0
+    args = list(extra_args)
+    while idx < len(args):
+        arg = args[idx]
+        if not isinstance(arg, str) or not arg or len(arg.encode("utf-8", errors="replace")) > MAX_ARG_BYTES or _ARG_DISALLOWED.search(arg):
+            raise ProfileError("Invalid extra pytest argument.")
+        if arg in _PYTEST_BOOL_FLAGS:
+            cleaned.append(arg)
+            idx += 1
+            continue
+        if arg.startswith("--maxfail="):
+            num = arg.partition("=")[2]
+            if not num.isdigit() or int(num) < 1:
+                raise ProfileError("Invalid --maxfail value for pytest.")
+            cleaned.append(arg)
+            idx += 1
+            continue
+        if arg in _PYTEST_VALUE_FLAGS:
+            if idx + 1 >= len(args):
+                raise ProfileError(f"Pytest flag '{arg}' requires a value.")
+            val = args[idx + 1]
+            if not isinstance(val, str) or not val or _ARG_DISALLOWED.search(val):
+                raise ProfileError(f"Invalid value for pytest flag '{arg}'.")
+            if arg in {"-k", "-m"}:
+                if _PYTEST_SAFE_EXPR.fullmatch(val) is None:
+                    raise ProfileError(f"Unsafe or malformed expression for pytest '{arg}'.")
+            elif arg == "--maxfail":
+                if not val.isdigit() or int(val) < 1:
+                    raise ProfileError("Invalid --maxfail value for pytest.")
+            elif arg == "-n":
+                if val != "auto" and (not val.isdigit() or not 1 <= int(val) <= 16):
+                    raise ProfileError("Pytest '-n' must be 'auto' or an integer 1..16.")
+            elif arg == "-p":
+                if _PYTEST_PLUGIN_NAME.fullmatch(val) is None:
+                    raise ProfileError("Invalid plugin name for pytest '-p'.")
+            cleaned.extend([arg, val])
+            idx += 2
+            continue
+        raise ProfileError(f"Pytest flag {arg!r} is not permitted by python-pytest policy.")
+    return tuple(cleaned)
+
+
+def build_argv(selectors: tuple[str, ...], *, extra_args: tuple[str, ...] = ()) -> list[str]:
+    """The only pytest invocation the profile permits; callers contribute selectors and validated safe flags."""
     return ["python", "-m", "pytest", "-p", "no:cacheprovider", "-p", "pytest_report",
             "-o", "addopts=", f"--rootdir={WORK_DIR}", "--color=no", "--tb=short", "-q",
-            "--", *selectors]
+            *extra_args, "--", *selectors]
 
 
 def validate_path_selectors(selectors: object) -> tuple[str, ...]:
@@ -372,7 +436,7 @@ SERVICE_ENV_EXPORTS: frozenset[str] = frozenset({
 MAX_SOURCE_EXCLUDE_PREFIXES = 32
 
 COMMAND_FAMILIES: dict[str, tuple[str, ...]] = {
-    "python": ("python3", "python", "pytest", "ruff", "mypy", "black"),
+    "python": ("python3", "python", "pytest", "ruff", "mypy", "ty", "pyright", "black"),
     "node": ("node", "npm", "npx", "pnpm", "tsx", "tsc", "eslint"),
     "build": ("make", "cmake", "ctest", "gcc", "clang", "cc"),
     "db": ("psql", "pg_isready", "pg_dump", "redis-cli"),
@@ -656,16 +720,37 @@ def validate_sandbox_exec_request(
     }
 
 
-def build_profile_argv(profile: str, selectors: tuple[str, ...]) -> list[str]:
+def build_profile_argv(
+    profile: str,
+    selectors: tuple[str, ...],
+    *,
+    extra_args: tuple[str, ...] = (),
+    prof_cfg: dict[str, Any] | None = None,
+) -> list[str]:
     """Build the command argv for a given profile and validated selectors."""
+    cfg = prof_cfg or {}
     if profile == PROFILE_NAME:
-        return build_argv(selectors)
+        return build_argv(selectors, extra_args=extra_args)
     if profile == NODE_PROFILE:
         return build_node_argv(selectors)
+    custom_argv = cfg.get("argv")
+    if isinstance(custom_argv, (list, tuple)) and custom_argv:
+        return [*custom_argv, *(selectors if selectors else ())]
     if profile == PYTHON_LINT_PROFILE:
-        return ["python3", "-m", "ruff", "check", *(selectors if selectors else (".",))]
+        tool = cfg.get("tool", "ruff")
+        if tool == "ruff":
+            cmd = ["ruff", "check"] if cfg.get("needs_env") else ["python3", "-m", "ruff", "check"]
+            return [*cmd, *(selectors if selectors else (".",))]
+        raise ProfileError(f"Unsupported python-lint tool: {tool!r}")
     if profile == PYTHON_TYPECHECK_PROFILE:
-        return ["python3", "-m", "mypy", *(selectors if selectors else (".",))]
+        tool = cfg.get("tool", "mypy")
+        if tool == "ty":
+            return ["ty", "check", *(selectors if selectors else (".",))]
+        if tool == "pyright":
+            return ["pyright", *(selectors if selectors else ())]
+        if tool == "mypy":
+            return ["python3", "-m", "mypy", *(selectors if selectors else (".",))]
+        raise ProfileError(f"Unsupported python-typecheck tool: {tool!r}")
     if profile == PYTHON_BUILD_PROFILE:
         return ["python3", "-m", "build", "--no-isolation"]
     if profile == NODE_LINT_PROFILE:
@@ -685,8 +770,408 @@ def build_profile_argv(profile: str, selectors: tuple[str, ...]) -> list[str]:
 
 _REQUIREMENT = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9][A-Za-z0-9._+!*-]*")
-_MARKER = re.compile(r"[A-Za-z0-9._<>=!~'\" ()-]+")
+_MARKER = re.compile(r"[A-Za-z0-9._<>=!~'\" (),*-]+")
 _HASHES = re.compile(r"(?:\s*--hash=sha256:[0-9a-f]{64})*")
+_PEP440_SPEC_PART = re.compile(r"^\s*(~=|==|!=|<=|>=|<|>)\s*([0-9]+(?:\.[0-9]+)*(?:\.\*)?)\s*$")
+
+
+def _norm_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _parse_ver_tuple(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split("."))
+
+
+def python_version_matches(version_str: str, requires_python: str) -> bool:
+    """Evaluate PEP 440 version specifiers (e.g. '>=3.12,<3.14') against a concrete Python version."""
+    spec = (requires_python or "").strip()
+    if not spec:
+        return True
+    parts = [int(p) for p in re.findall(r"\d+", version_str)[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    ver = tuple(parts[:3])
+    for raw_clause in spec.split(","):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        m = _PEP440_SPEC_PART.fullmatch(clause)
+        if m is None:
+            raise ProfileError(f"Unsupported requires-python specifier: {clause!r}")
+        op, raw_rhs = m.groups()
+        wildcard = raw_rhs.endswith(".*")
+        rhs_str = raw_rhs[:-2] if wildcard else raw_rhs
+        rhs_parts = list(_parse_ver_tuple(rhs_str))
+        if wildcard:
+            prefix_len = len(rhs_parts)
+            match_prefix = ver[:prefix_len] == tuple(rhs_parts)
+            if op == "==":
+                if not match_prefix:
+                    return False
+            elif op == "!=":
+                if match_prefix:
+                    return False
+            else:
+                raise ProfileError(f"Wildcard '.*' is only valid with == or != in requires-python: {clause!r}")
+            continue
+        while len(rhs_parts) < 3:
+            rhs_parts.append(0)
+        rhs = tuple(rhs_parts[:3])
+        if op == "==" and ver != rhs:
+            return False
+        if op == "!=" and ver == rhs:
+            return False
+        if op == ">=" and ver < rhs:
+            return False
+        if op == "<=" and ver > rhs:
+            return False
+        if op == ">" and ver <= rhs:
+            return False
+        if op == "<" and ver >= rhs:
+            return False
+        if op == "~=":
+            raw_len = len(rhs_str.split("."))
+            if raw_len < 2:
+                raise ProfileError(f"Compatible release '~=' requires at least major.minor: {clause!r}")
+            upper = (rhs[0] + 1, 0, 0) if raw_len == 2 else (rhs[0], rhs[1] + 1, 0)
+            if ver < rhs or ver >= upper:
+                return False
+    return True
+
+
+def _uv_package_index(lock: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for pkg in lock.get("package", []):
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            by_name.setdefault(_norm_pkg_name(pkg["name"]), []).append(pkg)
+    return by_name
+
+
+def _validate_uv_url(url: str, *, allowed_hosts: set[str], label: str) -> None:
+    _validate_https_host(url, allowed_hosts=allowed_hosts, label=label)
+
+
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BUILD_BACKEND_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_BUILD_REQ_DISALLOWED = re.compile(r"(?:://|git\+|@|file:|\.\.|/|[\x00-\x1f\x7f;&|`$])", re.I)
+
+
+def validate_sdist_package_list(raw: object) -> tuple[str, ...]:
+    """Validate an explicit policy list of package names allowed to install from source distributions."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or len(raw) > 64:
+        raise ProfileError("allowed_sdist_packages must be a list of at most 64 package names.")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not _PKG_NAME_RE.fullmatch(item.strip()):
+            raise ProfileError(f"Invalid package name in allowed_sdist_packages: {item!r}.")
+        norm = _norm_pkg_name(item.strip())
+        if norm not in cleaned:
+            cleaned.append(norm)
+    return tuple(cleaned)
+
+
+def _validate_pyproject_build_system(pyproject: dict[str, Any]) -> dict[str, Any]:
+    """Validate [build-system] in pyproject.toml without ever executing or dynamically installing from it."""
+    bs = pyproject.get("build-system")
+    if bs is None:
+        return {"build_backend": None, "requires": []}
+    if not isinstance(bs, dict):
+        raise ProfileError("pyproject.toml [build-system] must be a TOML table.")
+    backend = bs.get("build-backend")
+    if backend is not None and (not isinstance(backend, str) or not _BUILD_BACKEND_RE.fullmatch(backend.strip())):
+        raise ProfileError("Invalid [build-system].build-backend in pyproject.toml.")
+    reqs_raw = bs.get("requires", [])
+    if not isinstance(reqs_raw, list) or len(reqs_raw) > 32:
+        raise ProfileError("Invalid [build-system].requires list in pyproject.toml.")
+    reqs: list[str] = []
+    for item in reqs_raw:
+        if not isinstance(item, str) or not item.strip() or len(item) > 200 or _BUILD_REQ_DISALLOWED.search(item):
+            raise ProfileError(f"Unsafe or unsupported [build-system].requires entry: {item!r}.")
+        reqs.append(item.strip())
+    return {
+        "build_backend": backend.strip() if isinstance(backend, str) else None,
+        "requires": reqs,
+    }
+
+
+def _analyze_uv_lock(
+    pyproject_text: str,
+    lock_text: str,
+    *,
+    groups: tuple[str, ...] = (),
+    extras: tuple[str, ...] = (),
+    include_hashes: bool = True,
+) -> tuple[str, tuple[str, ...]]:
+    """Deterministically export pinned requirements and return (requirements_text, sdist_only_packages)."""
+    pyproject = tomllib.loads(pyproject_text)
+    lock = tomllib.loads(lock_text)
+    proj = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
+    proj_name = _norm_pkg_name(proj.get("name", "")) if isinstance(proj.get("name"), str) else ""
+    by_name = _uv_package_index(lock)
+
+    root_pkg: dict[str, Any] | None = None
+    if proj_name and proj_name in by_name:
+        for cand in by_name[proj_name]:
+            src = cand.get("source") if isinstance(cand.get("source"), dict) else {}
+            if "editable" in src or "virtual" in src or not cand.get("version"):
+                root_pkg = cand
+                break
+        if root_pkg is None:
+            root_pkg = by_name[proj_name][0]
+    if root_pkg is None:
+        for pkg in lock.get("package", []):
+            src = pkg.get("source") if isinstance(pkg.get("source"), dict) else {}
+            if "editable" in src or "virtual" in src:
+                root_pkg = pkg
+                break
+    if root_pkg is None:
+        raise ProfileError("Could not locate root project package in uv.lock.")
+
+    def _select_pkg(name: str, version: str | None) -> list[dict[str, Any]]:
+        cands = by_name.get(_norm_pkg_name(name), [])
+        if version:
+            exact = [c for c in cands if c.get("version") == version]
+            if exact:
+                return exact
+        return cands
+
+    # Map (pkg_name, version) -> {"pkg": dict, "markers": set[str], "unconditional": bool, "extras": set[str]}
+    selected: dict[tuple[str, str], dict[str, Any]] = {}
+    queue: list[tuple[dict[str, Any], str | None, tuple[str, ...]]] = []
+
+    def _enqueue_edges(edges: Any, parent_marker: str | None) -> None:
+        if not isinstance(edges, list):
+            return
+        for edge in edges:
+            if not isinstance(edge, dict) or not isinstance(edge.get("name"), str):
+                continue
+            ename = _norm_pkg_name(edge["name"])
+            if ename == _norm_pkg_name(root_pkg.get("name", "")):
+                continue
+            emarker = edge.get("marker") if isinstance(edge.get("marker"), str) and edge.get("marker").strip() else None
+            if parent_marker and emarker:
+                combined_marker = f"({parent_marker}) and ({emarker})"
+            else:
+                combined_marker = parent_marker or emarker
+            edge_extras = tuple(str(x) for x in (edge.get("extra") or []) if isinstance(x, str))
+            for target in _select_pkg(ename, edge.get("version") if isinstance(edge.get("version"), str) else None):
+                queue.append((target, combined_marker, edge_extras))
+
+    _enqueue_edges(root_pkg.get("dependencies"), None)
+    opt_deps = root_pkg.get("optional-dependencies") if isinstance(root_pkg.get("optional-dependencies"), dict) else {}
+    for extra in extras:
+        if extra not in opt_deps:
+            raise ProfileError(f"Unknown extra '{extra}' in uv.lock for {root_pkg.get('name', 'project')}.")
+        _enqueue_edges(opt_deps[extra], None)
+    dev_deps = root_pkg.get("dev-dependencies") if isinstance(root_pkg.get("dev-dependencies"), dict) else {}
+    for grp in groups:
+        if grp not in dev_deps:
+            raise ProfileError(f"Unknown dependency group '{grp}' in uv.lock for {root_pkg.get('name', 'project')}.")
+        _enqueue_edges(dev_deps[grp], None)
+
+    while queue:
+        pkg, marker, req_extras = queue.pop(0)
+        pname = _norm_pkg_name(pkg.get("name", ""))
+        pver = str(pkg.get("version") or "")
+        if not pname or not pver:
+            continue
+        key = (pname, pver)
+        entry = selected.get(key)
+        is_new = entry is None
+        if entry is None:
+            entry = {"pkg": pkg, "markers": set(), "unconditional": False, "extras": set()}
+            selected[key] = entry
+        if marker is None:
+            entry["unconditional"] = True
+        else:
+            entry["markers"].add(marker)
+        new_extras = [ex for ex in req_extras if ex not in entry["extras"]]
+        entry["extras"].update(req_extras)
+        if is_new:
+            _enqueue_edges(pkg.get("dependencies"), marker)
+        pkg_opts = pkg.get("optional-dependencies") if isinstance(pkg.get("optional-dependencies"), dict) else {}
+        for ex in new_extras:
+            if ex in pkg_opts:
+                _enqueue_edges(pkg_opts[ex], marker)
+
+    lines: list[str] = []
+    sdist_only: list[str] = []
+    for (pname, pver) in sorted(selected):
+        info = selected[(pname, pver)]
+        pkg = info["pkg"]
+        req_str = f"{pkg['name']}=={pver}"
+        if not info["unconditional"] and info["markers"]:
+            ordered_markers = sorted(info["markers"])
+            joined = ordered_markers[0] if len(ordered_markers) == 1 else " or ".join(f"({m})" for m in ordered_markers)
+            req_str = f"{req_str} ; {joined}"
+        wheels = pkg.get("wheels") or []
+        sdist = pkg.get("sdist")
+        if not wheels and isinstance(sdist, dict):
+            sdist_only.append(pname)
+        if include_hashes:
+            hashes: list[str] = []
+            if isinstance(sdist, dict) and isinstance(sdist.get("hash"), str) and sdist["hash"].startswith("sha256:"):
+                hashes.append(sdist["hash"])
+            for whl in wheels:
+                if isinstance(whl, dict) and isinstance(whl.get("hash"), str) and whl["hash"].startswith("sha256:"):
+                    hashes.append(whl["hash"])
+            hashes = list(dict.fromkeys(hashes))
+            if hashes:
+                req_str += " " + " ".join(f"--hash={h}" for h in hashes)
+        lines.append(req_str)
+    return ("\n".join(lines) + ("\n" if lines else "")), tuple(sdist_only)
+
+
+def export_requirements_from_uv_lock(
+    pyproject_text: str,
+    lock_text: str,
+    *,
+    groups: tuple[str, ...] = (),
+    extras: tuple[str, ...] = (),
+    include_hashes: bool = True,
+) -> str:
+    """Deterministically export pinned requirements from a validated pyproject.toml + uv.lock without network."""
+    text, _ = _analyze_uv_lock(pyproject_text, lock_text, groups=groups, extras=extras, include_hashes=include_hashes)
+    return text
+
+
+def validate_uv_lock_spec(
+    pyproject_text: str,
+    lock_text: str,
+    *,
+    groups: tuple[str, ...] = (),
+    extras: tuple[str, ...] = (),
+    only_binary: bool | None = None,
+    allow_source_distributions: bool = False,
+    allowed_sdist_packages: tuple[str, ...] = (),
+    manager: str = "auto",
+    python_version: str | None = None,
+    install_project: bool = False,
+    pip_index_url: str | None = None,
+    require_pytest: bool = True,
+) -> dict[str, Any]:
+    """Validate pyproject.toml + uv.lock against RemoteGear security rules and return canonical python-deps spec."""
+    if not isinstance(pyproject_text, str) or not pyproject_text.strip() or not isinstance(lock_text, str) or not lock_text.strip():
+        raise ProfileError("python-deps requires non-empty pyproject.toml and uv.lock text.")
+    if "\0" in pyproject_text or "\0" in lock_text:
+        raise ProfileError("python-deps files must not contain NUL bytes.")
+    if len(pyproject_text.encode("utf-8")) > MAX_REQUIREMENT_BYTES or len(lock_text.encode("utf-8")) > MAX_PYTHON_LOCKFILE_BYTES:
+        raise ProfileError("python-deps manifest or lockfile exceeds size limits.")
+    try:
+        pyproject = tomllib.loads(pyproject_text)
+        lock = tomllib.loads(lock_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ProfileError(f"Invalid TOML in pyproject.toml or uv.lock: {exc}") from exc
+    if not isinstance(pyproject, dict) or not isinstance(lock, dict):
+        raise ProfileError("pyproject.toml and uv.lock must be TOML tables.")
+
+    allowed_sdist = validate_sdist_package_list(allowed_sdist_packages)
+    if allowed_sdist and not allow_source_distributions:
+        raise ProfileError("allowed_sdist_packages requires allow_source_distributions=true.")
+    if only_binary is None:
+        eff_only_binary = not allow_source_distributions
+    else:
+        if not only_binary and not allow_source_distributions:
+            raise ProfileError("Source distributions require allow_source_distributions=true in repository policy.")
+        eff_only_binary = bool(only_binary)
+
+    build_system = _validate_pyproject_build_system(pyproject)
+
+    proj = pyproject.get("project") if isinstance(pyproject.get("project"), dict) else {}
+    proj_name = _norm_pkg_name(proj.get("name", "")) if isinstance(proj.get("name"), str) else ""
+    req_py = ""
+    if isinstance(proj.get("requires-python"), str):
+        req_py = proj["requires-python"].strip()
+    elif isinstance(lock.get("requires-python"), str):
+        req_py = lock["requires-python"].strip()
+    if req_py:
+        python_version_matches("3.12.0", req_py)  # syntax validation only
+
+    allowed_reg_hosts = {"pypi.org"}
+    allowed_file_hosts = {"pypi.org", "files.pythonhosted.org"}
+    if pip_index_url:
+        h = _validate_https_host(pip_index_url, label="REMOTEGEAR_RUNNER_PIP_INDEX_URL")
+        allowed_reg_hosts.add(h)
+        allowed_file_hosts.add(h)
+
+    packages = lock.get("package")
+    if not isinstance(packages, list) or not packages:
+        raise ProfileError("uv.lock contains no [[package]] entries.")
+    for pkg in packages:
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+            raise ProfileError("Invalid [[package]] entry in uv.lock.")
+        pname = _norm_pkg_name(pkg["name"])
+        src = pkg.get("source")
+        if not isinstance(src, dict):
+            raise ProfileError(f"Package '{pkg['name']}' in uv.lock lacks a source table.")
+        if set(src) & {"git", "url", "path", "directory"}:
+            raise ProfileError(f"Forbidden non-registry dependency source in uv.lock for '{pkg['name']}': {sorted(src)}")
+        if "editable" in src or "virtual" in src:
+            if pname != proj_name and src.get("editable") != "." and src.get("virtual") != ".":
+                raise ProfileError(f"Editable/virtual dependency only permitted for root project, not '{pkg['name']}'.")
+            continue
+        reg = src.get("registry")
+        if not isinstance(reg, str) or not reg:
+            raise ProfileError(f"Package '{pkg['name']}' in uv.lock must declare an HTTPS registry source.")
+        _validate_uv_url(reg, allowed_hosts=allowed_reg_hosts, label=f"uv.lock registry for '{pkg['name']}'")
+        sdist = pkg.get("sdist")
+        if isinstance(sdist, dict) and isinstance(sdist.get("url"), str):
+            _validate_uv_url(sdist["url"], allowed_hosts=allowed_file_hosts, label=f"uv.lock sdist for '{pkg['name']}'")
+        for whl in pkg.get("wheels") or []:
+            if isinstance(whl, dict) and isinstance(whl.get("url"), str):
+                _validate_uv_url(whl["url"], allowed_hosts=allowed_file_hosts, label=f"uv.lock wheel for '{pkg['name']}'")
+
+    exported, sdist_only = _analyze_uv_lock(
+        pyproject_text, lock_text, groups=tuple(groups), extras=tuple(extras), include_hashes=True,
+    )
+    if sdist_only:
+        if eff_only_binary or not allow_source_distributions:
+            raise ProfileError(
+                f"Dependencies require source distribution build(s) ({', '.join(sdist_only)}), "
+                "which is disallowed unless policy sets allow_source_distributions=true."
+            )
+        if allowed_sdist:
+            disallowed = sorted(set(sdist_only) - set(allowed_sdist))
+            if disallowed:
+                raise ProfileError(
+                    f"Source distribution(s) {', '.join(disallowed)} are not permitted by policy allowed_sdist_packages."
+                )
+    if require_pytest and not any(re.match(r"\s*pytest(?:\[[^\]]*\])?==", line, re.I) for line in exported.splitlines()):
+        raise ProfileError("Resolved uv.lock dependencies must include pytest (check python-deps groups/extras).")
+
+    digest_material = json.dumps({
+        "kind": "uv_lock",
+        "groups": list(groups),
+        "extras": list(extras),
+        "only_binary": eff_only_binary,
+        "allow_source_distributions": bool(allow_source_distributions),
+        "allowed_sdist_packages": list(allowed_sdist),
+        "manager": manager,
+        "python_version": python_version or "",
+        "install_project": bool(install_project),
+        "pyproject": pyproject_text,
+        "lockfile": lock_text,
+    }, sort_keys=True, separators=(",", ":"))
+    return {
+        "kind": "uv_lock",
+        "pyproject": pyproject_text,
+        "lockfile": lock_text,
+        "exported_requirements": exported,
+        "requires_python": req_py,
+        "build_system": build_system,
+        "groups": list(groups),
+        "extras": list(extras),
+        "only_binary": eff_only_binary,
+        "allow_source_distributions": bool(allow_source_distributions),
+        "allowed_sdist_packages": list(allowed_sdist),
+        "manager": manager,
+        "python_version": python_version,
+        "install_project": bool(install_project),
+        "sha256": hashlib.sha256(digest_material.encode("utf-8")).hexdigest(),
+    }
 
 
 def validate_requirements(text: object, *, require_pytest: bool = True) -> str:
@@ -1048,22 +1533,130 @@ def load_policies(path: str | Path) -> RepoPolicies:
             if not isinstance(item, str) or _SELECTOR_PATH.fullmatch(item.rstrip("/")) is None:
                 raise ProfileError(f"Invalid test directory for {repo}.")
             roots.append(item.rstrip("/"))
+        raw_py_deps = entry.get("python-deps")
+        if raw_py_deps is not None and not isinstance(raw_py_deps, dict):
+            raise ProfileError(f"Invalid python-deps policy for {repo}.")
+        py_deps_cfg: dict[str, Any] | None = None
         req_name = entry.get("requirements")
-        if profile == PROFILE_NAME or req_name is not None:
+        needs_pytest = (profile == PROFILE_NAME) or (PROFILE_NAME in enabled)
+        if raw_py_deps is not None:
+            pd_source = raw_py_deps.get("source", "policy")
+            if pd_source not in {"policy", "repo"}:
+                raise ProfileError(f"python-deps.source for {repo} must be 'policy' or 'repo'.")
+            pd_manager = raw_py_deps.get("manager", "auto")
+            if pd_manager not in {"auto", "pip", "uv"}:
+                raise ProfileError(f"python-deps.manager for {repo} must be 'auto', 'pip', or 'uv'.")
+            pd_groups = raw_py_deps.get("groups", [])
+            pd_extras = raw_py_deps.get("extras", [])
+            if not isinstance(pd_groups, list) or any(not isinstance(g, str) or not g.strip() for g in pd_groups):
+                raise ProfileError(f"Invalid python-deps.groups for {repo}.")
+            if not isinstance(pd_extras, list) or any(not isinstance(e, str) or not e.strip() for e in pd_extras):
+                raise ProfileError(f"Invalid python-deps.extras for {repo}.")
+            pd_allow_sdist = bool(raw_py_deps.get("allow_source_distributions", False))
+            pd_sdist_pkgs = validate_sdist_package_list(raw_py_deps.get("allowed_sdist_packages"))
+            if pd_sdist_pkgs and not pd_allow_sdist:
+                raise ProfileError(f"python-deps.allowed_sdist_packages for {repo} requires allow_source_distributions=true.")
+            if "only_binary" in raw_py_deps:
+                pd_only_binary = bool(raw_py_deps["only_binary"])
+                if not pd_only_binary and not pd_allow_sdist:
+                    raise ProfileError(f"python-deps.only_binary=false for {repo} requires allow_source_distributions=true.")
+            else:
+                pd_only_binary = not pd_allow_sdist
+            pd_py_ver = raw_py_deps.get("python_version")
+            if pd_py_ver is not None and (not isinstance(pd_py_ver, str) or not pd_py_ver.strip()):
+                raise ProfileError(f"Invalid python-deps.python_version for {repo}.")
+            pd_install_proj = bool(raw_py_deps.get("install_project", False))
+            if pd_source == "repo":
+                py_deps_cfg = {
+                    "source": "repo",
+                    "kind": "uv_lock",
+                    "groups": list(dict.fromkeys(g.strip() for g in pd_groups)),
+                    "extras": list(dict.fromkeys(e.strip() for e in pd_extras)),
+                    "only_binary": pd_only_binary,
+                    "allow_source_distributions": pd_allow_sdist,
+                    "allowed_sdist_packages": list(pd_sdist_pkgs),
+                    "manager": pd_manager,
+                    "python_version": pd_py_ver.strip() if isinstance(pd_py_ver, str) else None,
+                    "install_project": pd_install_proj,
+                    "require_pytest": needs_pytest,
+                }
+            elif raw_py_deps.get("lockfile"):
+                pj_name = raw_py_deps.get("pyproject")
+                lf_name = raw_py_deps.get("lockfile")
+                if not isinstance(pj_name, str) or not pj_name or not isinstance(lf_name, str) or not lf_name:
+                    raise ProfileError(f"python-deps with lockfile for {repo} requires 'pyproject' and 'lockfile' beside policy.toml.")
+                pj_path = (file.parent / pj_name).resolve()
+                lf_path = (file.parent / lf_name).resolve()
+                if file.parent.resolve() not in pj_path.parents or file.parent.resolve() not in lf_path.parents:
+                    raise ProfileError("python-deps files must live beside the policy file.")
+                try:
+                    pj_text = pj_path.read_text(encoding="utf-8")
+                    lf_text = lf_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError) as exc:
+                    raise ProfileError(f"Cannot load python-deps files for {repo}: {type(exc).__name__}") from exc
+                spec_uv = validate_uv_lock_spec(
+                    pj_text, lf_text,
+                    groups=tuple(g.strip() for g in pd_groups),
+                    extras=tuple(e.strip() for e in pd_extras),
+                    only_binary=pd_only_binary,
+                    allow_source_distributions=pd_allow_sdist,
+                    allowed_sdist_packages=pd_sdist_pkgs,
+                    manager=pd_manager,
+                    python_version=pd_py_ver.strip() if isinstance(pd_py_ver, str) else None,
+                    install_project=pd_install_proj,
+                    require_pytest=needs_pytest,
+                )
+                py_deps_cfg = {"source": "policy", **spec_uv}
+            elif raw_py_deps.get("requirements"):
+                req_name = raw_py_deps.get("requirements")
+            if py_deps_cfg is None and req_name is None:
+                raise ProfileError(f"python-deps for {repo} must specify 'requirements', 'lockfile'+'pyproject', or source='repo'.")
+
+        if py_deps_cfg is not None and py_deps_cfg.get("source") == "policy":
+            text = py_deps_cfg["exported_requirements"]
+            req_digest = py_deps_cfg["sha256"]
+        elif py_deps_cfg is not None and py_deps_cfg.get("source") == "repo" and req_name is None:
+            text = ""
+            req_digest = hashlib.sha256(json.dumps(py_deps_cfg, sort_keys=True).encode("utf-8")).hexdigest()
+        elif profile == PROFILE_NAME or req_name is not None:
             if not isinstance(req_name, str) or not req_name:
                 raise ProfileError(f"{repo} requires an approved 'requirements' file.")
             req_path = (file.parent / req_name).resolve()
             if file.parent.resolve() not in req_path.parents:
                 raise ProfileError("Requirements files must live beside the policy file.")
             try:
-                needs_pytest = (profile == PROFILE_NAME) or (PROFILE_NAME in enabled)
                 text = validate_requirements(req_path.read_text(encoding="utf-8"), require_pytest=needs_pytest)
             except (OSError, UnicodeError, ProfileError) as exc:
                 raise ProfileError(f"Cannot load approved requirements for {repo} from {req_path.name} ({type(exc).__name__}). "
                                    "Check the file and package pins.") from exc
+            req_digest = requirements_digest(text)
+            if raw_py_deps is not None:
+                req_allow_sdist = bool(raw_py_deps.get("allow_source_distributions", False))
+                req_sdist_pkgs = validate_sdist_package_list(raw_py_deps.get("allowed_sdist_packages"))
+                if req_sdist_pkgs and not req_allow_sdist:
+                    raise ProfileError(f"python-deps.allowed_sdist_packages for {repo} requires allow_source_distributions=true.")
+                if "only_binary" in raw_py_deps:
+                    req_only_bin = bool(raw_py_deps["only_binary"])
+                    if not req_only_bin and not req_allow_sdist:
+                        raise ProfileError(f"python-deps.only_binary=false for {repo} requires allow_source_distributions=true.")
+                else:
+                    req_only_bin = not req_allow_sdist
+                py_deps_cfg = {
+                    "source": "policy",
+                    "kind": "requirements",
+                    "only_binary": req_only_bin,
+                    "allow_source_distributions": req_allow_sdist,
+                    "allowed_sdist_packages": list(req_sdist_pkgs),
+                    "manager": raw_py_deps.get("manager", "auto"),
+                    "python_version": raw_py_deps.get("python_version"),
+                }
         else:
             text = ""  # a profile without Python dependencies has nothing to approve
+            req_digest = requirements_digest(text)
+
         extra: dict = {}
+        if py_deps_cfg is not None:
+            extra["python-deps"] = py_deps_cfg
         if "source_exclude_prefixes" in entry:
             extra["source_exclude_prefixes"] = validate_source_exclude_prefixes(
                 entry["source_exclude_prefixes"], test_dirs=tuple(roots),
@@ -1072,7 +1665,7 @@ def load_policies(path: str | Path) -> RepoPolicies:
             if p != profile and p not in {SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE}:
                 extra.setdefault(p, {})
         for p_name in PROFILES:
-            if p_name in entry and p_name not in {NODE_PROFILE, BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE} and p_name != profile:
+            if p_name in entry and p_name not in {NODE_PROFILE, BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE, SANDBOX_EXEC_PROFILE, REPO_TASK_PROFILE}:
                 val = entry[p_name]
                 if isinstance(val, dict):
                     cleaned_p: dict = dict(val)
@@ -1080,9 +1673,46 @@ def load_policies(path: str | Path) -> RepoPolicies:
                         cleaned_p["cwd"] = validate_repo_path(cleaned_p["cwd"])
                     if "env" in cleaned_p:
                         cleaned_p["env"] = validate_env_vars(cleaned_p["env"])
+                    if "argv" in cleaned_p:
+                        cleaned_p["argv"] = list(validate_argv_list(cleaned_p["argv"]))
+                    if "tool" in cleaned_p:
+                        allowed_tools = {"ty", "pyright", "mypy"} if p_name == PYTHON_TYPECHECK_PROFILE else {"ruff"} if p_name == PYTHON_LINT_PROFILE else set()
+                        if cleaned_p["tool"] not in allowed_tools:
+                            raise ProfileError(f"Invalid tool {cleaned_p['tool']!r} for {p_name} in {repo}.")
+                    if "needs_env" in cleaned_p:
+                        cleaned_p["needs_env"] = bool(cleaned_p["needs_env"])
+                    if "allow_extra_args" in cleaned_p:
+                        cleaned_p["allow_extra_args"] = bool(cleaned_p["allow_extra_args"])
+                    if p_name == PYTHON_BUILD_PROFILE:
+                        if "build_requirements" in cleaned_p:
+                            breq_name = cleaned_p.pop("build_requirements")
+                            if not isinstance(breq_name, str) or not breq_name:
+                                raise ProfileError(f"Invalid build_requirements for {p_name} in {repo}.")
+                            breq_path = (file.parent / breq_name).resolve()
+                            if file.parent.resolve() not in breq_path.parents:
+                                raise ProfileError("Build requirements files must live beside the policy file.")
+                            try:
+                                breq_text = validate_requirements(breq_path.read_text(encoding="utf-8"), require_pytest=False)
+                            except (OSError, UnicodeError, ProfileError) as exc:
+                                raise ProfileError(f"Cannot load build requirements for {repo} from {breq_path.name}: {exc}") from exc
+                            cleaned_p["build_requirements"] = breq_text
+                            cleaned_p["build_requirements_sha256"] = requirements_digest(breq_text)
+                        b_sdist = bool(cleaned_p.get("allow_source_distributions", False))
+                        b_sdist_pkgs = validate_sdist_package_list(cleaned_p.get("allowed_sdist_packages"))
+                        if b_sdist_pkgs and not b_sdist:
+                            raise ProfileError(f"{p_name}.allowed_sdist_packages for {repo} requires allow_source_distributions=true.")
+                        if "only_binary" in cleaned_p:
+                            b_only_bin = bool(cleaned_p["only_binary"])
+                            if not b_only_bin and not b_sdist:
+                                raise ProfileError(f"{p_name}.only_binary=false for {repo} requires allow_source_distributions=true.")
+                        else:
+                            b_only_bin = not b_sdist
+                        cleaned_p["allow_source_distributions"] = b_sdist
+                        cleaned_p["allowed_sdist_packages"] = list(b_sdist_pkgs)
+                        cleaned_p["only_binary"] = b_only_bin
                     extra[p_name] = cleaned_p
                 else:
-                    extra[p_name] = {}
+                    extra.setdefault(p_name, {})
         if NODE_PROFILE in entry:
             table = entry[NODE_PROFILE]
             node_dirs = table.get("test_dirs", dirs) if isinstance(table, dict) else None
@@ -1392,5 +2022,5 @@ def load_policies(path: str | Path) -> RepoPolicies:
             for enabled_profile in inherited.profiles:
                 if enabled_profile in {BROWSER_PROFILE, PLAYWRIGHT_SPEC_PROFILE}:
                     extra.setdefault(enabled_profile, inherited.extra.get(enabled_profile, {}))
-        policies[repo.casefold()] = RepoPolicy(repo, profile, tuple(roots), text, requirements_digest(text), extra)
+        policies[repo.casefold()] = RepoPolicy(repo, profile, tuple(roots), text, req_digest, extra)
     return policies
