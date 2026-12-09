@@ -977,7 +977,9 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 if repo is None:
                     raise ValidationError("source_tree requires repo.")
                 source_tree = validate_sha(source_tree, "source_tree").lower()
-            facts = service.probe_runner(max_age=0) if (probe_runner and service is not None) else None
+            facts = None
+            if probe_runner and service is not None:
+                facts = service.probe_runner(max_age=0) if source_tree else service.probe_runner()
             try:
                 policies = current_policies()
                 policy_status = {"state": "loaded" if runs else "not_configured"}
