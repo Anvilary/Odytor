@@ -445,7 +445,7 @@ def describe(
             "historical_verified_profiles": [],
             "latest_profile_evidence": {},
         }
-        if service is None or repo is None or not hasattr(service, "store"):
+        if service is None or not repo_allowed or not hasattr(service, "store"):
             return ev
         try:
             records = service.store.records()
@@ -494,14 +494,14 @@ def describe(
                 newest_for_scope.add(prof)
                 if st == "passed" and current:
                     ev["verified_profiles"].append(prof)
-                elif st in {"setup_error", "failed", "timeout"}:
+                elif current and st in {"setup_error", "failed", "timeout"}:
                     ev["failed_profiles"].append(prof)
             dependency_failure = st == "setup_error" and fail_kind in {
-                "dependency_installation", "dependency_resolution", "runtime_incompatible", "resource_exhausted",
+                "prepare", "dependency_installation", "dependency_resolution", "runtime_incompatible", "resource_exhausted",
             }
             if prof != "python-build" and ev["dep_env_prepared"] is None:
                 # Without an exact tree, report failures as historical observations only.
-                if dependency_failure and matches_scope:
+                if dependency_failure and current:
                     ev["dep_env_prepared"] = False
                     ev["last_setup_error"] = {"run_id": rec.get("run_id"), "profile": prof,
                                               "kind": fail_kind, "message": fail.get("message")}

@@ -412,6 +412,39 @@ def test_uv_lock_export_respects_groups_extras_requires_python_and_rejects_unsaf
         validate_uv_lock_spec(bad_build_sys, SAMPLE_UV_LOCK, groups=("dev",), allow_source_distributions=True)
 
 
+def test_uv_lock_export_propagates_each_marker_path_to_transitive_requirements():
+    lock = f"""
+[[package]]
+name = "app"
+source = {{ editable = "." }}
+dependencies = [
+    {{ name = "shared", marker = "sys_platform == 'win32'" }},
+    {{ name = "bridge" }},
+]
+
+[[package]]
+name = "bridge"
+version = "1.0"
+dependencies = [{{ name = "shared", marker = "sys_platform == 'linux'" }}]
+
+[[package]]
+name = "shared"
+version = "1.0"
+dependencies = [{{ name = "leaf", marker = "implementation_name != 'pypy'" }}]
+
+[[package]]
+name = "leaf"
+version = "1.0"
+wheels = [{{ hash = "sha256:{'a' * 64}" }}]
+"""
+    exported = export_requirements_from_uv_lock('[project]\nname = "app"\n', lock)
+    leaf = next(line for line in exported.splitlines() if line.startswith("leaf=="))
+    assert "sys_platform == 'linux'" in leaf
+    assert "sys_platform == 'win32'" in leaf
+    assert "implementation_name != 'pypy'" in leaf
+    assert f"--hash=sha256:{'a' * 64}" in leaf
+
+
 def test_python_version_matching_and_incompatible_runtime_fail_early():
     assert python_version_matches("3.12.3", ">=3.12")
     assert python_version_matches("3.13.1", ">=3.12,<3.14")
@@ -823,7 +856,7 @@ def test_capability_current_evidence_requires_exact_provenance(tmp_path, monkeyp
                   "result": {"runner": {"image_id": image, "execution_contract_sha256": contract},
                              "environment": {"cache_status": "miss"}}}
         if status == "setup_error":
-            record["result"]["failure"] = {"kind": "dependency_installation", "message": "A required wheel is unavailable."}
+            record["result"]["failure"] = {"kind": "prepare", "message": "A required wheel is unavailable."}
             record["result"]["environment"]["cache_status"] = "failed"
         if provenance:
             record["control_plane_revision"] = revision

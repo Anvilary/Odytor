@@ -7,6 +7,7 @@ import json
 import re
 import socket
 import tomllib
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -938,64 +939,62 @@ def _analyze_uv_lock(
                 return exact
         return cands
 
-    # Map (pkg_name, version) -> {"pkg": dict, "markers": set[str], "unconditional": bool, "extras": set[str]}
+    # Each dependency path carries a conjunction of marker expressions.
     selected: dict[tuple[str, str], dict[str, Any]] = {}
-    queue: list[tuple[dict[str, Any], str | None, tuple[str, ...]]] = []
+    queue: deque[tuple[dict[str, Any], frozenset[str], frozenset[str]]] = deque()
+    queued: set[tuple[str, str, frozenset[str], frozenset[str]]] = set()
+    root_name = _norm_pkg_name(root_pkg.get("name", ""))
 
-    def _enqueue_edges(edges: Any, parent_marker: str | None) -> None:
+    def _enqueue_edges(edges: Any, parent_markers: frozenset[str] = frozenset()) -> None:
         if not isinstance(edges, list):
             return
         for edge in edges:
             if not isinstance(edge, dict) or not isinstance(edge.get("name"), str):
                 continue
             ename = _norm_pkg_name(edge["name"])
-            if ename == _norm_pkg_name(root_pkg.get("name", "")):
+            if ename == root_name:
                 continue
-            emarker = edge.get("marker") if isinstance(edge.get("marker"), str) and edge.get("marker").strip() else None
-            if parent_marker and emarker:
-                combined_marker = f"({parent_marker}) and ({emarker})"
-            else:
-                combined_marker = parent_marker or emarker
-            edge_extras = tuple(str(x) for x in (edge.get("extra") or []) if isinstance(x, str))
+            marker = edge.get("marker")
+            markers = parent_markers | {marker.strip()} if isinstance(marker, str) and marker.strip() else parent_markers
+            edge_extras = frozenset(x for x in (edge.get("extra") or []) if isinstance(x, str))
             for target in _select_pkg(ename, edge.get("version") if isinstance(edge.get("version"), str) else None):
-                queue.append((target, combined_marker, edge_extras))
+                key = (ename, str(target.get("version") or ""), markers, edge_extras)
+                if key not in queued:
+                    if len(queued) >= MAX_REQUIREMENT_LINES * 16:
+                        raise ProfileError("uv.lock dependency marker graph is too large.")
+                    queued.add(key)
+                    queue.append((target, markers, edge_extras))
 
-    _enqueue_edges(root_pkg.get("dependencies"), None)
+    _enqueue_edges(root_pkg.get("dependencies"))
     opt_deps = root_pkg.get("optional-dependencies") if isinstance(root_pkg.get("optional-dependencies"), dict) else {}
     for extra in extras:
         if extra not in opt_deps:
             raise ProfileError(f"Unknown extra '{extra}' in uv.lock for {root_pkg.get('name', 'project')}.")
-        _enqueue_edges(opt_deps[extra], None)
+        _enqueue_edges(opt_deps[extra])
     dev_deps = root_pkg.get("dev-dependencies") if isinstance(root_pkg.get("dev-dependencies"), dict) else {}
     for grp in groups:
         if grp not in dev_deps:
             raise ProfileError(f"Unknown dependency group '{grp}' in uv.lock for {root_pkg.get('name', 'project')}.")
-        _enqueue_edges(dev_deps[grp], None)
+        _enqueue_edges(dev_deps[grp])
 
     while queue:
-        pkg, marker, req_extras = queue.pop(0)
+        pkg, markers, req_extras = queue.popleft()
         pname = _norm_pkg_name(pkg.get("name", ""))
         pver = str(pkg.get("version") or "")
         if not pname or not pver:
             continue
         key = (pname, pver)
-        entry = selected.get(key)
-        is_new = entry is None
-        if entry is None:
-            entry = {"pkg": pkg, "markers": set(), "unconditional": False, "extras": set()}
-            selected[key] = entry
-        if marker is None:
-            entry["unconditional"] = True
-        else:
-            entry["markers"].add(marker)
-        new_extras = [ex for ex in req_extras if ex not in entry["extras"]]
-        entry["extras"].update(req_extras)
-        if is_new:
-            _enqueue_edges(pkg.get("dependencies"), marker)
+        entry = selected.setdefault(key, {"pkg": pkg, "contexts": {}})
+        contexts = entry["contexts"]
+        if markers not in contexts:
+            contexts[markers] = set()
+            _enqueue_edges(pkg.get("dependencies"), markers)
+        new_extras = req_extras - contexts[markers]
+        contexts[markers].update(req_extras)
         pkg_opts = pkg.get("optional-dependencies") if isinstance(pkg.get("optional-dependencies"), dict) else {}
-        for ex in new_extras:
+        for ex in sorted(new_extras):
             if ex in pkg_opts:
-                _enqueue_edges(pkg_opts[ex], marker)
+                _enqueue_edges(pkg_opts[ex], markers)
 
     lines: list[str] = []
     sdist_only: list[str] = []
@@ -1003,8 +1002,12 @@ def _analyze_uv_lock(
         info = selected[(pname, pver)]
         pkg = info["pkg"]
         req_str = f"{pkg['name']}=={pver}"
-        if not info["unconditional"] and info["markers"]:
-            ordered_markers = sorted(info["markers"])
+        contexts = info["contexts"]
+        if frozenset() not in contexts:
+            ordered_markers = sorted(
+                next(iter(path)) if len(path) == 1 else " and ".join(f"({m})" for m in sorted(path))
+                for path in contexts
+            )
             joined = ordered_markers[0] if len(ordered_markers) == 1 else " or ".join(f"({m})" for m in ordered_markers)
             req_str = f"{req_str} ; {joined}"
         wheels = pkg.get("wheels") or []
