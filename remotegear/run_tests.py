@@ -185,6 +185,7 @@ def submit_test_run(client: GitHubClient, repo: str, number: int, expected_head:
                 "revisions": revisions, "trees": trees, "overlay": overlay, "selectors": list(selected),
                 "test_dirs": list(test_dirs), "timeout_seconds": cfg.default_timeout,
                 "requirements_sha256": dependency_digest(policy, profile_fields),
+                "execution_policy_sha256": policy.execution_digest(),
                 "idempotency_key": idempotency_key, "request_digest": req_digest,
                 "timestamps": {"created_at": now, "started_at": None, "finished_at": None},
                 "expires_at": now + cfg.retention_hours * 3600, "result": None}
@@ -259,7 +260,7 @@ def _python_deps_header(policy: RepoPolicy) -> dict[str, Any] | None:
         for k in ("source", "kind", "groups", "extras", "only_binary",
                   "allow_source_distributions", "allowed_sdist_packages",
                   "manager", "python_version", "requires_python", "require_pytest",
-                  "build_requirements_sha256", "sha256")
+                  "build_requirements_sha256", "sdist_build_requirements", "sha256")
         if k in pd
     }
 
@@ -361,7 +362,7 @@ def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_titl
         if isinstance(prof_cfg, dict):
             cleaned_pcfg = {
                 k: prof_cfg[k]
-                for k in ("tool", "argv", "needs_env", "allow_extra_args", "cwd", "env")
+                for k in ("tool", "argv", "needs_env", "allow_extra_args", "cwd", "env", "verify_import")
                 if k in prof_cfg
             }
             if cleaned_pcfg:
@@ -384,6 +385,8 @@ def execution_inputs(policy: RepoPolicy, profile: str, selectors: Any, test_titl
                     "build_requirements_sha256": prof_cfg["build_requirements_sha256"],
                     "sha256": prof_cfg["build_requirements_sha256"],
                 }
+                if prof_cfg.get("sdist_build_requirements"):
+                    fields["python_deps"]["sdist_build_requirements"] = prof_cfg["sdist_build_requirements"]
             elif prof_cfg.get("needs_env"):
                 if not policy.requirements and py_deps is None:
                     raise ProfileError(f"Profile '{profile}' sets needs_env=true, which requires approved Python dependencies.")
@@ -552,6 +555,7 @@ def submit_workspace_run(repo: str, workspace_id: str, expected_version: int, *,
                         "committed": False, "pushed": False},
             "selectors": list(selected), "test_dirs": list(test_dirs), "timeout_seconds": run_timeout,
             "requirements_sha256": dependency_digest(policy, profile_fields),
+            "execution_policy_sha256": policy.execution_digest(),
             "artifact": taken["artifact"],
             "idempotency_key": idempotency_key, "request_digest": req_digest,
             "timestamps": {"created_at": now, "started_at": None, "finished_at": None},

@@ -281,12 +281,43 @@ def test_real_python_lint_typecheck_and_build(runner_root: Path) -> None:
     build-backend = "mini_backend"
     backend-path = ["."]
     """
-    ok_build = _run_raw(runner_root, {
+    build_header = {
         "schema": 1, "job_id": new_run_id(), "repo": "acme/demo",
         "profile": "python-build", "profile_version": PROFILES["python-build"],
         "test_dirs": ["tests"], "selectors": [], "timeout_seconds": 60,
-    }, {"pyproject.toml": pyproject_ok, "mini_backend.py": backend_py})
-    assert classify_command(ok_build, "python-build")["status"] == "passed"
+    }
+    files = {"pyproject.toml": pyproject_ok, "mini_backend.py": backend_py}
+    ok_build = _run_raw(runner_root, {**build_header, "profile_cfg": {"verify_import": "demo_pkg"}}, files)
+    verified = classify_command(ok_build, "python-build")
+    assert verified["status"] == "passed"
+    wheel = next(item for item in verified["execution"]["build_artifacts"] if item["kind"] == "wheel")
+    assert wheel["artifact_valid"] and wheel["offline_install_ok"] and wheel["installed_metadata_ok"] and wheel["import_ok"]
+
+    import_build = _run_raw(runner_root, {
+        **build_header, "job_id": new_run_id(), "profile_cfg": {"verify_import": "ghost_pkg"},
+    }, {**files, "ghost_pkg.py": "pass"})
+    import_failure = classify_command(import_build, "python-build")
+    assert import_failure["failure"]["kind"] == "artifact_verification_failed"
+    wheel = next(item for item in import_failure["execution"]["build_artifacts"] if item["kind"] == "wheel")
+    assert wheel["offline_install_ok"] and wheel["installed_metadata_ok"] and wheel["import_ok"] is False
+
+    malformed_build = _run_raw(runner_root, {
+        **build_header, "job_id": new_run_id(),
+    }, {**files, "mini_backend.py": backend_py.replace(
+        'zf.writestr("demo_pkg-0.1.0.dist-info/WHEEL",', 'zf.writestr("demo_pkg-0.1.0.dist-info/NOT-WHEEL",'
+    )})
+    malformed = classify_command(malformed_build, "python-build")
+    assert malformed["failure"]["kind"] == "artifact_verification_failed"
+    wheel = next(item for item in malformed["execution"]["build_artifacts"] if item["kind"] == "wheel")
+    assert wheel["offline_install_ok"] is False
+
+    sdist_build = _run_raw(runner_root, {
+        **build_header, "job_id": new_run_id(),
+        "profile_cfg": {"argv": ["python3", "-m", "build", "--no-isolation", "--sdist"]},
+    }, files)
+    sdist = classify_command(sdist_build, "python-build")
+    assert sdist["status"] == "passed"
+    assert [item["kind"] for item in sdist["execution"]["build_artifacts"]] == ["sdist"]
 
     bad_build = _run_raw(runner_root, {
         "schema": 1, "job_id": new_run_id(), "repo": "acme/demo",

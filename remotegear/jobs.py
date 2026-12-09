@@ -351,6 +351,8 @@ def _sanitize_runner(raw: Any) -> dict[str, Any]:
         "image_digest": _str(raw.get("image_digest"), 80) or None, "platform": _str(raw.get("platform"), 40),
         "python": _str(raw.get("python"), 20), "engine": _str(raw.get("engine"), 20),
     }
+    if isinstance(raw.get("execution_contract_sha256"), str):
+        out["execution_contract_sha256"] = _str(raw["execution_contract_sha256"], 64)
     if isinstance(raw.get("interpreter_path"), str) and raw["interpreter_path"]:
         out["interpreter_path"] = _str(raw["interpreter_path"], 120)
     if isinstance(raw.get("available_pythons"), list):
@@ -386,7 +388,7 @@ def _sanitize_environment(raw: Any) -> dict[str, Any]:
             if k in {
                 "source", "kind", "groups", "extras", "requires_python",
                 "only_binary", "allow_source_distributions", "allowed_sdist_packages",
-                "build_requirements_sha256", "manager",
+                "build_requirements_sha256", "sdist_build_requirements_sha256", "manager",
             }
         }
     if type(raw.get("lifecycle_scripts_allowed")) is bool:
@@ -913,8 +915,9 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
                     row_b["version"] = _str(ba["version"], 64)
                 if isinstance(ba.get("installed_version"), str):
                     row_b["installed_version"] = _str(ba["installed_version"], 64)
-                if type(ba.get("isolated_install_ok")) is bool:
-                    row_b["isolated_install_ok"] = ba["isolated_install_ok"]
+                for key in ("artifact_valid", "offline_install_ok", "installed_metadata_ok", "isolated_install_ok", "import_ok"):
+                    if type(ba.get(key)) is bool:
+                        row_b[key] = ba[key]
                 clean_builds.append(row_b)
         if clean_builds:
             outcome["execution"]["build_artifacts"] = clean_builds
@@ -944,6 +947,12 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
 
     kind = report.get("kind", "")
     exit_code = report.get("exit")
+    if profile == "python-build":
+        outcome["execution"]["build_command_exit"] = report.get("build_command_exit")
+        outcome["execution"]["build_verification_ok"] = report.get("build_verification_ok")
+        if report.get("build_command_exit", exit_code) == 0 and report.get("build_verification_ok") is not True:
+            return end("failed", "artifact_verification_failed",
+                       "The Python build command succeeded but its distribution outputs failed verification.")
     log_sample = ((outcome["log"] or {}).get("head", "") + "\n" + (outcome["log"] or {}).get("tail", "")).lower()
 
     if kind in {"syntax", "docs_validate"}:
@@ -1274,6 +1283,11 @@ class JobService:
 
     def enqueue(self, record: dict[str, Any], job: QueuedJob) -> None:
         """Convert a held reservation into a queued job."""
+        from remotegear.capabilities import source_revision
+
+        build = source_revision()
+        if build.get("working_tree_dirty") is not True:
+            record["control_plane_revision"] = build["revision"]
         with self._cv:
             if self._stop:
                 raise QueueFullError("The test service is shutting down.")

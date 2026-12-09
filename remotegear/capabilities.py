@@ -182,6 +182,7 @@ def describe(
     workspaces_enabled: bool = False,
     runner_facts: dict[str, Any] | None = None,
     detailed: bool = False,
+    source_tree: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the capability report. `runner_facts` is supplied only when the caller requested a live probe."""
     runs = cfg.testing
@@ -199,6 +200,14 @@ def describe(
     # Derive accurate profile availability from raw observed image tools when available so an older runner
     # image probe that only checked python/node never misreports ruff/mypy/eslint/tsc as installed.
     raw_image = facts.get("image") if isinstance(facts.get("image"), dict) else {}
+    build_identity = source_revision()
+    current_provenance = {
+        "source_tree": source_tree,
+        "control_plane_revision": build_identity["revision"] if not build_identity.get("working_tree_dirty") else None,
+        "execution_policy_sha256": policy.execution_digest() if policy else None,
+        "runner_image_id": raw_image.get("full_id") if operational else None,
+        "runner_contract_sha256": facts.get("execution_contract_sha256") if operational else None,
+    }
     raw_tools = raw_image.get("tools") if isinstance(raw_image.get("tools"), dict) else None
     raw_pythons = list(raw_image.get("pythons") or ()) if isinstance(raw_image.get("pythons"), list) else None
     if isinstance(raw_tools, dict):
@@ -432,6 +441,9 @@ def describe(
             "workflow_verified": None,
             "last_setup_error": None,
             "verified_profiles": [],
+            "failed_profiles": [],
+            "historical_verified_profiles": [],
+            "latest_profile_evidence": {},
         }
         if service is None or repo is None or not hasattr(service, "store"):
             return ev
@@ -443,41 +455,65 @@ def describe(
             r for r in records
             if isinstance(r, dict)
             and r.get("repo", "").casefold() == repo.casefold()
-            and (principal is None or r.get("owner") == principal)
+            and r.get("owner") == principal
+            and r.get("status") in {"passed", "failed", "completed", "setup_error", "timeout"}
+            and r.get("profile") in REGISTRY
         ]
         matching.sort(key=lambda r: ((r.get("timestamps") or {}).get("created_at") or 0.0, r.get("run_id") or ""), reverse=True)
-        verified_profs: list[str] = []
-        failed_profs: list[str] = []
-        dep_prepared: bool | None = None
-        last_setup: dict[str, Any] | None = None
+        historical = {r["profile"] for r in matching if r["status"] == "passed"}
+        latest_by_profile = ev["latest_profile_evidence"]
+        newest_for_scope: set[str] = set()
+        can_verify = all(current_provenance.values())
         for rec in matching:
-            st = rec.get("status")
-            prof = rec.get("profile")
+            st, prof = rec["status"], rec["profile"]
             res = rec.get("result") or {}
-            cache_st = ((res.get("environment") or {}).get("cache") or {}).get("status")
+            runner = res.get("runner") or {}
             fail = res.get("failure") or {}
             fail_kind = fail.get("kind")
-            if st == "passed" and isinstance(prof, str) and prof not in verified_profs:
-                verified_profs.append(prof)
-            elif st in {"setup_error", "failed"} and isinstance(prof, str) and prof not in failed_profs:
-                failed_profs.append(prof)
-            if dep_prepared is None:
-                if cache_st in {"hit", "built"} or st in {"passed", "failed", "completed"}:
-                    if rec.get("requirements_sha256"):
-                        dep_prepared = True
-                elif st == "setup_error" and fail_kind in {"dependency_installation", "dependency_resolution", "runtime_incompatible", "resource_exhausted"}:
-                    dep_prepared = False
-                    last_setup = {
-                        "run_id": rec.get("run_id"),
-                        "profile": prof,
-                        "kind": fail_kind,
-                        "message": fail.get("message"),
-                    }
-        ev["dep_env_prepared"] = dep_prepared
-        ev["workflow_verified"] = bool(verified_profs) if matching else None
-        ev["verified_profiles"] = sorted(verified_profs)
-        ev["failed_profiles"] = sorted(failed_profs)
-        ev["last_setup_error"] = last_setup
+            provenance = {
+                "source_tree": (rec.get("trees") or {}).get("effective_tree"),
+                "control_plane_revision": rec.get("control_plane_revision"),
+                "execution_policy_sha256": rec.get("execution_policy_sha256"),
+                "runner_image_id": runner.get("image_id") or None,
+                "runner_contract_sha256": runner.get("execution_contract_sha256"),
+            }
+            matches_scope = all(
+                current_provenance[k] and provenance[k] == current_provenance[k]
+                for k in ("source_tree", "control_plane_revision", "execution_policy_sha256")
+            )
+            latest = matches_scope and prof not in newest_for_scope
+            current = bool(latest and can_verify and provenance == current_provenance)
+            evidence = {
+                "run_id": rec.get("run_id"), "status": st, "current": current,
+                "requirements_sha256": rec.get("requirements_sha256") or None, **provenance,
+                **({"failure": {"kind": fail_kind, "message": fail.get("message")}} if fail_kind else {}),
+            }
+            if latest or prof not in latest_by_profile:
+                latest_by_profile[prof] = evidence
+            if latest:
+                newest_for_scope.add(prof)
+                if st == "passed" and current:
+                    ev["verified_profiles"].append(prof)
+                elif st in {"setup_error", "failed", "timeout"}:
+                    ev["failed_profiles"].append(prof)
+            dependency_failure = st == "setup_error" and fail_kind in {
+                "dependency_installation", "dependency_resolution", "runtime_incompatible", "resource_exhausted",
+            }
+            if prof != "python-build" and ev["dep_env_prepared"] is None:
+                # Without an exact tree, report failures as historical observations only.
+                if dependency_failure and matches_scope:
+                    ev["dep_env_prepared"] = False
+                    ev["last_setup_error"] = {"run_id": rec.get("run_id"), "profile": prof,
+                                              "kind": fail_kind, "message": fail.get("message")}
+                elif ev["last_setup_error"] is None and dependency_failure:
+                    ev["last_setup_error"] = {"run_id": rec.get("run_id"), "profile": prof,
+                                              "kind": fail_kind, "message": fail.get("message"), "historical": True}
+                elif current and (res.get("environment") or {}).get("cache_status") in {"miss", "hit", "hit_after_wait"}:
+                    ev["dep_env_prepared"] = True
+                    ev["last_setup_error"] = None
+        ev["historical_verified_profiles"] = sorted(historical)
+        ev["verified_profiles"].sort()
+        ev["workflow_verified"] = bool(ev["verified_profiles"]) if newest_for_scope and can_verify else None
         return ev
 
     engineering_readiness = None
@@ -525,7 +561,8 @@ def describe(
         else:
             insp = edit_r = _readiness_row("ready")
 
-        unit_r = _check_profiles(("python-pytest", "node-test", "c-test", "repo-task", "sandbox-exec"), "Unit testing")
+        unit_profiles = ("python-pytest", "node-test", "c-test", "repo-task", "sandbox-exec")
+        unit_r = _check_profiles(unit_profiles, "Unit testing")
         build_r = _check_profiles(("python-build", "node-build", "cmake-build", "make-build", "repo-task", "sandbox-exec"), "Building")
         if repo_allowed is False:
             integ_r = _readiness_row("not_authorized", f"Repository '{repo}' is not allowed.")
@@ -582,7 +619,7 @@ def describe(
             dep_r = _readiness_row("policy_disabled", f"No execution policy entry for '{repo}'.")
         elif not has_python_deps and "node-deps" not in policy.extra:
             dep_r = _readiness_row("ready", "No Python or Node dependency preparation required by policy.")
-        elif repo_evidence and repo_evidence["last_setup_error"] is not None:
+        elif repo_evidence and repo_evidence["dep_env_prepared"] is False:
             err = repo_evidence["last_setup_error"]
             dep_r = _readiness_row(
                 "setup_error",
@@ -600,10 +637,17 @@ def describe(
         else:
             dep_r = _readiness_row("configured", "Dependency manifest configured and runner is operational, but environment has not yet been prepared cleanly in observed runs.")
             dep_r["env_prepared"] = False
+        if repo_evidence and (last_error := repo_evidence["last_setup_error"]) and last_error.get("historical"):
+            dep_r["last_setup_error"] = last_error
 
         if unit_r.get("status") == "ready" and repo_evidence is not None:
             unit_r["dep_env_prepared"] = repo_evidence["dep_env_prepared"]
-            unit_r["workflow_verified"] = repo_evidence["workflow_verified"]
+            if set(unit_profiles).intersection(repo_evidence["verified_profiles"]):
+                unit_r["workflow_verified"] = True
+            elif set(unit_profiles).intersection(repo_evidence["failed_profiles"]):
+                unit_r["workflow_verified"] = False
+            else:
+                unit_r["workflow_verified"] = None
             if repo_evidence["last_setup_error"] is not None:
                 unit_r["last_setup_error"] = repo_evidence["last_setup_error"]
         if build_r.get("status") == "ready" and repo_evidence is not None:
@@ -628,11 +672,14 @@ def describe(
                 "dep_env_prepared": repo_evidence["dep_env_prepared"],
                 "workflow_verified": repo_evidence["workflow_verified"],
                 "verified_profiles": repo_evidence["verified_profiles"],
+                "historical_verified_profiles": repo_evidence["historical_verified_profiles"],
+                "current_provenance": current_provenance,
+                **({"latest_profile_evidence": repo_evidence["latest_profile_evidence"]} if detailed else {}),
             }
 
     include_full_limits = detailed or (repo is not None)
     report: dict[str, Any] = {
-        "remotegear": {"product": "RemoteGear", "version": __version__, "license": "AGPL-3.0-or-later", **source_revision()},
+        "remotegear": {"product": "RemoteGear", "version": __version__, "license": "AGPL-3.0-or-later", **build_identity},
         "transport": "remote" if remote else "local_stdio",
         "detail_level": "detailed" if detailed else "compact",
         "caller": {"principal": principal, "repository": repo, "repository_permitted": repo_allowed,

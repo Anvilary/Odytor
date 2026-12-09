@@ -270,6 +270,7 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
             "overlay": {"supplied": False, "applied": False, "sha256": None, "paths": [], "patch_status": "none", "committed": False, "pushed": False},
             "selectors": [], "test_dirs": [], "timeout_seconds": cfg.default_timeout,
             "requirements_sha256": dependency_digest(policy, browser_py_fields) if serve.get("kind") == "command" else "",
+            "execution_policy_sha256": policy.execution_digest(),
             "browser": {"session_id": session["session_id"], "steps_total": len(combined["steps"]), "replay": len(history),
                         "new_steps": len(new_steps)},
             "artifact": taken["artifact"], "timestamps": {"created_at": now, "started_at": None, "finished_at": None},

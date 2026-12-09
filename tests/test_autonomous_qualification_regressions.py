@@ -22,7 +22,7 @@ from remotegear import browser, capabilities, dep_cache, harness, sandbox
 from remotegear.artifacts import ArtifactLimits, ArtifactStore
 from remotegear.browser_spec import SpecError, validate_serve
 from remotegear.config import RunSettings, Settings, WorkspaceSettings
-from remotegear.jobs import JobService, classify, classify_browser, new_run_id
+from remotegear.jobs import JobService, classify, classify_browser, classify_command, new_run_id
 from remotegear.profile import (
     ProfileError,
     build_argv,
@@ -30,6 +30,7 @@ from remotegear.profile import (
     export_requirements_from_uv_lock,
     load_policies,
     python_version_matches,
+    validate_requirements,
     validate_pytest_extra_args,
     validate_uv_lock_spec,
 )
@@ -257,12 +258,21 @@ def test_setup_error_preserves_terminal_diagnostic_and_redacted_prep_log_artifac
     assert "pybars3==0.9.7" in full_art
 
 
-def test_prep_uses_prefer_binary_by_default_and_only_binary_when_configured(tmp_path, monkeypatch):
+def test_prep_requires_a_separate_pinned_build_environment_for_sdists(tmp_path, monkeypatch):
     seen_commands: list[list[str]] = []
 
     def fake_run(cmd, *args, **kwargs):
         seen_commands.append(list(cmd))
         if "install" in cmd:
+            if "--no-deps" in cmd:
+                assert "--only-binary=:all:" in cmd and "--require-hashes" in cmd
+                assert cmd[-1].endswith("sdist-build-requirements.txt")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"Approved build wheels installed\n")
+            if "--no-build-isolation" in cmd:
+                assert "--require-hashes" in cmd
+                if "--python" in cmd:
+                    assert cmd[cmd.index("--python") + 1].endswith("/bin/python")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"Source distributions built\n")
             if "--only-binary=:all:" in cmd or "--only-binary" in cmd:
                 return subprocess.CompletedProcess(
                     cmd, 1, stdout=b"ERROR: Could not find a version that satisfies the requirement pybars3==0.9.7\n"
@@ -291,6 +301,13 @@ def test_prep_uses_prefer_binary_by_default_and_only_binary_when_configured(tmp_
     assert rep_default["exit"] == 1
     assert any("--only-binary=:all:" in c for c in seen_commands)
 
+    seen_commands.clear()
+    missing = harness._prep({"timeout": 60, "only_binary": False, "manager": "pip"})
+    assert missing["exit"] != 0
+    assert seen_commands == []
+    pinned_build = input_dir / "sdist-build-requirements.txt"
+    pinned_build.write_text(f"setuptools==80.9.0 --hash=sha256:{'a' * 64}\n", encoding="utf-8")
+
     # Explicit opt-in with scoped allowed_sdist_packages uses --only-binary=:all: --no-binary=<pkg>
     seen_commands.clear()
     rep_scoped = harness._prep({
@@ -301,6 +318,7 @@ def test_prep_uses_prefer_binary_by_default_and_only_binary_when_configured(tmp_
         "require_pytest": True,
         "python_executable": sys.executable,
     })
+    assert rep_scoped["exit"] == 0
     assert any("--only-binary=:all:" in c and "--no-binary=pybars3,pymeta3" in c for c in seen_commands)
 
     # Explicit broad sdist opt-in: --prefer-binary
@@ -327,6 +345,7 @@ def test_prep_uses_prefer_binary_by_default_and_only_binary_when_configured(tmp_
         "python_executable": sys.executable,
     })
     assert rep_uv_scoped["manager"] == "uv"
+    assert rep_uv_scoped["exit"] == 0
     assert any(
         c[0] == "/usr/local/bin/uv"
         and "--only-binary" in c
@@ -512,6 +531,7 @@ def test_pytest_extra_args_typecheck_tool_and_browser_app_profile_wiring(tmp_pat
     assert pr_argv == ["pyright", "src/app"]
 
     policy_path = tmp_path / "policy.toml"
+    (tmp_path / "sdist-build.txt").write_text(f"setuptools==80.9.0 --hash=sha256:{'a' * 64}\n", encoding="utf-8")
     policy_path.write_text("""
 [repos."owner/app"]
 profile = "python-pytest"
@@ -523,6 +543,7 @@ source = "repo"
 groups = ["dev"]
 allow_source_distributions = true
 allowed_sdist_packages = ["pybars3", "pymeta3"]
+sdist_build_requirements = "sdist-build.txt"
 manager = "auto"
 
 [repos."owner/app".python-typecheck]
@@ -593,6 +614,7 @@ services = ["postgres"]
 
 def test_workspace_run_repo_uv_lock_and_capabilities_honest_verification(tmp_path):
     policy_path = tmp_path / "policy.toml"
+    (tmp_path / "sdist-build.txt").write_text(f"setuptools==80.9.0 --hash=sha256:{'a' * 64}\n", encoding="utf-8")
     (tmp_path / "build.requirements.txt").write_text("hatchling==1.27.0\nuv-dynamic-versioning==0.8.2\n", encoding="utf-8")
     policy_path.write_text("""
 [repos."owner/app"]
@@ -605,6 +627,7 @@ source = "repo"
 groups = ["dev"]
 allow_source_distributions = true
 allowed_sdist_packages = ["pybars3", "pymeta3"]
+sdist_build_requirements = "sdist-build.txt"
 
 [repos."owner/app".python-typecheck]
 tool = "ty"
@@ -686,11 +709,12 @@ env = { APP_ENV = "isolated" }
     )
     assert cap["available_pythons"] == [{"version": "3.12.3", "executable": "/usr/bin/python"}]
     assert cap["repository_policy"]["build_requirements_configured"] is True
-    assert cap["engineering_readiness"]["dependency_preparation"]["status"] == "setup_error"
+    assert cap["engineering_readiness"]["dependency_preparation"]["status"] == "configured"
+    assert cap["engineering_readiness"]["dependency_preparation"]["last_setup_error"]["historical"] is True
     assert cap["engineering_readiness"]["building"]["status"] == "ready"
     assert cap["engineering_readiness"]["building"]["workflow_verified"] is None
-    assert cap["engineering_readiness"]["verification_summary"]["dep_env_prepared"] is False
-    assert cap["engineering_readiness"]["verification_summary"]["workflow_verified"] is False
+    assert cap["engineering_readiness"]["verification_summary"]["dep_env_prepared"] is None
+    assert cap["engineering_readiness"]["verification_summary"]["workflow_verified"] is None
     tc_prof = {p["name"]: p for p in cap["execution_profiles"]}["python-typecheck"]
     assert tc_prof["installed_on_runner"] is True
 
@@ -753,3 +777,93 @@ build_requirements = "../outside.txt"
     (tmp_path / "req.txt").write_text("pytest==8.3.5\n", encoding="utf-8")
     with pytest.raises(ProfileError, match="beside the policy file"):
         load_policies(p_bad3)
+
+    with pytest.raises(ProfileError, match="hash every package"):
+        validate_requirements("setuptools==80.9.0\n", require_pytest=False, require_hashes=True)
+    with pytest.raises(ProfileError, match="at least one package"):
+        validate_requirements("# empty lock\n", require_pytest=False, require_hashes=True)
+
+
+def test_python_build_verification_failure_is_a_failed_run():
+    artifact = {"name": "demo-1.0-py3-none-any.whl", "kind": "wheel", "artifact_valid": True,
+                "offline_install_ok": False, "installed_metadata_ok": False, "isolated_install_ok": False}
+    report = {"harness": 1, "kind": "builder", "exit": 1, "build_command_exit": 0,
+              "build_artifacts": [artifact], "build_verification_ok": False}
+    result = classify_command({"report": report}, "python-build")
+    assert result["status"] == "failed"
+    assert result["failure"]["kind"] == "artifact_verification_failed"
+    assert result["execution"]["build_command_exit"] == 0
+    assert result["execution"]["build_artifacts"][0]["offline_install_ok"] is False
+    assert classify_command({"report": {"harness": 1, "kind": "builder", "exit": 0}}, "python-build")["status"] == "failed"
+
+
+def test_capability_current_evidence_requires_exact_provenance(tmp_path, monkeypatch):
+    repo = "owner/app"
+    policy_path = tmp_path / "policy.toml"
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("pytest==8.3.5\n")
+    policy_path.write_text('[repos."owner/app"]\nprofile = "python-pytest"\ntest_dirs = ["tests"]\n'
+                           'requirements = "requirements.txt"\n')
+    run_cfg = RunSettings(runner_command=("echo",), policies_path=str(policy_path), data_dir=str(tmp_path / "runs"))
+    cfg = Settings(github_token=None, github_api_url="https://api.github.com", auth_token=None,
+                   default_max_diff_lines=500, default_max_diff_bytes=1048576,
+                   allowed_repositories=(repo,), testing=run_cfg)
+    service = JobService(run_cfg)
+    service.store.directory.mkdir(parents=True)
+    revision, tree, image, contract = "1" * 40, "2" * 40, "3" * 64, "4" * 64
+    monkeypatch.setattr(capabilities, "source_revision", lambda: {"revision": revision})
+    policies = load_policies(policy_path)
+
+    def store(status, created_at, *, owner="alice", provenance=True):
+        run_id = new_run_id()
+        record = {"run_id": run_id, "repo": repo, "owner": owner, "profile": "python-pytest", "status": status,
+                  "timestamps": {"created_at": created_at},
+                  "trees": {"effective_tree": tree},
+                  "requirements_sha256": policies[repo].requirements_sha256,
+                  "result": {"runner": {"image_id": image, "execution_contract_sha256": contract},
+                             "environment": {"cache_status": "miss"}}}
+        if status == "setup_error":
+            record["result"]["failure"] = {"kind": "dependency_installation", "message": "A required wheel is unavailable."}
+            record["result"]["environment"]["cache_status"] = "failed"
+        if provenance:
+            record["control_plane_revision"] = revision
+            record["execution_policy_sha256"] = policies[repo].execution_digest()
+        service.store.save(record)
+        return run_id
+
+    def describe(*, source_tree=tree, image_id=image, runner_contract=contract, probe=True, owner="alice"):
+        facts = {"state": "ok", "facts": {"image": {"full_id": image_id, "tools": {"python": True}},
+                                        "execution_contract_sha256": runner_contract}}
+        return capabilities.describe(
+            cfg, policies=load_policies(policy_path), service=service, remote=True, principal=owner,
+            repo=repo, detailed=True, runner_facts=facts if probe else None, source_tree=source_tree,
+        )["engineering_readiness"]
+
+    store("passed", 1, provenance=False)
+    assert describe()["verification_summary"]["verified_profiles"] == []
+    assert describe()["verification_summary"]["historical_verified_profiles"] == ["python-pytest"]
+    store("passed", 2)
+    assert describe()["verification_summary"]["verified_profiles"] == ["python-pytest"]
+    assert describe()["dependency_preparation"]["env_prepared"] is True
+    for changed in ({"source_tree": None}, {"source_tree": "5" * 40}, {"probe": False}, {"owner": "bob"},
+                    {"image_id": "6" * 64}, {"runner_contract": "7" * 64}):
+        assert describe(**changed)["verification_summary"]["verified_profiles"] == []
+    monkeypatch.setattr(capabilities, "source_revision", lambda: {"revision": "8" * 40})
+    assert describe()["verification_summary"]["verified_profiles"] == []
+    monkeypatch.setattr(capabilities, "source_revision", lambda: {"revision": revision})
+    requirements.write_text("pytest==8.4.0\n")
+    assert describe()["verification_summary"]["verified_profiles"] == []
+    requirements.write_text("pytest==8.3.5\n")
+    policy_path.write_text(policy_path.read_text() + 'source_exclude_prefixes = ["vendor"]\n')
+    assert describe()["verification_summary"]["verified_profiles"] == []
+    policy_path.write_text(policy_path.read_text().split("source_exclude_prefixes", 1)[0])
+
+    failure = store("setup_error", 3)
+    store("passed", 4, owner="bob")
+    readiness = describe()
+    assert readiness["dependency_preparation"]["status"] == "setup_error"
+    assert readiness["dependency_preparation"]["last_setup_error"]["run_id"] == failure
+    assert readiness["verification_summary"]["workflow_verified"] is False
+    assert readiness["verification_summary"]["latest_profile_evidence"]["python-pytest"]["run_id"] == failure
+    store("passed", 5)
+    assert describe()["verification_summary"]["workflow_verified"] is True

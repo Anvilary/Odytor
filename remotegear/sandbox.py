@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from remotegear import dep_cache
@@ -549,6 +549,7 @@ def _prepare(
     python_ver: str = "",
     only_binary: bool = True,
     allowed_sdist_packages: tuple[str, ...] | list[str] = (),
+    sdist_build_requirements: str = "",
     manager: str = "auto",
     require_pytest: bool = True,
     cache_key: str = "",
@@ -562,6 +563,8 @@ def _prepare(
         prep.mkdir(mode=0o755)
         os.chmod(prep, 0o755)
         _write(prep / "requirements.txt", requirements)
+        if sdist_build_requirements:
+            _write(prep / "sdist-build-requirements.txt", sdist_build_requirements)
         _write(prep / "job.json", json.dumps({
             "timeout": cfg.prep_timeout,
             "python_executable": python_exe,
@@ -795,6 +798,11 @@ def _validate_python_deps_header(raw: object) -> dict | None:
     if req_py is not None and (not isinstance(req_py, str) or len(req_py) > 64):
         raise ProfileError("Invalid python_deps.requires_python.")
     build_req_sha = str(raw.get("build_requirements_sha256") or "")
+    sdist_reqs = ""
+    if not only_bin:
+        sdist_reqs = validate_requirements(
+            raw.get("sdist_build_requirements"), require_pytest=False, require_hashes=True,
+        )
     return {
         "source": source,
         "kind": str(raw.get("kind") or ("uv_lock" if source == "repo" else "requirements")),
@@ -808,6 +816,7 @@ def _validate_python_deps_header(raw: object) -> dict | None:
         "requires_python": req_py.strip() if isinstance(req_py, str) and req_py.strip() else "",
         "require_pytest": bool(raw.get("require_pytest", True)),
         "build_requirements_sha256": build_req_sha,
+        "sdist_build_requirements": sdist_reqs,
         "sha256": str(raw.get("sha256") or ""),
     }
 
@@ -907,6 +916,9 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                 cleaned_pcfg["argv"] = list(validate_argv_list(raw_pcfg["argv"]))
             if "needs_env" in raw_pcfg:
                 cleaned_pcfg["needs_env"] = bool(raw_pcfg["needs_env"])
+            if spec.kind == "builder" and "verify_import" in raw_pcfg:
+                from remotegear.profile import validate_build_import
+                cleaned_pcfg["verify_import"] = validate_build_import(raw_pcfg["verify_import"])
             job["profile_cfg"] = cleaned_pcfg
         if spec.kind == "browser":
             try:
@@ -1295,6 +1307,10 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
                 "cwd": job.get("cwd", "."), "env": dict(job.get("env") or {}),
                 "node_deps_subdir": node_subdir, "timeout": job["timeout"], "limits": limits,
                 **({"python_executable": py_exe} if py_exe else {})}
+        if job["kind"] == "builder":
+            profile_cfg = job.get("profile_cfg") or {}
+            spec["verify_import"] = profile_cfg.get("verify_import")
+            spec["default_build_command"] = not profile_cfg.get("argv")
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     _write(run / "job.json", json.dumps(spec))
     for name in scripts:
@@ -1328,6 +1344,13 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
                    "work_tmpfs_mib": eff["work_mib"], "tmp_tmpfs_mib": eff["tmp_mib"], "timeout_seconds": job["timeout"],
                    "user": "65534:65534", "root_filesystem": "read-only", "capabilities": "none"}}
     result["report"] = _parse_report(outcome.stdout)
+
+
+def _execution_contract_digest(cfg: RunnerConfig) -> str:
+    digest = hashlib.sha256(json.dumps(asdict(cfg), sort_keys=True, default=str).encode())
+    for name in ("sandbox.py", "harness.py", "profile.py", "dep_cache.py", "browser_driver.py", "browser_spec.py"):
+        digest.update(hashlib.sha256(Path(__file__).with_name(name).read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
@@ -1373,6 +1396,7 @@ def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
 
     result: dict = {"schema": SCHEMA, "job_id": job["job_id"],
                     "runner": {"image": image.ref, "image_id": image.image_id, "image_digest": image.digest,
+                               "execution_contract_sha256": _execution_contract_digest(cfg),
                                "platform": image.platform, "python": selected_py_ver,
                                "interpreter_path": selected_py_path,
                                "available_pythons": list(image.available_pythons),
@@ -1410,12 +1434,21 @@ def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
     if py_deps.get("build_requirements_sha256"):
         manifest_identity["build_requirements_sha256"] = py_deps["build_requirements_sha256"]
     if has_py:
+        sdist_reqs = py_deps.get("sdist_build_requirements", "")
+        if not only_binary:
+            try:
+                validate_requirements(job["requirements"], require_pytest=False, require_hashes=True)
+            except ProfileError as exc:
+                raise SetupError("dependency_resolution", str(exc)) from exc
+            manifest_identity["sdist_build_requirements_sha256"] = requirements_digest(sdist_reqs)
         py_spec_sha = py_deps.get("sha256") or requirements_digest(job["requirements"])
         contract_mat = json.dumps({
             "only_binary": only_binary,
             "allow_source_distributions": allow_sdist,
             "allowed_sdist_packages": allowed_sdist,
             "build_requirements_sha256": py_deps.get("build_requirements_sha256") or "",
+            **({"sdist_build_requirements_sha256": manifest_identity["sdist_build_requirements_sha256"]}
+               if not only_binary else {}),
             "manager": effective_py_mgr,
             "pip_index_url": cfg.pip_index_url or "",
             "groups": manifest_identity["groups"],
@@ -1461,6 +1494,7 @@ def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
                             cfg, job["job_id"], image, job["requirements"], job_dir,
                             python_exe=selected_py_path, python_ver=selected_py_ver,
                             only_binary=only_binary, allowed_sdist_packages=allowed_sdist,
+                            sdist_build_requirements=sdist_reqs,
                             manager=effective_py_mgr,
                             require_pytest=(job["kind"] == "pytest" and bool(py_deps.get("require_pytest", True))),
                             cache_key=py_identity.key(), spec_sha=py_spec_sha,
@@ -1660,7 +1694,7 @@ def probe(cfg: RunnerConfig) -> dict:
     try:
         image = resolve_image(cfg)
         facts["image"] = {
-            "ok": True, "id": image.image_id[:12], "platform": image.platform,
+            "ok": True, "id": image.image_id[:12], "full_id": image.image_id, "platform": image.platform,
             "python": image.python,
             "pythons": [{"version": p["version"], "executable": p["path"]} for p in image.available_pythons],
         }
@@ -1678,6 +1712,7 @@ def probe(cfg: RunnerConfig) -> dict:
     facts["limits"] = {"cpus": cfg.cpus, "memory_mib": cfg.memory_mib, "pids": cfg.pids, "work_mib": cfg.work_mib,
                        "tmp_mib": cfg.tmp_mib, "max_timeout_seconds": cfg.max_timeout,
                        "max_source_mib": cfg.max_source_bytes // _MIB, "max_queued": cfg.max_queued}
+    facts["execution_contract_sha256"] = _execution_contract_digest(cfg)
     facts["operational"] = bool(facts["engine_ok"] and facts["rootless"] and facts["cgroup_limits_delegated"]
                                 and facts["image"]["ok"] and facts["storage_ok"])
     return facts

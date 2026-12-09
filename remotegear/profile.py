@@ -1174,7 +1174,7 @@ def validate_uv_lock_spec(
     }
 
 
-def validate_requirements(text: object, *, require_pytest: bool = True) -> str:
+def validate_requirements(text: object, *, require_pytest: bool = True, require_hashes: bool = False) -> str:
     """Pinned PyPI requirements only: no URLs, paths, options, editables or includes."""
     if not isinstance(text, str) or "\0" in text:
         raise ProfileError("Requirements must be text.")
@@ -1210,9 +1210,13 @@ def validate_requirements(text: object, *, require_pytest: bool = True) -> str:
                     or (marker and _MARKER.fullmatch(marker.strip()) is None)
                     or (hashes and _HASHES.fullmatch(hashes) is None)):
                 raise ProfileError(f"Unsupported requirement line: {body[:80]!r}. Only name==version pins are allowed.")
+            if require_hashes and "*" in requirement:
+                raise ProfileError("Hash-pinned requirements require exact versions.")
             pins.append([body, bool(hashes)])
         kept.append(line.rstrip())
-    if any(has for _, has in pins) and not all(has for _, has in pins):
+    if require_hashes and not pins:
+        raise ProfileError("Hash-pinned requirements must list at least one package.")
+    if (require_hashes or any(has for _, has in pins)) and not all(has for _, has in pins):
         missing = next(text for text, has in pins if not has)
         raise ProfileError(f"Hash-pinned requirements must hash every package; missing for {missing[:60]!r}.")
     if require_pytest and not any(re.match(r"\s*pytest(?:\[[^\]]*\])?==", line, re.I) for line in kept):
@@ -1224,6 +1228,27 @@ def requirements_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _sdist_build_requirements(policy_file: Path, table: dict, *, only_binary: bool) -> str:
+    if only_binary:
+        return ""
+    name = table.get("sdist_build_requirements")
+    if not isinstance(name, str) or not name:
+        raise ProfileError("Source distributions require an approved sdist_build_requirements file.")
+    path = (policy_file.parent / name).resolve()
+    if policy_file.parent.resolve() not in path.parents:
+        raise ProfileError("Source distribution build requirements must live beside the policy file.")
+    try:
+        return validate_requirements(path.read_text(encoding="utf-8"), require_pytest=False, require_hashes=True)
+    except (OSError, UnicodeError, ProfileError) as exc:
+        raise ProfileError(f"Cannot load source distribution build requirements from {path.name}: {exc}") from exc
+
+
+def validate_build_import(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 160 or not all(part.isidentifier() for part in value.split(".")):
+        raise ProfileError("verify_import must be a dotted Python module name.")
+    return value
+
+
 @dataclass(frozen=True)
 class RepoPolicy:
     """Maintainer policy for one repository; everything else is rejected."""
@@ -1233,6 +1258,11 @@ class RepoPolicy:
     requirements: str
     requirements_sha256: str
     extra: dict = field(default_factory=dict)  # operator-defined per-profile settings: {"node-test": {...}, "browser-playwright": {...}}
+
+    def execution_digest(self) -> str:
+        return requirements_digest(json.dumps(
+            [self.profile, self.test_dirs, self.requirements_sha256, self.extra], sort_keys=True, default=str,
+        ))
 
     @property
     def profiles(self) -> tuple[str, ...]:
@@ -1656,6 +1686,9 @@ def load_policies(path: str | Path) -> RepoPolicies:
 
         extra: dict = {}
         if py_deps_cfg is not None:
+            sdist_reqs = _sdist_build_requirements(file, raw_py_deps, only_binary=py_deps_cfg["only_binary"])
+            if sdist_reqs:
+                py_deps_cfg["sdist_build_requirements"] = sdist_reqs
             extra["python-deps"] = py_deps_cfg
         if "source_exclude_prefixes" in entry:
             extra["source_exclude_prefixes"] = validate_source_exclude_prefixes(
@@ -1684,6 +1717,8 @@ def load_policies(path: str | Path) -> RepoPolicies:
                     if "allow_extra_args" in cleaned_p:
                         cleaned_p["allow_extra_args"] = bool(cleaned_p["allow_extra_args"])
                     if p_name == PYTHON_BUILD_PROFILE:
+                        if "verify_import" in cleaned_p:
+                            cleaned_p["verify_import"] = validate_build_import(cleaned_p["verify_import"])
                         if "build_requirements" in cleaned_p:
                             breq_name = cleaned_p.pop("build_requirements")
                             if not isinstance(breq_name, str) or not breq_name:
@@ -1710,6 +1745,9 @@ def load_policies(path: str | Path) -> RepoPolicies:
                         cleaned_p["allow_source_distributions"] = b_sdist
                         cleaned_p["allowed_sdist_packages"] = list(b_sdist_pkgs)
                         cleaned_p["only_binary"] = b_only_bin
+                        sdist_reqs = _sdist_build_requirements(file, cleaned_p, only_binary=b_only_bin)
+                        if sdist_reqs:
+                            cleaned_p["sdist_build_requirements"] = sdist_reqs
                     extra[p_name] = cleaned_p
                 else:
                     extra.setdefault(p_name, {})

@@ -27,7 +27,7 @@ from remotegear.pr_rebase import rebase_pr
 from remotegear.pr_triage import triage_pull_requests
 from remotegear.quick_fix import apply_quick_fix
 from remotegear.errors import ValidationError
-from remotegear.github import GitHubClient, validate_repo
+from remotegear.github import GitHubClient, validate_repo, validate_sha
 from remotegear.jobs import JobService
 from remotegear.profile import PROFILE_NAME, ProfileError, load_policies
 from remotegear.run_tests import cancel_test_run, fetch_test_result, list_test_runs, submit_test_run, submit_workspace_run
@@ -966,13 +966,18 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Inspect Server Capabilities", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-              description="Report what this RemoteGear deployment can actually do: version and source revision, runner protocol, execution profiles, resource limits and which operations exist. Each capability separates implemented, configured, installed, operational (observed), authorized-for-you and qualified; nothing is claimed that was not observed. Pass repo to see whether that repository is permitted and has an execution policy. probe_runner=true contacts the runner (executes no repository code) to observe it live; without it operational is null, never assumed.")
-    def remotegear_capabilities(repo: str | None = None, probe_runner: bool = False, detailed: bool = False) -> dict[str, Any]:
+              description="Report this deployment's revision, runner availability, permitted profiles and workflow evidence. Pass repo to inspect its policy. For current workflow verification, pass the exact Git tree ID as source_tree and set probe_runner=true. Without those inputs, past runs are historical evidence. The probe executes no repository code.")
+    def remotegear_capabilities(repo: str | None = None, probe_runner: bool = False, detailed: bool = False,
+                               source_tree: str | None = None) -> dict[str, Any]:
         try:
             principal = caller_principal(cfg, remote)
             if repo is not None:
                 validate_repo(repo)
-            facts = service.probe_runner() if (probe_runner and service is not None) else None
+            if source_tree is not None:
+                if repo is None:
+                    raise ValidationError("source_tree requires repo.")
+                source_tree = validate_sha(source_tree, "source_tree").lower()
+            facts = service.probe_runner(max_age=0) if (probe_runner and service is not None) else None
             try:
                 policies = current_policies()
                 policy_status = {"state": "loaded" if runs else "not_configured"}
@@ -982,7 +987,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             capabilities = describe_capabilities(cfg, policies=policies, service=service, remote=remote, principal=principal,
                                                  repo=repo, probe=probe_runner, runner_facts=facts,
                                                  operations=tuple(registered), workspaces_enabled=workspaces is not None,
-                                                 detailed=detailed)
+                                                 detailed=detailed, source_tree=source_tree)
             capabilities["policy_reload"] = policy_status
             return safe_payload(capabilities)
         except GitPlusError as err:

@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 
@@ -737,8 +738,6 @@ def _prep(spec):
             bin_flags = ["--only-binary", ":all:", *(arg for pkg in allowed_sdist for arg in ("--no-binary", pkg))]
         else:
             bin_flags = []
-        install = [uv_bin, "pip", "install", "--python", py_exe, "--target", ENV_SITE, "--no-cache",
-                   *bin_flags, "-r", req_path]
     else:
         if only_binary:
             bin_flags = ["--only-binary=:all:"]
@@ -746,11 +745,10 @@ def _prep(spec):
             bin_flags = ["--only-binary=:all:", f"--no-binary={','.join(allowed_sdist)}"]
         else:
             bin_flags = ["--prefer-binary"]
-        install = [py_exe, "-m", "pip", "install", *bin_flags, "--target", ENV_SITE, "-r", req_path]
     report = {
         "harness": 1, "kind": "prep", "phase": "preparing_python_dependencies",
         "python": py_ver, "interpreter_path": py_exe, "machine": platform.machine(),
-        "manager": manager, "only_binary": only_binary, "allowed_sdist_packages": allowed_sdist, "command": install,
+        "manager": manager, "only_binary": only_binary, "allowed_sdist_packages": allowed_sdist,
     }
     os.makedirs("/tmp/home", exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.startswith("PIP_") or k in {"PATH", "LANG"}}
@@ -759,15 +757,55 @@ def _prep(spec):
         env["UV_DEFAULT_INDEX"] = env["PIP_INDEX_URL"]
     log = _Log()
     code = 1
+    deadline = time.monotonic() + spec["timeout"]
+
+    def run(argv, process_env):
+        report["command"] = argv
+        result = subprocess.run(
+            argv, env=process_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=max(0.01, deadline - time.monotonic()),
+        )
+        log.feed(result.stdout or b"")
+        return result.returncode
+
     try:
-        with _egress_proxy_relay() as proxy_url:
+        with contextlib.ExitStack() as stack:
+            proxy_url = stack.enter_context(_egress_proxy_relay())
             if proxy_url:
                 env.update(HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url, http_proxy=proxy_url, https_proxy=proxy_url, NO_PROXY="", no_proxy="")
-            result = subprocess.run(install, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=spec["timeout"])
-        out_bytes = result.stdout or b""
-        log.feed(out_bytes)
-        code = result.returncode
+            install_py = py_exe
+            build_flags = []
+            if not only_binary:
+                report["phase"] = "preparing_sdist_build_environment"
+                build_reqs = os.path.join(INPUT, "sdist-build-requirements.txt")
+                if not os.path.isfile(build_reqs):
+                    raise OSError("Approved source distribution build requirements are missing.")
+                venv = stack.enter_context(tempfile.TemporaryDirectory(prefix="rg-sdist-"))
+                install_py = os.path.join(venv, "bin", "python")
+                code = run([py_exe, "-I", "-m", "venv", "--without-pip", venv], env)
+                build_flags = ["--no-build-isolation", "--require-hashes"]
+                if not use_uv:
+                    build_flags.append("--check-build-dependencies")
+
+            if use_uv:
+                installer = [uv_bin, "--no-config", "pip", "install", "--python", install_py, "--no-cache"]
+            else:
+                installer = [py_exe, "-I", "-m", "pip"]
+                if not only_binary:
+                    installer.extend(["--python", install_py])
+                installer.append("install")
+            if not only_binary and code == 0:
+                code = run([*installer, "--only-binary=:all:", "--no-deps", "--require-hashes", "-r", build_reqs], env)
+            if only_binary or code == 0:
+                report["phase"] = "preparing_python_dependencies"
+                install_env = env
+                if not only_binary:
+                    install_env = {**env, "VIRTUAL_ENV": venv, "PATH": f"{venv}/bin:{env.get('PATH', os.defpath)}"}
+                    # The invoking pip is outside the unseeded venv. With uv, also disable index
+                    # access for pip subprocesses launched by legacy backends.
+                    if use_uv:
+                        install_env["PIP_NO_INDEX"] = "1"
+                code = run([*installer, *bin_flags, *build_flags, "--target", ENV_SITE, "-r", req_path], install_env)
         if code == 0 and spec.get("require_pytest", True):
             report["phase"] = "verifying_python_environment"
             check = subprocess.run([py_exe, "-m", "pytest", "--version"],
@@ -1278,6 +1316,14 @@ def _run_cmd(spec):
     services = _DisposableServices(spec.get("services") or (), env)
     started = time.monotonic()
     deadline = started + float(spec["timeout"])
+    build_dir = os.path.join(run_cwd, "dist")
+    prior_outputs = {}
+    if spec.get("profile") == "python-build":
+        if spec.get("default_build_command"):
+            build_dir = tempfile.mkdtemp(prefix="rg-python-build-")
+            spec["argv"] = [*spec["argv"], "--outdir", build_dir]
+        else:
+            prior_outputs = _python_build_files(build_dir)
 
     raw_steps = spec.get("steps") or []
     if raw_steps:
@@ -1432,9 +1478,27 @@ def _run_cmd(spec):
         "diagnostics_count": len(diagnostics),
     })
     if spec.get("profile") == "python-build" and final_exit == 0 and not timed_out:
-        build_artifacts = _inspect_python_build_outputs(run_cwd, py_exe, env, combined_log)
-        if build_artifacts:
-            report["build_artifacts"] = build_artifacts
+        report["build_artifacts"] = _inspect_python_build_outputs(
+            build_dir, prior_outputs, py_exe, env, combined_log, deadline, spec.get("verify_import"),
+        )
+        report["log"] = combined_log.render()
+        report["duration_seconds"] = round(time.monotonic() - started, 3)
+    if spec.get("profile") == "python-build":
+        report["build_command_exit"] = final_exit
+        artifacts = report.get("build_artifacts") or []
+        has_wheel = any(item["kind"] == "wheel" for item in artifacts)
+        if final_exit == 0 and not timed_out:
+            verified = bool(artifacts) and all(
+                item["artifact_valid"] and (
+                    item["kind"] == "sdist" or (
+                        item["isolated_install_ok"] and (not spec.get("verify_import") or item.get("import_ok") is True)
+                    )
+                )
+                for item in artifacts
+            )
+            report["build_verification_ok"] = verified and (has_wheel or not spec.get("verify_import"))
+            if not report["build_verification_ok"]:
+                report["exit"] = 1
     if raw_steps:
         report["steps"] = step_results
         report["steps_total"] = len(step_specs)
@@ -1443,57 +1507,105 @@ def _run_cmd(spec):
     return report
 
 
-def _inspect_python_build_outputs(run_cwd: str, py_exe: str, env: dict[str, str], combined_log: _Log) -> list[dict]:
-    """Verify generated wheel/sdist metadata and run offline no-deps wheel install smoke test."""
+def _python_build_files(dist_dir: str) -> dict[str, tuple[int, int, int]]:
+    files = {}
+    if os.path.isdir(dist_dir) and not os.path.islink(dist_dir):
+        for name in os.listdir(dist_dir):
+            path = os.path.join(dist_dir, name)
+            if name.endswith((".whl", ".tar.gz")) and not os.path.islink(path) and os.path.isfile(path):
+                info = os.stat(path)
+                files[name] = (info.st_ino, info.st_size, info.st_mtime_ns)
+    return files
+
+
+_WHEEL_IMPORT_CHECK = """
+import importlib, pathlib, sys
+target, module, deps = sys.argv[1:]
+sys.path[:0] = [target, deps]
+loaded = importlib.import_module(module)
+origin = getattr(loaded, "__file__", None)
+paths = [origin] if origin else getattr(loaded, "__path__", ())
+if not any(pathlib.Path(p).resolve().is_relative_to(target) for p in paths):
+    raise SystemExit("Requested module did not load from the new wheel.")
+"""
+
+
+def _inspect_python_build_outputs(
+    dist_dir: str, prior_outputs: dict, py_exe: str, env: dict[str, str],
+    combined_log: _Log, deadline: float, verify_import: str | None,
+) -> list[dict]:
+    """Verify newly generated distributions and install wheels offline into empty targets."""
     import email.parser
     import hashlib
     import zipfile
 
-    dist_dir = os.path.join(run_cwd, "dist")
-    if not os.path.isdir(dist_dir):
+    outputs = _python_build_files(dist_dir)
+    names = sorted(name for name, info in outputs.items() if prior_outputs.get(name) != info)
+    if not names or len(names) > 16:
+        combined_log.feed(b"Python build must produce between 1 and 16 new distribution archives.\n")
         return []
     artifacts: list[dict] = []
-    smoke_dir = "/tmp/rg-wheel-smoke"
-    for fname in sorted(os.listdir(dist_dir))[:16]:
+    smoke_env = {k: env[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in env}
+    smoke_env["PIP_CONFIG_FILE"] = os.devnull
+
+    def check(argv, cwd):
+        result = subprocess.run(
+            [py_exe, "-I", *argv], cwd=cwd, env=smoke_env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=max(0.01, min(60, deadline - time.monotonic())),
+        )
+        combined_log.feed((result.stdout or b"")[-4096:])
+        return result.returncode == 0
+
+    for fname in names:
         fpath = os.path.join(dist_dir, fname)
-        if not os.path.isfile(fpath) or os.path.islink(fpath):
-            continue
-        h = hashlib.sha256()
-        with open(fpath, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                h.update(chunk)
-        item: dict = {"name": fname, "size_bytes": os.path.getsize(fpath), "sha256": h.hexdigest()}
-        if fname.endswith(".whl"):
-            item["kind"] = "wheel"
-            with contextlib.suppress(Exception):
+        wheel = fname.endswith(".whl")
+        item: dict = {"name": fname, "kind": "wheel" if wheel else "sdist", "artifact_valid": False}
+        artifacts.append(item)
+        if wheel:
+            item.update(offline_install_ok=False, installed_metadata_ok=False, isolated_install_ok=False)
+        try:
+            with open(fpath, "rb") as fh:
+                item["sha256"] = hashlib.file_digest(fh, "sha256").hexdigest()
+            item["size_bytes"] = outputs[fname][1]
+            metadata = None
+            if wheel:
                 with zipfile.ZipFile(fpath, "r") as zf:
                     meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
-                    if meta_names:
-                        parsed = email.parser.Parser().parsestr(zf.read(meta_names[0]).decode("utf-8", "replace"))
-                        item["package_name"] = parsed.get("Name", "")
-                        item["version"] = parsed.get("Version", "")
-            shutil.rmtree(smoke_dir, ignore_errors=True)
-            os.makedirs(smoke_dir, exist_ok=True)
-            inst = subprocess.run(
-                [py_exe, "-m", "pip", "install", "--no-deps", "--no-index", "--target", smoke_dir, fpath],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
-            )
-            if inst.returncode == 0 and item.get("package_name"):
-                chk = subprocess.run(
-                    [py_exe, "-c", f"import importlib.metadata as m; print(m.version({item['package_name']!r}))"],
-                    env={**env, "PYTHONPATH": smoke_dir}, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
-                )
-                item["isolated_install_ok"] = chk.returncode == 0
-                if chk.returncode == 0:
-                    item["installed_version"] = chk.stdout.decode("utf-8", "replace").strip()
+                    if len(meta_names) == 1 and zf.getinfo(meta_names[0]).file_size <= 1024 * 1024:
+                        metadata = zf.read(meta_names[0])
             else:
-                item["isolated_install_ok"] = False
-            combined_log.feed(f"[python-build smoke] {fname}: ok={item.get('isolated_install_ok')} version={item.get('version')}\n".encode())
-            shutil.rmtree(smoke_dir, ignore_errors=True)
-        elif fname.endswith(".tar.gz"):
-            item["kind"] = "sdist"
-        artifacts.append(item)
+                with tarfile.open(fpath, "r:gz") as archive:
+                    members = [m for m in archive if re.fullmatch(r"[^/]+/PKG-INFO", m.name) and m.isfile()]
+                    if len(members) == 1 and members[0].size <= 1024 * 1024:
+                        with archive.extractfile(members[0]) as info:
+                            metadata = info.read()
+            if not metadata:
+                continue
+            parsed = email.parser.BytesParser().parsebytes(metadata)
+            name, version = parsed.get("Name"), parsed.get("Version")
+            if not name or not version:
+                continue
+            item.update(package_name=name, version=version, artifact_valid=True)
+            if not wheel:
+                continue
+            with tempfile.TemporaryDirectory(prefix="rg-wheel-smoke-") as target:
+                item["offline_install_ok"] = check(
+                    ["-m", "pip", "install", "--no-deps", "--no-index", "--target", target, fpath], target,
+                )
+                if not item["offline_install_ok"]:
+                    continue
+                from importlib.metadata import distributions
+                installed = list(distributions(path=[target]))
+                metadata_ok = len(installed) == 1 and installed[0].name == name and installed[0].version == version
+                item.update(installed_metadata_ok=metadata_ok, isolated_install_ok=metadata_ok)
+                if metadata_ok:
+                    item["installed_version"] = installed[0].version
+                    if verify_import:
+                        item["import_ok"] = check(["-c", _WHEEL_IMPORT_CHECK, target, verify_import, ENV_SITE], target)
+        except (OSError, ValueError, EOFError, RuntimeError, tarfile.TarError,
+                zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+            combined_log.feed(f"Python build verification for {fname}: {type(exc).__name__}\n".encode())
     return artifacts
 
 
