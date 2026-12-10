@@ -58,8 +58,7 @@ MCP client ──(authenticated)──▶ RemoteGear control plane (holds the Gi
 * The application under test shares a container, a PID namespace and a UID with the driver and Chromium.
 * Replay-based sessions assume the application is deterministic; divergence is detected, not prevented.
 * CPU limiting is unverified on this host; production must pass `remotegear-runner check`.
-* Not implemented: unrestricted JS evaluation (intentionally), npm dependency installation, lint/typecheck/build
-  profiles, database migration tests, container-build validation, video.
+* Not implemented: unrestricted JS evaluation (intentionally), container-build validation (no nested container engine), video.
 
 ## Release posture
 

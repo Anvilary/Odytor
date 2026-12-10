@@ -122,6 +122,12 @@ Runner (`remotegear-runner`, environment of the runner account):
 | `..ENV_TTL_DAYS` `..ENV_BUDGET_MIB` `..MIN_FREE_MIB` | 7, 10240, 2048 |
 | `..PIP_INDEX_URL` | optional private index/mirror |
 
+## Owner-wide engineering defaults
+
+Policy resolution is: global limits and the repository allowlist, then the exact `[repos."owner/repo"]` entry, then the owner entry `[repos."owner/*"]`. An exact entry never inherits execution profiles from its owner entry implicitly; instead, both exact and owner entries select a shared `[templates.<name>]` with `template = "<name>"`. A template is merged as a shallow default: any key or table the entry defines replaces the template's value, everything else comes from the template. An owner entry that enables execution must also set `allow_owner_wildcard_execution = true`. Only the trusted policy file can grant execution authority; repository contents never can.
+
+A maintainer-style `engineering-default` template typically enables every supported profile (Python, Node, C/C++, docs, `sandbox-exec` with the `python`, `node`, `build` and `db` command families, disposable PostgreSQL and Redis, `browser-playwright` with a default static launcher, `playwright-spec`), together with workspace limits and guarded branch publication that never allows protected branches. Repository-specific dependency preparation (`requirements`, `python-deps`, `node-deps`), application launchers, repository tasks and explicit restrictions stay in the exact entry. A repository without a dependency contract still reports a precise configuration requirement instead of claiming readiness, and a default static launcher does not prove that an arbitrary application can start.
+
 ## Dependency cache
 
 Key = SHA-256 of (repository, approved requirements digest, Python version, image ID, profile version,
@@ -232,7 +238,7 @@ timeout + 60 s.
 
 * Test feature only: unset `REMOTEGEAR_TEST_RUNNER_COMMAND` and restart. Execution-backed tools then answer that test
   execution is not configured; nothing else changes (OAuth storage, the classic PAT, and the non-runner tools are
-  untouched). All 31 tools remain registered unconditionally, so no separate un-registration is needed.
+  untouched). All 33 tools remain registered unconditionally, so no separate un-registration is needed.
 * Application image: redeploy a previous release image. Persistent OAuth
   storage is a separate volume; never run `docker compose down -v`.
 * Runner configuration: restore the previous `/etc/git-plus-runner/runner.env` and re-run `provision.sh` with the

@@ -25,7 +25,7 @@ RemoteGear consolidates these concerns into a cohesive, security-first engineeri
 
 - **Exact-Revision Disposable Workspaces**: Open checkout-free Git object workspaces (`workspace_create`) pinned to exact commit SHAs, inspect files with lossless integrity metadata (`workspace_read`), query bounded repository history (`workspace_history`), apply atomic multi-file heterogeneous edits (`workspace_edit(operation="batch")`), export recoverable patch artifacts, and reconcile against newer upstream commits (`workspace_manage`).
 - **Source Content Integrity**: Separates evidence log sanitization from source editing. Workspace file reads preserve Markdown badges, benign URL query parameters, placeholders, and Unicode while reporting `blob_sha`, `content_sha256`, `representation_sha256`, `complete`, `truncated`, `redacted`, and `lossless`, and refusing blind round-trip overwrites that introduce `[REDACTED]` markers.
-- **Isolated Remote Execution**: Run 17 execution profiles including syntax checks (`python-syntax`, `node-syntax`), deterministic Markdown validation (`docs-validate`), unit tests, linters, typecheckers, builds, maintainer-defined repository tasks (`repo-task`), policy-gated reproducer commands (`sandbox-exec`), locked Python and Node (`npm`/`pnpm`) dependency preparation, and headless Chromium browser checks (`browser_run`) inside rootless, network-isolated containers.
+- **Isolated Remote Execution**: Run 18 execution profiles including syntax checks (`python-syntax`, `node-syntax`), deterministic Markdown validation (`docs-validate`), unit tests, linters, typecheckers, builds, maintainer-defined repository tasks (`repo-task`), policy-gated reproducer commands (`sandbox-exec`), locked Python and Node (`npm`/`pnpm`) dependency preparation, and headless Chromium browser checks (`browser_run`) inside rootless, network-isolated containers.
 - **Bounded Maintenance and Batch Triage**: Triage high-volume PR queues in one bounded call (`pr_triage` with explicit `live_base_verified=false` disclosure), inspect large PRs in windowed snapshots (`pr_evidence`), diagnose CI failures (`ci_diagnose`), and verify exact live-base merge conflicts (`pr_conflicts`).
 - **Six-State Capability Discovery**: `remotegear_capabilities` returns a compact summary by default (48.7% smaller than `detailed=true`) and distinguishes `implemented`, `configured`, `installed`, `operational`, `authorized`, and `qualified` states by probing real executables on the runner rather than inferring tool presence from language runtimes.
 - **Guarded Plan-Then-Apply Publication**: Prepare immutable publication plans (`publish_plan`, `pr_body_plan`) bound to exact workspace tree and patch digests for either PR heads or brand-new branches with optional draft pull requests. Apply operations (`publish_apply`, `pr_body_apply`) are disabled by default (`REMOTEGEAR_WORKSPACE_ALLOW_PUBLISH_APPLY=off`), require explicit confirmation plus `user_authorized=true`, and reconcile partial multi-step failures deterministically without duplicating branches, commits, or PRs.
@@ -156,10 +156,10 @@ See [docs/tools.md](docs/tools.md) for full parameter contracts, [docs/workspace
 
 ## Execution Profiles
 
-RemoteGear defines 17 execution profiles in [remotegear/profile.py](remotegear/profile.py). Profile availability is verified against actual executables installed in the runner image (never assumed from the presence of Python or Node alone) and governed per repository by maintainer policies (`REMOTEGEAR_TEST_POLICIES`):
+RemoteGear defines 18 execution profiles in [remotegear/profile.py](remotegear/profile.py). Profile availability is verified against actual executables installed in the runner image (never assumed from the presence of Python or Node alone) and governed per repository by maintainer policies (`REMOTEGEAR_TEST_POLICIES`):
 
 <details>
-<summary>View all 17 execution profiles and resource tiers</summary>
+<summary>View all 18 execution profiles and resource tiers</summary>
 
 | Profile | Kind | Resource Tier | Description |
 | --- | --- | --- | --- |
@@ -168,16 +168,17 @@ RemoteGear defines 17 execution profiles in [remotegear/profile.py](remotegear/p
 | `docs-validate` | Docs check | Lightweight | Deterministic stdlib Markdown validator (fences, links, assets, anchors, alerts, `<details>`) |
 | `python-pytest` | Test | Standard | Isolated `pytest` execution with optional approved locked Python dependency cache |
 | `python-lint` | Lint | Standard | `ruff` lint diagnostics (requires `ruff` executable) |
-| `python-typecheck` | Typecheck | Standard | `mypy` type checking (requires `mypy` executable) |
-| `python-build` | Build | Heavy | PEP 517 build (`python -m build --no-isolation`) |
+| `python-typecheck` | Typecheck | Standard | Python type checking with `ty`, `pyright` or `mypy` (policy `tool`; optional repository environment via `needs_env`) |
+| `python-build` | Build | Heavy | PEP 517 build (`python -m build --no-isolation`) with pinned build requirements and wheel/sdist verification |
 | `node-test` | Test | Standard | Node test runner with optional locked `npm`/`pnpm` dependency cache |
 | `node-lint` | Lint | Standard | ESLint diagnostics (requires `eslint` executable) |
 | `node-typecheck` | Typecheck | Standard | TypeScript compiler check (`tsc --noEmit`, requires `tsc` executable) |
 | `node-build` | Build | Heavy | Node project build |
-| `c-build` | Build | Heavy | C/C++ build (`make` / `cmake`) |
+| `cmake-build` | Build | Heavy | CMake configure and build |
+| `make-build` | Build | Heavy | `make` build |
 | `c-test` | Test | Standard | CTest / compiled test execution |
 | `browser-playwright` | Browser | Heavy | Headless Chromium verification with screenshot and trace artifacts |
-| `prep-node` | Dependency prep | Heavy | Locked `npm ci` / `pnpm install --frozen-lockfile` (`--ignore-scripts` by default) |
+| `playwright-spec` | Browser | Heavy | Existing Playwright specification execution (discovered or explicitly selected specs) |
 | `repo-task` | Repo task | Standard | Maintainer-defined typed argv tasks under `[repos."...".tasks.<name>]` |
 | `sandbox-exec` | Policy exec | Standard | Explicitly enabled (`enabled = true`) bounded reproducer execution with executable allowlist |
 
@@ -191,6 +192,14 @@ Call `remotegear_capabilities` (optionally with `repo="owner/repo"` and `detaile
 
 - **Compact default**: Reports server identity, version, license (`AGPL-3.0-or-later`), active transport, 6-state capability summaries (`implemented`, `configured`, `installed`, `operational`, `authorized`, `qualified`), concise profile readiness, active limits, and queue depth.
 - **Detailed mode (`detailed=true`)**: Adds full profile metadata, 4-category tool breakdown, artifact format contracts, and the explicit authorization model (`agent_flag_is_independent_human_proof: false`).
+
+---
+
+## Project Status
+
+RemoteGear `0.1.0` is in **maintenance mode** on `main`. It is deployed for private daily use and has been qualified offline, in rootless containers, over forced-command SSH and against real repositories, but it has not had an external security audit and no official release or PyPI package has been published. Further work is limited to security defects, reproducible bugs, compatibility regressions, data preservation, operational reliability and documentation corrections.
+
+Python dependency preparation supports pinned requirements files and repository-native `pyproject.toml` / `uv.lock` workflows, explicitly approved source distributions with pinned build requirements, and `npm` / `pnpm` lockfiles. Dependency preparation is the only phase with controlled network egress; test execution always runs with `--network=none`.
 
 ---
 
