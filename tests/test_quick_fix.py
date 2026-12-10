@@ -456,3 +456,19 @@ def test_component_words_prevents_false_positives_on_common_words() -> None:
         _validate_path("src/session_manager.py", repo="other-org/other-repo")
 
 
+def test_exact_script_path_exemption_does_not_open_scripts_dir() -> None:
+    repo = "example-org/example-repo"
+    exemptions = ("scripts/mlx_image_server.py", "scripts/odysseus-mail", "scripts/evil.sh")
+    assert _validate_path("scripts/mlx_image_server.py", repo=repo, path_exemptions=exemptions) == "scripts/mlx_image_server.py"
+    assert _validate_path("scripts/odysseus-mail", repo=repo, path_exemptions=exemptions) == "scripts/odysseus-mail"
+    # Other paths in scripts/ remain blocked
+    with pytest.raises(SecurityError, match="Restricted directory"):
+        _validate_path("scripts/other_script.py", repo=repo, path_exemptions=exemptions)
+    # Shell/binary extensions remain blocked even if listed in path_exemptions
+    with pytest.raises(SecurityError, match="Executable script/binary"):
+        _validate_path("scripts/evil.sh", repo=repo, path_exemptions=exemptions)
+    # Deploy directories remain blocked by path_exemptions alone
+    with pytest.raises(SecurityError, match="Restricted directory"):
+        _validate_path("deploy/run.py", repo=repo, path_exemptions=("deploy/run.py",))
+
+

@@ -134,6 +134,7 @@ def _validate_path(
         raise ValidationError(f"Path '{path_str}' has empty components.")
     if any(p in (".", "..") for p in parts):
         raise SecurityError(f"Directory traversal is forbidden: '{path_str}'.")
+    repo_exemptions = path_exemptions if path_exemptions is not None else _REPO_PATH_KEYWORD_EXEMPTIONS.get((repo or "").casefold(), ())
     deploy_dirs = {"deploy", "deployment", "deployments", "k8s", "kubernetes", "terraform", "ansible", "helm", "helm-charts"}
     script_dirs = {"bin", "scripts", "script"}
     for p in parts:
@@ -148,7 +149,11 @@ def _validate_path(
         if p.lower() in _PROHIBITED_DIRS:
             if p.lower() in deploy_dirs and "deployment_scripts" in allowed:
                 continue
-            if p.lower() in script_dirs and ("deployment_scripts" in allowed or "executable_files" in allowed):
+            if p.lower() in script_dirs and (
+                "deployment_scripts" in allowed
+                or "executable_files" in allowed
+                or (path_exemptions is not None and path_str in path_exemptions)
+            ):
                 continue
             raise SecurityError(f"Restricted directory '{p}' in path: '{path_str}'.")
 
@@ -162,7 +167,6 @@ def _validate_path(
         if "deployment_scripts" not in allowed:
             raise SecurityError(f"Docker Compose definitions are not permitted: '{path_str}'.")
 
-    repo_exemptions = path_exemptions if path_exemptions is not None else _REPO_PATH_KEYWORD_EXEMPTIONS.get((repo or "").casefold(), ())
     if path_str not in repo_exemptions:
         for p in parts:
             words = _component_words(p)
