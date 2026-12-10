@@ -37,7 +37,15 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from remotegear.authorization import AUTHORIZATION_MODEL, mutation_authorization_metadata, require_user_authorization
-from remotegear.diagnostics import safe_text
+from remotegear.diagnostics import (
+    _PLACEHOLDER_WORDS,
+    _PRIVATE_KEY_RE,
+    _SOURCE_BEARER_RE,
+    _SOURCE_SECRET_ASSIGN_RE,
+    _SOURCE_TOKEN_RE,
+    _SOURCE_UNQUOTED_SECRET_RE,
+    safe_text,
+)
 from remotegear.errors import APIError, GitOperationError, GitPlusError, RevisionMismatchError, SecurityError, ValidationError
 from remotegear.git_workspace import pr_context, validate_ref
 from remotegear.github import validate_repo, validate_sha
@@ -245,13 +253,104 @@ def _changed_files(repository: WorkspaceRepo, base: str, tree: str) -> list[dict
     return files
 
 
+_KNOWN_DOC_SAMPLE_SECRETS = frozenset({
+    "AKIAIOSFODNN7EXAMPLE",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+})
+
+
+def _is_test_or_fixture_path(path: str) -> bool:
+    parts = [p.lower() for p in path.split("/")]
+    return any(p in {"tests", "test", "fixtures", "fixture", "testdata", "test-int", "e2e"} for p in parts) or any(
+        p.startswith("test_") or p.endswith(("_test.py", ".test.js", ".test.mjs", ".test.ts", ".spec.js", ".spec.mjs", ".spec.ts"))
+        for p in parts
+    )
+
+
+def _is_placeholder_secret(value: str, line_text: str) -> bool:
+    if value in _KNOWN_DOC_SAMPLE_SECRETS:
+        return True
+    low_val = value.lower()
+    low_line = line_text.lower()
+    if len(set(low_val)) <= 2:
+        return True
+    return any(w in low_val or w in low_line for w in _PLACEHOLDER_WORDS)
+
+
+def _scan_publish_secrets(
+    patch_bytes: bytes,
+    *,
+    commit_message: str = "",
+    pr_title: str = "",
+    pr_body: str = "",
+) -> list[dict[str, Any]]:
+    """Inspect added patch lines and publication metadata for real credentials/private keys.
+
+    Distinguishes synthetic/placeholder test fixtures from live tokens and private keys
+    without introducing a general-purpose secret-scanning bypass.
+    """
+    findings: list[dict[str, Any]] = []
+    text = patch_bytes.decode("utf-8", errors="replace")
+    current_path = "<unknown>"
+    line_no = 0
+
+    def _scan_line(path: str, lineno: int, line: str) -> None:
+        if _PRIVATE_KEY_RE.search(line) or "-----BEGIN " in line and "PRIVATE KEY-----" in line:
+            if not _is_placeholder_secret(line, line):
+                findings.append({"path": path, "line": lineno, "kind": "private_key",
+                                 "remediation": "Remove private key material from tracked source or use a clearly marked placeholder."})
+                return
+        for m in _SOURCE_TOKEN_RE.finditer(line):
+            tok = m.group(0)
+            if not _is_placeholder_secret(tok, line):
+                findings.append({"path": path, "line": lineno, "kind": "credential_token",
+                                 "remediation": "Remove live token/API key or replace with a synthetic placeholder fixture."})
+                return
+        for m in _SOURCE_BEARER_RE.finditer(line):
+            tok = m.group(2)
+            if not _is_placeholder_secret(tok, line):
+                findings.append({"path": path, "line": lineno, "kind": "bearer_token",
+                                 "remediation": "Remove live bearer token from source/metadata."})
+                return
+        if not _is_test_or_fixture_path(path):
+            for pat in (_SOURCE_SECRET_ASSIGN_RE, _SOURCE_UNQUOTED_SECRET_RE):
+                for m in pat.finditer(line):
+                    val = m.group(3) if pat is _SOURCE_SECRET_ASSIGN_RE else m.group(2)
+                    if not _is_placeholder_secret(val, line):
+                        findings.append({"path": path, "line": lineno, "kind": "hardcoded_secret",
+                                         "remediation": "Load credentials from runtime environment/secret store instead of hardcoding values."})
+                        return
+
+    for raw_line in text.splitlines():
+        if raw_line.startswith("+++ b/"):
+            current_path = raw_line[6:]
+            line_no = 0
+        elif raw_line.startswith("@@ "):
+            parts = raw_line.split("+")
+            if len(parts) > 1:
+                try:
+                    line_no = int(parts[1].split(",")[0].split(" ")[0]) - 1
+                except ValueError:
+                    line_no = 0
+        elif raw_line.startswith("+") and not raw_line.startswith("+++"):
+            line_no += 1
+            _scan_line(current_path, line_no, raw_line[1:])
+
+    for label, meta_text in (("commit_message", commit_message), ("pr_title", pr_title), ("pr_body", pr_body)):
+        if meta_text:
+            for idx, mline in enumerate(meta_text.splitlines(), 1):
+                _scan_line(label, idx, mline)
+
+    return findings
+
+
 def _policy_violations(paths: list[str], repo: str | None = None,
                        path_exemptions: tuple[str, ...] | None = None,
                        allowed_categories: tuple[str, ...] = ()) -> list[dict[str, str]]:
     found = []
     for path in paths:
         try:
-            _validate_path(path, repo=repo, path_exemptions=path_exemptions, allowed_categories=allowed_categories)
+            _validate_path(path, repo=repo, path_exemptions=path_exemptions, allowed_categories=allowed_categories, policy_mode="publish")
         except GitPlusError as exc:
             found.append({"path": path, "reason": exc.message})
     return found
@@ -356,6 +455,17 @@ def plan_publication(client: Any, repo: str, workspace_id: str, expected_version
     patch = workspaces.canonical_patch(workspace_id, base_tree, tree)
     if len(patch) > max_patch_bytes:
         raise ValidationError(f"The complete patch is {len(patch)} bytes; the publication limit is {max_patch_bytes}.", {"stage": "limits"})
+    secret_findings = _scan_publish_secrets(
+        patch,
+        commit_message=commit_message,
+        pr_title=pr_title or "",
+        pr_body=pr_body or "",
+    )
+    if secret_findings:
+        raise SecurityError(
+            "Publication blocked: potential real credential or private key detected in added content.",
+            {"stage": "secret_scan", "findings": secret_findings[:20]},
+        )
     total = 0
     for f in files:
         if f["status"] != "deleted":
@@ -677,6 +787,17 @@ def _apply_publication_locked(client: Any, repo: str, plan_id: str, confirm: str
         raise SecurityError("The changed-file list no longer matches the plan; refusing to publish.")
     if _policy_violations([f["path"] for f in files], repo=repo, path_exemptions=path_exemptions, allowed_categories=allowed_categories):
         raise SecurityError("The planned paths are no longer publishable under the repository write policy.")
+    secret_findings = _scan_publish_secrets(
+        patch,
+        commit_message=plan.get("commit_message") or "",
+        pr_title=(target.get("pr_title") or ""),
+        pr_body=(target.get("pr_body") or ""),
+    )
+    if secret_findings:
+        raise SecurityError(
+            "Publication blocked: potential real credential or private key detected in added content.",
+            {"stage": "secret_scan", "findings": secret_findings[:20]},
+        )
 
     if target.get("kind") == "new_branch":
         return _apply_new_branch(client, repo, plan, repository, plans=plans, jobs=jobs, workspaces=workspaces,
@@ -975,7 +1096,10 @@ def _finish(plans: PlanStore, plan: dict[str, Any], new_sha: str, target: dict[s
     ws_id = plan.get("workspace_id")
     owner = plan.get("owner")
     continuation: dict[str, Any] = {}
-    should_advance = bool(plan.get("advance_workspace")) or (plan.get("checkpoint") is not None)
+    if "advance_workspace" in plan:
+        should_advance = bool(plan["advance_workspace"])
+    else:
+        should_advance = plan.get("checkpoint") is not None
     if ws_id and owner:
         if should_advance and hasattr(workspaces, "advance_base"):
             try:

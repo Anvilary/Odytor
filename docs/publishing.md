@@ -18,10 +18,7 @@ include it). It writes nothing to GitHub. The plan binds:
 * the required authorization: `user_authorized=true` and a `confirm` text that names the plan, the tree and the patch
   digest.
 
-Every changed path must pass the same write policy `quick_fix` enforces (no workflow or CI files, dependency manifests,
-scripts, key material, container definitions or sensitive names), and the change must stay within the configured
-`quick_fix` limits for files, lines and bytes. Only regular text files can be added, modified or deleted; mode changes,
-symlinks, submodules and binaries are refused. A plan expires after an hour.
+Workspace publication (`publish_plan` / `publish_apply`) permits legitimate repository source, security/authentication/secret-management code, tests, fixtures, documentation, dependency manifests/lockfiles, Dockerfiles, and repository-owned scripts (`scripts/`, `bin/`) by default, and runs content-based secret scanning on all added patch lines and publication metadata (`commit_message`, `pr_title`, `pr_body`) to block real private keys, live tokens, and hardcoded non-test secrets while permitting clearly marked synthetic test fixtures. Actual key/cert files (`.pem`, `.key`, `id_rsa*`), live `.env` files (`.env.example` / `.env.sample` / `.env.template` remain allowed), runtime databases (`.sqlite3`, `.db`), compiled binaries, `.git/` metadata, CI workflows (`.github/` without `ci_workflows`), and deployment infrastructure (`deploy/`, `k8s/`, `terraform/`, `docker-compose*.yml` without `deployment_scripts`) remain blocked. Only regular text files can be added, modified, renamed, or deleted; mode changes, symlinks, submodules, and binaries are refused. A plan expires after an hour. (Direct single-shot `quick_fix` retains its stricter path policy.)
 
 ## Apply (`publish_apply`) - the only workspace commit write
 
@@ -87,6 +84,6 @@ Workspaces opened from a branch (`source="branch"`) with `"publish"` in `operati
 ## Incremental Feature-Branch Publication and Checkpoint Continuation
 
 - **Additive branch appends (`branch_mode="append"`)**: When `[repos."...".publish]` sets `allow_existing_branch_publish = true` (and optional `allowed_branch_prefixes` / `protected_branches`), a `source="branch"` workspace can append additive commits directly onto an existing authorized feature branch without opening a pull request first. `main`, `master`, the live GitHub `default_branch`, and any `protected_branches` pattern remain unconditionally blocked. Concurrent remote branch advancement fails closed with `RevisionMismatchError` (never force-pushed).
-- **Checkpoint-aware publication (`checkpoint="..."`)**: Pass `checkpoint` to `publish_plan` to plan and publish an earlier named checkpoint without resetting the active workspace.
+- **Checkpoint-aware publication (`checkpoint="..."`)**: Pass `checkpoint` to `publish_plan` to plan and publish an earlier named checkpoint without resetting the active workspace. Pass `advance_workspace=false` to keep the workspace baseline (`source_tree`) unchanged after `publish_apply` (for example when publishing independent or stacked checkpoints); otherwise `advance_workspace` defaults to `true` for checkpoint and `append` publications.
 - **Workspace continuation (`advance_workspace=true`)**: Enabled by default for `checkpoint` and `branch_mode="append"` plans. After `publish_apply` verifies the remote commit, RemoteGear advances `source_tree` and `source.head_sha` to the published revision while keeping the workspace open, preserving remaining unpublished edits and subsequent checkpoints.
 - **Validation gate (`require_green_validation = true`)**: Optional per-repo publish policy requiring at least one passing run (and zero failing runs) on the exact planned tree before `publish_plan` succeeds.

@@ -82,8 +82,9 @@ def test_a_plan_binds_exact_inputs_and_writes_nothing(stack):
     assert not any(c.args[:1] == ('POST',) or c.args[:1] == ('PUT',) for c in client.request.call_args_list)
 
 
-@pytest.mark.parametrize('path,content', [('.github/workflows/ci.yml', 'on: push\n'), ('requirements.txt', 'evil==1\n'), ('scripts/run.sh', 'rm -rf /\n'),
-                                          ('src/auth_token.py', 'x = 1\n'), ('Dockerfile', 'FROM x\n'), ('deploy/prod.yaml', 'a: 1\n')])
+@pytest.mark.parametrize('path,content', [('.github/workflows/ci.yml', 'on: push\n'), ('deploy/prod.yaml', 'a: 1\n'),
+                                          ('.env', 'SECRET=1\n'), ('id_rsa', 'key\n'), ('cert.pem', 'cert\n'),
+                                          ('runtime.sqlite3', 'sql\n'), ('secrets.json', '{}\n'), ('bin/app.so', 'elf\n')])
 def test_paths_the_quick_fix_policy_forbids_cannot_be_published(stack, path, content):
     service, plans, client, repo, head, open_ws = stack
     w = open_ws()['workspace_id']
@@ -512,13 +513,11 @@ def test_plan_publication_accepts_notes_session_for_odysseus_dev_odysseus(stack)
     assert applied['result']['force_push'] is False
 
 
-def test_plan_publication_rejects_notes_session_for_other_repository(stack):
+def test_plan_publication_permits_legitimate_session_source_across_repositories(stack):
     service, plans, client, repo, head, open_ws = stack
     w = open_ws()['workspace_id']
     service.write_file(w, OWNER, expected_version=0, path='frontend/src/features/notes/application/noteSession.js',
                        content='export const noteSession = {};\n')
-    with pytest.raises(SecurityError) as info:
-        plan(stack, w, 1)
-    assert info.value.diagnostic['stage'] == 'path_policy'
-    assert info.value.diagnostic['violations'][0]['path'] == 'frontend/src/features/notes/application/noteSession.js'
+    result = plan(stack, w, 1)
+    assert result['plan_id'].startswith('pp-')
 

@@ -63,10 +63,23 @@ _KEY_AND_CERT_EXTENSIONS = frozenset({
     ".keystore", ".jks", ".pub", ".asc", ".sig",
 })
 
-_SCRIPT_AND_BINARY_EXTENSIONS = frozenset({
-    ".sh", ".bash", ".zsh", ".fish", ".bat", ".cmd", ".ps1", ".psm1",
+_BINARY_EXTENSIONS = frozenset({
     ".exe", ".bin", ".elf", ".so", ".dll", ".dylib", ".o", ".a",
     ".pyc", ".pyd", ".class", ".jar",
+})
+
+_SHELL_SCRIPT_EXTENSIONS = frozenset({
+    ".sh", ".bash", ".zsh", ".fish", ".bat", ".cmd", ".ps1", ".psm1",
+})
+
+_SCRIPT_AND_BINARY_EXTENSIONS = _SHELL_SCRIPT_EXTENSIONS | _BINARY_EXTENSIONS
+
+_RUNTIME_DB_EXTENSIONS = frozenset({
+    ".sqlite", ".sqlite3", ".db", ".rdb", ".kdbx", ".dump", ".bak",
+})
+
+_SAFE_ENV_EXAMPLES = frozenset({
+    ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema",
 })
 
 _DEPENDENCY_LOCKFILES = frozenset({
@@ -78,7 +91,9 @@ _DEPENDENCY_LOCKFILES = frozenset({
 })
 
 _SENSITIVE_EXACT_FILES = frozenset({
-    "htpasswd", "netrc", "ssh_config", "known_hosts", "sudoers",
+    "htpasswd", ".htpasswd", "netrc", ".netrc", "pgpass", ".pgpass",
+    "ssh_config", "known_hosts", "sudoers",
+    "credentials.json", "secrets.json", "service-account.json", "service_account.json",
 })
 
 _WINDOWS_DEVICE_NAMES = frozenset(
@@ -106,12 +121,16 @@ def _validate_path(
     *,
     path_exemptions: tuple[str, ...] | None = None,
     allowed_categories: tuple[str, ...] = (),
+    policy_mode: str = "quick_fix",
 ) -> str:
     """Enforce security policies on a file path in a patch.
 
-    `allowed_categories` is an explicit maintainer-policy opt-in for workspace publication
-    (never enabled by default). Traversal, .git metadata, keys/certs, and .env files are
-    always forbidden regardless of policy.
+    `policy_mode="publish"` separates publication security from filename heuristics:
+    legitimate source, security/auth/secret-management code, tests, docs, scripts,
+    Dockerfiles, and dependency manifests are permitted by default, while actual
+    credential/key files, live .env files, runtime databases, compiled binaries,
+    .git internals, CI workflows (without `ci_workflows`), and deployment dirs
+    (without `deployment_scripts`) remain blocked.
     """
     allowed = set(allowed_categories or ())
     if not path_str or not path_str.strip():
@@ -135,24 +154,30 @@ def _validate_path(
     if any(p in (".", "..") for p in parts):
         raise SecurityError(f"Directory traversal is forbidden: '{path_str}'.")
     repo_exemptions = path_exemptions if path_exemptions is not None else _REPO_PATH_KEYWORD_EXEMPTIONS.get((repo or "").casefold(), ())
+    is_explicit_exempt = path_exemptions is not None and path_str in path_exemptions
     deploy_dirs = {"deploy", "deployment", "deployments", "k8s", "kubernetes", "terraform", "ansible", "helm", "helm-charts"}
     script_dirs = {"bin", "scripts", "script"}
     for p in parts:
         if p.split(".")[0].upper() in _WINDOWS_DEVICE_NAMES:
             raise SecurityError(f"Windows reserved device name in path: '{path_str}'.")
         if p.lower() == ".github":
-            if "ci_workflows" not in allowed:
-                raise SecurityError(f"github config paths are forbidden: '{path_str}'.")
+            if "ci_workflows" not in allowed and not (policy_mode == "publish" and is_explicit_exempt):
+                raise SecurityError(
+                    f"CI workflow paths require explicit 'ci_workflows' policy authorization: '{path_str}'."
+                    if policy_mode == "publish"
+                    else f"github config paths are forbidden: '{path_str}'."
+                )
             continue
-        if p.lower().startswith(".git"):
+        if (p.lower() == ".git") if policy_mode == "publish" else p.lower().startswith(".git"):
             raise SecurityError(f"git metadata paths are forbidden: '{path_str}'.")
         if p.lower() in _PROHIBITED_DIRS:
-            if p.lower() in deploy_dirs and "deployment_scripts" in allowed:
+            if p.lower() in deploy_dirs and ("deployment_scripts" in allowed or (policy_mode == "publish" and is_explicit_exempt)):
                 continue
             if p.lower() in script_dirs and (
-                "deployment_scripts" in allowed
+                policy_mode == "publish"
+                or "deployment_scripts" in allowed
                 or "executable_files" in allowed
-                or (path_exemptions is not None and path_str in path_exemptions)
+                or is_explicit_exempt
             ):
                 continue
             raise SecurityError(f"Restricted directory '{p}' in path: '{path_str}'.")
@@ -160,30 +185,37 @@ def _validate_path(
     filename = parts[-1].lower()
     _, ext = os.path.splitext(filename)
 
-    if filename == "dockerfile" or filename.startswith("dockerfile.") or filename.endswith(".dockerfile"):
-        if "build_config" not in allowed and "deployment_scripts" not in allowed:
-            raise SecurityError(f"Container definitions are not permitted: '{path_str}'.")
+    if policy_mode != "publish":
+        if filename == "dockerfile" or filename.startswith("dockerfile.") or filename.endswith(".dockerfile"):
+            if "build_config" not in allowed and "deployment_scripts" not in allowed:
+                raise SecurityError(f"Container definitions are not permitted: '{path_str}'.")
     if re.match(r"^(docker-)?compose.*\.ya?ml$", filename):
-        if "deployment_scripts" not in allowed:
-            raise SecurityError(f"Docker Compose definitions are not permitted: '{path_str}'.")
+        if "deployment_scripts" not in allowed and not (policy_mode == "publish" and is_explicit_exempt):
+            raise SecurityError(f"Docker Compose definitions require 'deployment_scripts' policy authorization: '{path_str}'.")
 
-    if path_str not in repo_exemptions:
+    if policy_mode != "publish" and path_str not in repo_exemptions:
         for p in parts:
             words = _component_words(p)
             if any(kw in words for kw in _SENSITIVE_KEYWORDS):
                 raise SecurityError(f"Path contains sensitive keyword pattern: '{path_str}'.")
 
-    if ext in _KEY_AND_CERT_EXTENSIONS:
+    if ext in _KEY_AND_CERT_EXTENSIONS and not (policy_mode == "publish" and is_explicit_exempt):
         raise SecurityError(f"Cryptographic key/cert files are not permitted: '{path_str}'.")
-    script_exts = {".sh", ".bash", ".zsh", ".fish", ".bat", ".cmd", ".ps1", ".psm1"}
-    if ext in _SCRIPT_AND_BINARY_EXTENSIONS:
-        if not (ext in script_exts and ("executable_files" in allowed or "deployment_scripts" in allowed)):
+    if policy_mode == "publish":
+        if ext in _RUNTIME_DB_EXTENSIONS and not is_explicit_exempt:
+            raise SecurityError(f"Runtime database and backup files are not permitted: '{path_str}'.")
+        if ext in _BINARY_EXTENSIONS:
+            raise SecurityError(f"Compiled binary files are not permitted: '{path_str}'.")
+    elif ext in _SCRIPT_AND_BINARY_EXTENSIONS:
+        if not (ext in _SHELL_SCRIPT_EXTENSIONS and ("executable_files" in allowed or "deployment_scripts" in allowed)):
             raise SecurityError(f"Executable script/binary files are not permitted: '{path_str}'.")
-    if any(filename.startswith(prefix) for prefix in ("id_rsa", "id_ecdsa", "id_ed25519", "id_dsa", ".env")):
+    if any(filename.startswith(prefix) for prefix in ("id_rsa", "id_ecdsa", "id_ed25519", "id_dsa")):
         raise SecurityError(f"Sensitive identity/environment files are not permitted: '{path_str}'.")
-    if filename in _SENSITIVE_EXACT_FILES:
+    if filename == ".env" or (filename.startswith(".env.") and filename not in _SAFE_ENV_EXAMPLES):
+        raise SecurityError(f"Sensitive identity/environment files are not permitted: '{path_str}'.")
+    if filename in _SENSITIVE_EXACT_FILES and not (policy_mode == "publish" and is_explicit_exempt):
         raise SecurityError(f"Sensitive configuration file is not permitted: '{path_str}'.")
-    if (
+    if policy_mode != "publish" and (
         filename in _DEPENDENCY_LOCKFILES
         or filename.startswith("requirements")
         or filename.startswith("build.gradle")
