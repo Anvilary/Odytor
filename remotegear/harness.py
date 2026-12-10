@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 
@@ -316,17 +317,71 @@ class _ProgressTap:
             self.buf.clear()
 
 
-def _attach_log_artifact(report):
-    """When the report's log snippets are not the whole log, keep a bounded copy as an artifact that can be fetched."""
-    candidates = [lg for lg in _LOGS if lg.total > len(lg.head) + len(b"".join(lg.tail)[-LOG_TAIL:])]
-    if not candidates or isinstance(report.get("artifacts"), list) and any(a.get("name") == "run.log" for a in report["artifacts"]):
+def _attach_log_artifact(report, *, name="run.log", always=False):
+    """When the report's log snippets are not the whole log (or always on setup failure), keep a bounded copy as an artifact."""
+    if always:
+        candidates = [lg for lg in _LOGS if lg.total > 0]
+    else:
+        candidates = [lg for lg in _LOGS if lg.total > len(lg.head) + len(b"".join(lg.tail)[-LOG_TAIL:])]
+    if not candidates or isinstance(report.get("artifacts"), list) and any(a.get("name") == name for a in report["artifacts"]):
         return
     log = max(candidates, key=lambda lg: lg.total)
     data, complete = log.retained()
-    report.setdefault("artifacts", []).append({"name": "run.log", "kind": "log", "b64": base64.b64encode(data).decode("ascii")})
+    report.setdefault("artifacts", []).append({"name": name, "kind": "log", "b64": base64.b64encode(data).decode("ascii")})
     if isinstance(report.get("log"), dict):
         report["log"]["retained_bytes"] = len(data)
         report["log"]["retained_complete"] = complete
+
+
+def _prepend_env_site_paths(env):
+    path_parts = []
+    site_bin = os.path.join(ENV_SITE, "bin")
+    if os.path.isdir(site_bin):
+        path_parts.append(site_bin)
+    if env.get("PATH"):
+        path_parts.append(env["PATH"])
+    env["PATH"] = ":".join(path_parts) if path_parts else "/usr/local/bin:/usr/bin:/bin"
+
+
+def _resolve_python_executable(spec):
+    exe = spec.get("python_executable")
+    if isinstance(exe, str) and exe and os.path.isfile(exe):
+        return exe
+    return sys.executable
+
+
+def _apply_python_executable(argv, py_exe):
+    if not argv or py_exe == sys.executable:
+        return list(argv)
+    out = list(argv)
+    if out[0] in {"python", "python3"}:
+        out[0] = py_exe
+    return out
+
+
+def _extract_terminal_error(text, max_chars=1200):
+    """Extract the actionable terminal error lines from installer or runner output, keeping the end."""
+    if not text:
+        return ""
+    lines = text.splitlines()
+    error_indices = [
+        i for i, ln in enumerate(lines)
+        if any(tok in ln for tok in (
+            "ERROR:", "error:", "npm error", "ERR_PNPM", "Traceback (most recent call last):",
+            "ModuleNotFoundError:", "ImportError:", "SyntaxError:", "No matching distribution",
+            "Could not find a version", "ResolutionImpossible", "fatal:",
+        ))
+    ]
+    if error_indices:
+        start = max(0, error_indices[-1] - 3)
+        snippet = "\n".join(lines[start:]).strip()
+        if len(snippet) <= max_chars:
+            return snippet
+        return "...\n" + snippet[-(max_chars - 4):]
+    tail = "\n".join(lines[-20:]).strip()
+    if len(tail) <= max_chars:
+        return tail
+    return "...\n" + tail[-(max_chars - 4):]
 
 
 def _run_tests(spec):
@@ -340,15 +395,30 @@ def _run_tests(spec):
     except Exception as exc:
         report["error"] = {"stage": "extract", "message": f"{type(exc).__name__}: {exc}"[:400]}
         return report
+    py_exe = _resolve_python_executable(spec)
+    src_dir = os.path.join(WORK, "src")
+    py_path_parts = [ENV_SITE, INPUT]
+    if os.path.isdir(src_dir):
+        py_path_parts.append(src_dir)
+    py_path_parts.append(WORK)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
-           "LANG": "C.UTF-8", "PYTHONPATH": f"{ENV_SITE}:{INPUT}", "PYTHONDONTWRITEBYTECODE": "1",
+           "LANG": "C.UTF-8", "PYTHONPATH": ":".join(py_path_parts), "PYTHONDONTWRITEBYTECODE": "1",
            "PYTHONUNBUFFERED": "1", "REMOTEGEAR_EVENTS": EVENTS, "REMOTEGEAR_STREAM_EVENTS": "1",
            "ODYTOR_EVENTS": EVENTS, "ODYTOR_STREAM_EVENTS": "1"}
+    _prepend_env_site_paths(env)
+    if isinstance(spec.get("env"), dict):
+        for k, v in spec["env"].items():
+            if isinstance(k, str) and isinstance(v, str):
+                if k == "PYTHONPATH":
+                    env["PYTHONPATH"] = f"{v}:{env['PYTHONPATH']}"
+                else:
+                    env[k] = v
     log, started = _Log(), time.monotonic()
-    report["argv"] = spec["argv"]
+    argv = _apply_python_executable(spec["argv"], py_exe)
+    report["argv"] = argv
     _emit_progress(type="phase", phase="collecting", message="Collecting pytest tests")
     try:
-        proc = subprocess.Popen(spec["argv"], cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(argv, cwd=WORK, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
         report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
@@ -485,23 +555,26 @@ def _run_node(spec):
         target = os.path.join(WORK, selector.rstrip("/"))
         report["selector_exists"].append({"selector": selector, "exists": os.path.exists(target),
                                           "is_dir": os.path.isdir(target)})
+    rel_cwd = spec.get("cwd") or "."
+    run_cwd = os.path.realpath(os.path.join(WORK, rel_cwd))
+    work_real = os.path.realpath(WORK)
+    if run_cwd != work_real and not run_cwd.startswith(work_real + os.sep):
+        report["error"] = {"stage": "validation", "message": "Working directory escapes workspace root."}
+        return report
+    if not os.path.isdir(run_cwd):
+        report["error"] = {"stage": "startup", "message": f"Working directory does not exist in tree: {rel_cwd}"}
+        return report
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
            "LANG": "C.UTF-8", "NODE_ENV": "test", "CI": "1", "NO_COLOR": "1"}
-    env_nm = "/opt/env/node_modules"
-    if os.path.isdir(env_nm):
+    env_nm = _link_node_modules(WORK, run_cwd, spec.get("node_deps_subdir"))
+    if env_nm:
         env["NODE_PATH"] = env_nm
         env["PATH"] = f"{env_nm}/.bin:" + env["PATH"]
-        work_nm = os.path.join(WORK, "node_modules")
-        if not os.path.exists(work_nm):
-            try:
-                os.symlink(env_nm, work_nm)
-            except OSError:
-                pass
     log, started = _Log(), time.monotonic()
     report["argv"] = spec["argv"]
     _emit_progress(type="phase", phase="executing_tests", message="Executing node tests")
     try:
-        proc = subprocess.Popen(spec["argv"], cwd=WORK, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(spec["argv"], cwd=run_cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
         report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
@@ -639,31 +712,129 @@ def _egress_proxy_relay(sock_path="/proxy/egress.sock"):
 
 
 def _prep(spec):
-    report = {"harness": 1, "kind": "prep", "python": platform.python_version(), "machine": platform.machine()}
+    py_exe = _resolve_python_executable(spec)
+    py_ver = platform.python_version()
+    if py_exe != sys.executable:
+        with contextlib.suppress(Exception):
+            vp = subprocess.run([py_exe, "-c", "import platform;print(platform.python_version())"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+            if vp.returncode == 0 and vp.stdout.decode().strip():
+                py_ver = vp.stdout.decode().strip()
+    only_binary = bool(spec.get("only_binary", True))
+    allowed_sdist = [
+        re.sub(r"[-_.]+", "-", str(p)).lower()
+        for p in (spec.get("allowed_sdist_packages") or ())
+        if isinstance(p, str) and p.strip()
+    ]
+    req_mgr = spec.get("manager", "auto")
+    uv_bin = shutil.which("uv")
+    use_uv = (req_mgr == "uv" and bool(uv_bin)) or (req_mgr == "auto" and bool(uv_bin) and spec.get("prefer_uv", True))
+    manager = "uv" if use_uv else "pip"
+    req_path = os.path.join(INPUT, "requirements.txt")
+    if use_uv:
+        if only_binary:
+            bin_flags = ["--only-binary", ":all:"]
+        elif allowed_sdist:
+            bin_flags = ["--only-binary", ":all:", *(arg for pkg in allowed_sdist for arg in ("--no-binary", pkg))]
+        else:
+            bin_flags = []
+    else:
+        if only_binary:
+            bin_flags = ["--only-binary=:all:"]
+        elif allowed_sdist:
+            bin_flags = ["--only-binary=:all:", f"--no-binary={','.join(allowed_sdist)}"]
+        else:
+            bin_flags = ["--prefer-binary"]
+    report = {
+        "harness": 1, "kind": "prep", "phase": "preparing_python_dependencies",
+        "python": py_ver, "interpreter_path": py_exe, "machine": platform.machine(),
+        "manager": manager, "only_binary": only_binary, "allowed_sdist_packages": allowed_sdist,
+    }
     os.makedirs("/tmp/home", exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k.startswith("PIP_") or k in {"PATH", "LANG"}}
     env.update(HOME="/tmp/home", TMPDIR="/tmp", PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1")
-    install = [sys.executable, "-m", "pip", "install", "--only-binary=:all:", "--target", ENV_SITE,
-               "-r", os.path.join(INPUT, "requirements.txt")]
-    output = b""
+    if use_uv and env.get("PIP_INDEX_URL"):
+        env["UV_DEFAULT_INDEX"] = env["PIP_INDEX_URL"]
+    log = _Log()
+    code = 1
+    deadline = time.monotonic() + spec["timeout"]
+
+    def run(argv, process_env):
+        report["command"] = argv
+        result = subprocess.run(
+            argv, env=process_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=max(0.01, deadline - time.monotonic()),
+        )
+        log.feed(result.stdout or b"")
+        return result.returncode
+
     try:
-        with _egress_proxy_relay() as proxy_url:
+        with contextlib.ExitStack() as stack:
+            proxy_url = stack.enter_context(_egress_proxy_relay())
             if proxy_url:
                 env.update(HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url, http_proxy=proxy_url, https_proxy=proxy_url, NO_PROXY="", no_proxy="")
-            result = subprocess.run(install, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=spec["timeout"])
-        output, code = result.stdout, result.returncode
-        if code == 0:
-            check = subprocess.run([sys.executable, "-m", "pytest", "--version"],
+            install_py = py_exe
+            build_flags = []
+            if not only_binary:
+                report["phase"] = "preparing_sdist_build_environment"
+                build_reqs = os.path.join(INPUT, "sdist-build-requirements.txt")
+                if not os.path.isfile(build_reqs):
+                    raise OSError("Approved source distribution build requirements are missing.")
+                venv = stack.enter_context(tempfile.TemporaryDirectory(prefix="rg-sdist-"))
+                install_py = os.path.join(venv, "bin", "python")
+                code = run([py_exe, "-I", "-m", "venv", "--without-pip", venv], env)
+                build_flags = ["--no-build-isolation", "--require-hashes"]
+                if not use_uv:
+                    build_flags.append("--check-build-dependencies")
+
+            if use_uv:
+                installer = [uv_bin, "--no-config", "pip", "install", "--python", install_py, "--no-cache"]
+            else:
+                installer = [py_exe, "-I", "-m", "pip"]
+                if not only_binary:
+                    installer.extend(["--python", install_py])
+                installer.append("install")
+            if not only_binary and code == 0:
+                code = run([*installer, "--only-binary=:all:", "--no-deps", "--require-hashes", "-r", build_reqs], env)
+            if only_binary or code == 0:
+                report["phase"] = "preparing_python_dependencies"
+                install_env = env
+                if not only_binary:
+                    install_env = {**env, "VIRTUAL_ENV": venv, "PATH": f"{venv}/bin:{env.get('PATH', os.defpath)}"}
+                    # The invoking pip is outside the unseeded venv. With uv, also disable index
+                    # access for pip subprocesses launched by legacy backends.
+                    if use_uv:
+                        install_env["PIP_NO_INDEX"] = "1"
+                code = run([*installer, *bin_flags, *build_flags, "--target", ENV_SITE, "-r", req_path], install_env)
+        if code == 0 and spec.get("require_pytest", True):
+            report["phase"] = "verifying_python_environment"
+            check = subprocess.run([py_exe, "-m", "pytest", "--version"],
                                    env={**env, "PYTHONPATH": ENV_SITE}, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
-            output += check.stdout
+            chk_bytes = check.stdout or b""
+            log.feed(chk_bytes)
             code = check.returncode
+            if code != 0:
+                report["command"] = [py_exe, "-m", "pytest", "--version"]
+        if code == 0:
+            subprocess.run(["chmod", "-R", "a+rX", ENV_SITE], check=False, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         report["exit"] = code
+    except OSError as exc:
+        err_b = f"{type(exc).__name__}: {exc}\n".encode("utf-8", "replace")
+        log.feed(err_b)
+        report["exit"] = 127
     except subprocess.TimeoutExpired as exc:
-        output = exc.stdout or b""
+        out_bytes = exc.stdout or b""
+        log.feed(out_bytes)
         report["exit"], report["timed_out"] = None, True
-    report["output_tail"] = output[-4096:].decode("utf-8", "replace")
+    rendered = log.render()
+    report["log"] = rendered
+    report["output_tail"] = rendered["tail"][-4096:] if rendered["tail"] else rendered["head"][-4096:]
+    if report.get("exit") != 0 or report.get("timed_out"):
+        full_tail = (rendered["head"] + "\n" + rendered["tail"]).strip() if rendered["truncated"] else (rendered["head"] + rendered["tail"])
+        report["error_summary"] = _extract_terminal_error(full_tail)
+        _attach_log_artifact(report, name="prep.log", always=True)
     return report
 
 
@@ -693,12 +864,24 @@ def _parse_diagnostics(text, max_items=50):
 
 
 def _prep_node(spec):
-    report = {"harness": 1, "kind": "prep_node", "manager": spec.get("manager", "npm"), "machine": platform.machine()}
+    mgr = spec.get("manager", "npm")
+    allow_scripts = bool(spec.get("allow_lifecycle_scripts", False))
+    if mgr == "pnpm":
+        argv = ["pnpm", "install", "--frozen-lockfile", "--store-dir=/tmp/pnpm-store", "--node-linker=hoisted"]
+        if not allow_scripts:
+            argv.append("--ignore-scripts")
+    else:
+        argv = ["npm", "ci", "--no-audit", "--no-fund"]
+        if not allow_scripts:
+            argv.append("--ignore-scripts")
+    report = {
+        "harness": 1, "kind": "prep_node", "phase": "preparing_node_dependencies",
+        "manager": mgr, "machine": platform.machine(), "command": argv,
+    }
     os.makedirs("/tmp/home", exist_ok=True)
     work = "/tmp/node-prep"
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work, exist_ok=True)
-    mgr = spec.get("manager", "npm")
     lock_name = spec.get("lockfile_name") or ("pnpm-lock.yaml" if mgr == "pnpm" else "package-lock.json")
     shutil.copyfile(os.path.join(INPUT, "package.json"), os.path.join(work, "package.json"))
     shutil.copyfile(os.path.join(INPUT, lock_name), os.path.join(work, lock_name))
@@ -715,16 +898,7 @@ def _prep_node(spec):
     )
     if spec.get("registry_url"):
         env["npm_config_registry"] = spec["registry_url"]
-    allow_scripts = bool(spec.get("allow_lifecycle_scripts", False))
-    if mgr == "pnpm":
-        argv = ["pnpm", "install", "--frozen-lockfile", "--store-dir=/tmp/pnpm-store", "--node-linker=hoisted"]
-        if not allow_scripts:
-            argv.append("--ignore-scripts")
-    else:
-        argv = ["npm", "ci", "--no-audit", "--no-fund"]
-        if not allow_scripts:
-            argv.append("--ignore-scripts")
-    output = b""
+    log = _Log()
     try:
         with _egress_proxy_relay() as proxy_url:
             if proxy_url:
@@ -735,7 +909,8 @@ def _prep_node(spec):
                 )
             result = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=spec["timeout"])
-        output, code = result.stdout, result.returncode
+        out_bytes, code = result.stdout or b"", result.returncode
+        log.feed(out_bytes)
         src_nm = os.path.join(work, "node_modules")
         dst_nm = "/opt/env/node_modules"
         if code == 0 and os.path.isdir(src_nm):
@@ -754,11 +929,17 @@ def _prep_node(spec):
         report["exit"] = code
     except OSError as exc:
         report["exit"] = 127
-        output = str(exc).encode("utf-8", "replace")
+        log.feed(str(exc).encode("utf-8", "replace"))
     except subprocess.TimeoutExpired as exc:
-        output = exc.stdout or b""
+        log.feed(exc.stdout or b"")
         report["exit"], report["timed_out"] = None, True
-    report["output_tail"] = output[-4096:].decode("utf-8", "replace")
+    rendered = log.render()
+    report["log"] = rendered
+    report["output_tail"] = rendered["tail"][-4096:] if rendered["tail"] else rendered["head"][-4096:]
+    if report.get("exit") != 0 or report.get("timed_out"):
+        full_tail = (rendered["head"] + "\n" + rendered["tail"]).strip() if rendered["truncated"] else (rendered["head"] + rendered["tail"])
+        report["error_summary"] = _extract_terminal_error(full_tail)
+        _attach_log_artifact(report, name="prep.log", always=True)
     return report
 
 
@@ -875,6 +1056,208 @@ def _run_docs_validate(spec):
     return report
 
 
+def _find_pg_bin():
+    for candidate in ("/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/17/bin", "/usr/lib/postgresql/15/bin"):
+        if os.path.isfile(os.path.join(candidate, "initdb")) and os.path.isfile(os.path.join(candidate, "pg_ctl")):
+            return candidate
+    initdb = shutil.which("initdb")
+    if initdb:
+        return os.path.dirname(initdb)
+    return None
+
+
+def _pick_ephemeral_port(avoid=frozenset({5432, 55439, 55450})):
+    for _ in range(32):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        finally:
+            sock.close()
+        if port not in avoid and port >= 10000:
+            return port
+    return 55491
+
+
+def _link_node_modules(work_dir, run_cwd, extra_subdir=None):
+    env_nm = "/opt/node_env/node_modules" if os.path.isdir("/opt/node_env/node_modules") else "/opt/env/node_modules"
+    if not os.path.isdir(env_nm):
+        return None
+    targets = [os.path.join(work_dir, "node_modules")]
+    if run_cwd and os.path.isdir(run_cwd) and os.path.realpath(run_cwd) != os.path.realpath(work_dir):
+        targets.append(os.path.join(run_cwd, "node_modules"))
+    if extra_subdir:
+        sub_dir = os.path.realpath(os.path.join(work_dir, extra_subdir))
+        work_real = os.path.realpath(work_dir)
+        if sub_dir.startswith(work_real + os.sep) and os.path.isdir(sub_dir):
+            targets.append(os.path.join(sub_dir, "node_modules"))
+    for target in dict.fromkeys(targets):
+        if not os.path.exists(target):
+            with contextlib.suppress(OSError):
+                os.symlink(env_nm, target)
+    return env_nm
+
+
+class _DisposableServices:
+    """Manage ephemeral in-container PostgreSQL and Redis instances with deterministic teardown."""
+
+    def __init__(self, services, base_env):
+        self.requested = list(services or ())
+        self.base_env = dict(base_env)
+        self.env_overrides = {}
+        self.status = {}
+        self.logs = {}
+        self._pg_bin = None
+        self._pg_data = "/tmp/rg-pgdata"
+        self._pg_sock = "/tmp/rg-pgsock"
+        self._pg_log = "/tmp/rg-pg.log"
+        self._redis_proc = None
+        self._redis_log = "/tmp/rg-redis.log"
+
+    def start(self):
+        for svc in self.requested:
+            if svc == "postgres":
+                self._start_postgres()
+            elif svc == "redis":
+                self._start_redis()
+
+    def _start_postgres(self):
+        _emit_progress(type="phase", phase="starting_services", message="Starting disposable PostgreSQL instance")
+        pg_bin = _find_pg_bin()
+        if not pg_bin:
+            raise RuntimeError("Disposable PostgreSQL requested, but initdb/pg_ctl are not installed in the runner image.")
+        self._pg_bin = pg_bin
+        shutil.rmtree(self._pg_data, ignore_errors=True)
+        shutil.rmtree(self._pg_sock, ignore_errors=True)
+        os.makedirs(self._pg_sock, exist_ok=True)
+        pg_user = "rg_test"
+        pg_db = "rg_test_db"
+        pg_pass = "rg_ephemeral_" + os.urandom(8).hex()
+        pg_port = _pick_ephemeral_port()
+        pg_env = {**self.base_env, "PATH": f"{pg_bin}:{self.base_env.get('PATH', '/usr/bin:/bin')}"}
+        init_res = subprocess.run(
+            [os.path.join(pg_bin, "initdb"), "-D", self._pg_data, "-U", pg_user, "--auth=trust", "--encoding=UTF8", "--no-locale"],
+            env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+        )
+        if init_res.returncode != 0:
+            out = init_res.stdout.decode("utf-8", "replace")[-2048:]
+            self.logs["postgres"] = out
+            raise RuntimeError(f"PostgreSQL initdb failed (exit {init_res.returncode}): {out[-400:]}")
+        start_res = subprocess.run(
+            [os.path.join(pg_bin, "pg_ctl"), "-D", self._pg_data, "-l", self._pg_log,
+             "-o", f"-h 127.0.0.1 -p {pg_port} -k {self._pg_sock} -c listen_addresses=127.0.0.1 -c fsync=off -c synchronous_commit=off",
+             "-w", "-t", "30", "start"],
+            env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45,
+        )
+        if start_res.returncode != 0:
+            self._capture_pg_log()
+            raise RuntimeError(f"PostgreSQL failed to start: {self.logs.get('postgres', '')[-400:]}")
+        psql = os.path.join(pg_bin, "psql")
+        for sql in (
+            f"ALTER USER {pg_user} WITH PASSWORD '{pg_pass}';",
+            f"CREATE DATABASE {pg_db} OWNER {pg_user};",
+        ):
+            sql_res = subprocess.run(
+                [psql, "-h", "127.0.0.1", "-p", str(pg_port), "-U", pg_user, "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+            )
+            if sql_res.returncode != 0:
+                self._capture_pg_log()
+                out = sql_res.stdout.decode("utf-8", "replace")[-400:]
+                raise RuntimeError(f"PostgreSQL setup SQL failed (exit {sql_res.returncode}): {out}")
+        cid_res = subprocess.run(
+            [psql, "-h", "127.0.0.1", "-p", str(pg_port), "-U", pg_user, "-d", "postgres", "-tA", "-c",
+             "SELECT system_identifier::text FROM pg_control_system();"],
+            env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+        )
+        cluster_id = cid_res.stdout.decode("utf-8", "replace").strip() if cid_res.returncode == 0 else ""
+        vec_res = subprocess.run(
+            [psql, "-h", "127.0.0.1", "-p", str(pg_port), "-U", pg_user, "-d", pg_db, "-tA", "-c",
+             "CREATE EXTENSION IF NOT EXISTS vector; SELECT 'ok';"],
+            env=pg_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+        )
+        pgvector_ok = vec_res.returncode == 0
+        self.env_overrides.update({
+            "POSTGRES_HOST": "127.0.0.1",
+            "POSTGRES_PORT": str(pg_port),
+            "POSTGRES_USER": pg_user,
+            "POSTGRES_PASSWORD": pg_pass,
+            "POSTGRES_DB": pg_db,
+            "POSTGRES_MAINTENANCE_DB": "postgres",
+            "DATABASE_URL": f"postgresql://{pg_user}:{pg_pass}@127.0.0.1:{pg_port}/{pg_db}",
+        })
+        if cluster_id.isdecimal():
+            self.env_overrides["REMOTEGEAR_DISPOSABLE_PG_CLUSTER_ID"] = cluster_id
+        self.status["postgres"] = {
+            "ready": True,
+            "host": "127.0.0.1",
+            "port": pg_port,
+            "database": pg_db,
+            "cluster_id": cluster_id or None,
+            "pgvector_enabled": pgvector_ok,
+        }
+
+    def _start_redis(self):
+        _emit_progress(type="phase", phase="starting_services", message="Starting disposable Redis instance")
+        redis_bin = shutil.which("redis-server")
+        if not redis_bin:
+            raise RuntimeError("Disposable Redis requested, but redis-server is not installed in the runner image.")
+        port = _pick_ephemeral_port(avoid=frozenset({6379}))
+        proc = subprocess.Popen(
+            [redis_bin, "--bind", "127.0.0.1", "--port", str(port), "--save", "", "--appendonly", "no",
+             "--dir", "/tmp", "--logfile", self._redis_log, "--protected-mode", "yes"],
+            env=self.base_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        self._redis_proc = proc
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5) as conn:
+                    conn.sendall(b"*1\r\n$4\r\nPING\r\n")
+                    if b"PONG" in conn.recv(64):
+                        ready = True
+                        break
+            except OSError:
+                time.sleep(0.1)
+        if not ready:
+            self._capture_redis_log()
+            raise RuntimeError(f"Disposable Redis failed to become ready on port {port}.")
+        self.env_overrides["REDIS_URL"] = f"redis://127.0.0.1:{port}/0"
+        self.status["redis"] = {"ready": True, "host": "127.0.0.1", "port": port}
+
+    def _capture_pg_log(self):
+        with contextlib.suppress(OSError):
+            with open(self._pg_log, "r", encoding="utf-8", errors="replace") as fh:
+                self.logs["postgres"] = fh.read()[-8192:]
+
+    def _capture_redis_log(self):
+        with contextlib.suppress(OSError):
+            with open(self._redis_log, "r", encoding="utf-8", errors="replace") as fh:
+                self.logs["redis"] = fh.read()[-4096:]
+
+    def stop(self):
+        if self._pg_bin and os.path.isdir(self._pg_data):
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    [os.path.join(self._pg_bin, "pg_ctl"), "-D", self._pg_data, "-m", "immediate", "stop"],
+                    env=self.base_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                )
+            self._capture_pg_log()
+            shutil.rmtree(self._pg_data, ignore_errors=True)
+            shutil.rmtree(self._pg_sock, ignore_errors=True)
+        if self._redis_proc is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(self._redis_proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                self._redis_proc.wait(timeout=5)
+            self._capture_redis_log()
+            self._redis_proc = None
+
+
 def _run_cmd(spec):
     report = {"harness": 1, "kind": spec.get("kind", "command"), "profile": spec.get("profile", ""), "extract": {"ok": False}}
     os.makedirs("/tmp/home", exist_ok=True)
@@ -886,22 +1269,26 @@ def _run_cmd(spec):
         report["error"] = {"stage": "extract", "message": f"{type(exc).__name__}: {exc}"[:400]}
         return report
 
+    py_exe = _resolve_python_executable(spec)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp",
            "LANG": "C.UTF-8", "CI": "1", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
+    _prepend_env_site_paths(env)
+    src_dir = os.path.join(WORK, "src")
+    py_parts = []
     if os.path.isdir(ENV_SITE):
-        env["PYTHONPATH"] = f"{ENV_SITE}:{WORK}"
-    else:
-        env["PYTHONPATH"] = WORK
-    env_nm = "/opt/env/node_modules"
-    if os.path.isdir(env_nm):
-        env["NODE_PATH"] = env_nm
-        env["PATH"] = f"{env_nm}/.bin:" + env["PATH"]
-        work_nm = os.path.join(WORK, "node_modules")
-        if not os.path.exists(work_nm):
-            try:
-                os.symlink(env_nm, work_nm)
-            except OSError:
-                pass
+        py_parts.append(ENV_SITE)
+    if os.path.isdir(src_dir):
+        py_parts.append(src_dir)
+    py_parts.append(WORK)
+    env["PYTHONPATH"] = ":".join(py_parts)
+
+    if os.path.isdir("/tmp/build-cache"):
+        env["XDG_CACHE_HOME"] = "/tmp/build-cache"
+        env["MYPY_CACHE_DIR"] = "/tmp/build-cache/mypy"
+        env["RUFF_CACHE_DIR"] = "/tmp/build-cache/ruff"
+        for sub in ("mypy", "ruff", "next"):
+            with contextlib.suppress(OSError):
+                os.makedirs(f"/tmp/build-cache/{sub}", exist_ok=True)
 
     rel_cwd = spec.get("cwd") or "."
     run_cwd = os.path.realpath(os.path.join(WORK, rel_cwd))
@@ -913,47 +1300,313 @@ def _run_cmd(spec):
         report["error"] = {"stage": "startup", "message": f"Working directory does not exist in tree: {rel_cwd}"}
         return report
 
-    argv = spec["argv"]
-    log, started = _Log(), time.monotonic()
-    report["argv"] = argv
+    env_nm = _link_node_modules(WORK, run_cwd, spec.get("node_deps_subdir"))
+    if env_nm:
+        env["NODE_PATH"] = env_nm
+        env["PATH"] = f"{env_nm}/.bin:" + env["PATH"]
+
+    if isinstance(spec.get("env"), dict):
+        for k, v in spec["env"].items():
+            if isinstance(k, str) and isinstance(v, str):
+                if k == "PYTHONPATH":
+                    env["PYTHONPATH"] = f"{v}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else v
+                else:
+                    env[k] = v
+
+    services = _DisposableServices(spec.get("services") or (), env)
+    started = time.monotonic()
+    deadline = started + float(spec["timeout"])
+    build_dir = os.path.join(run_cwd, "dist")
+    prior_outputs = {}
+    if spec.get("profile") == "python-build":
+        if spec.get("default_build_command"):
+            build_dir = tempfile.mkdtemp(prefix="rg-python-build-")
+            spec["argv"] = [*spec["argv"], "--outdir", build_dir]
+        else:
+            prior_outputs = _python_build_files(build_dir)
+
+    raw_steps = spec.get("steps") or []
+    if raw_steps:
+        step_specs = raw_steps
+    else:
+        step_specs = [{"name": "command", "argv": spec["argv"], "cwd": rel_cwd, "env": {}, "continue_on_error": False}]
+
+    combined_log, stdout_log, stderr_log = _Log(), _Log(), _Log()
+    report["argv"] = _apply_python_executable(spec["argv"], py_exe)
     report["cwd"] = rel_cwd
-    _emit_progress(type="phase", phase="executing", message=f"Running {spec.get('profile') or 'command'}")
-    try:
-        proc = subprocess.Popen(argv, cwd=run_cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    except OSError as exc:
-        report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
-        return report
-
-    def pump():
-        for chunk in iter(lambda: proc.stdout.read(8192), b""):
-            log.feed(chunk)
-
-    reader = threading.Thread(target=pump, daemon=True)
-    reader.start()
+    report["executed_env_keys"] = sorted(set(env.keys()) | set(services.env_overrides.keys()))
+    step_results = []
+    final_exit = 0
     timed_out = False
+
+    stop_heartbeat = threading.Event()
+
+    def heartbeat():
+        while not stop_heartbeat.wait(4.0):
+            _emit_progress(type="heartbeat", elapsed_seconds=round(time.monotonic() - started, 1))
+
+    hb = threading.Thread(target=heartbeat, daemon=True)
+    hb.start()
+
     try:
-        proc.wait(timeout=spec["timeout"])
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    finally:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    proc.wait()
-    reader.join(timeout=5)
-    rendered_log = log.render()
+            services.start()
+        except Exception as exc:
+            report["services"] = services.status
+            report["service_logs"] = services.logs
+            report["error"] = {"stage": "service_startup", "message": str(exc)[:400]}
+            return report
+
+        env.update(services.env_overrides)
+        if isinstance(spec.get("service_env_aliases"), dict):
+            for alias_key, src_key in spec["service_env_aliases"].items():
+                if isinstance(alias_key, str) and isinstance(src_key, str) and src_key in services.env_overrides:
+                    env[alias_key] = services.env_overrides[src_key]
+        if services.status:
+            report["services"] = services.status
+
+        for idx, st in enumerate(step_specs):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            st_cwd_rel = st.get("cwd") or rel_cwd
+            st_cwd = os.path.realpath(os.path.join(WORK, st_cwd_rel))
+            if st_cwd != work_real and not st_cwd.startswith(work_real + os.sep):
+                report["error"] = {"stage": "validation", "message": f"Step {idx} working directory escapes workspace root."}
+                return report
+            if not os.path.isdir(st_cwd):
+                report["error"] = {"stage": "startup", "message": f"Step {idx} working directory does not exist in tree: {st_cwd_rel}"}
+                return report
+            _link_node_modules(WORK, st_cwd, spec.get("node_deps_subdir"))
+            st_env = dict(env)
+            if isinstance(st.get("env"), dict):
+                for k, v in st["env"].items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        if k == "PYTHONPATH":
+                            st_env["PYTHONPATH"] = f"{v}:{st_env['PYTHONPATH']}" if st_env.get("PYTHONPATH") else v
+                        else:
+                            st_env[k] = v
+            st_argv = _apply_python_executable(st["argv"], py_exe)
+            st_name = st.get("name") or f"step-{idx + 1}"
+            st_started = time.monotonic()
+            _emit_progress(type="phase", phase="executing", message=f"Running {spec.get('profile') or 'command'}: {st_name}")
+            if len(step_specs) > 1:
+                header_line = f"\n=== [{idx + 1}/{len(step_specs)}] {st_name}: {' '.join(st_argv)} ===\n".encode("utf-8", "replace")
+                combined_log.feed(header_line)
+            try:
+                proc = subprocess.Popen(
+                    st_argv, cwd=st_cwd, env=st_env, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                )
+            except OSError as exc:
+                if len(step_specs) == 1:
+                    report["error"] = {"stage": "spawn", "message": str(exc)[:400]}
+                    return report
+                step_results.append({
+                    "index": idx, "name": st_name, "argv": st_argv, "cwd": st_cwd_rel,
+                    "exit_code": 127, "duration_seconds": 0.0, "ok": False, "error": str(exc)[:300],
+                })
+                final_exit = 127
+                if not st.get("continue_on_error"):
+                    break
+                continue
+
+            st_out_tail = bytearray()
+            st_err_tail = bytearray()
+
+            def _pump_stream(stream, target_log, step_buf):
+                for chunk in iter(lambda: stream.read(8192), b""):
+                    target_log.feed(chunk)
+                    combined_log.feed(chunk)
+                    step_buf.extend(chunk)
+                    if len(step_buf) > 4096:
+                        del step_buf[:-4096]
+
+            t_out = threading.Thread(target=_pump_stream, args=(proc.stdout, stdout_log, st_out_tail), daemon=True)
+            t_err = threading.Thread(target=_pump_stream, args=(proc.stderr, stderr_log, st_err_tail), daemon=True)
+            t_out.start()
+            t_err.start()
+            st_timed_out = False
+            try:
+                proc.wait(timeout=max(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                st_timed_out = True
+                timed_out = True
+            finally:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            st_dur = round(time.monotonic() - st_started, 3)
+            st_code = proc.returncode
+            step_results.append({
+                "index": idx,
+                "name": st_name,
+                "argv": st_argv,
+                "cwd": st_cwd_rel,
+                "exit_code": st_code,
+                "timed_out": st_timed_out,
+                "duration_seconds": st_dur,
+                "ok": (st_code == 0 and not st_timed_out),
+                "stdout_tail": st_out_tail.decode("utf-8", "replace")[-2048:],
+                "stderr_tail": st_err_tail.decode("utf-8", "replace")[-2048:],
+            })
+            if st_code != 0 and final_exit == 0:
+                final_exit = st_code
+            if st_timed_out or (st_code != 0 and not st.get("continue_on_error")):
+                break
+    finally:
+        stop_heartbeat.set()
+        hb.join(timeout=1)
+        services.stop()
+        if services.logs:
+            report["service_logs"] = services.logs
+
+    rendered_log = combined_log.render()
     diagnostics = _parse_diagnostics(rendered_log.get("tail", "") + "\n" + rendered_log.get("head", ""))
+    report["executed_env_keys"] = sorted(env.keys())
     report.update({
-        "exit": proc.returncode,
+        "exit": final_exit,
         "timed_out": timed_out,
         "duration_seconds": round(time.monotonic() - started, 3),
         "log": rendered_log,
+        "stdout": stdout_log.render(),
+        "stderr": stderr_log.render(),
         "diagnostics": diagnostics,
         "diagnostics_count": len(diagnostics),
     })
+    if spec.get("profile") == "python-build" and final_exit == 0 and not timed_out:
+        report["build_artifacts"] = _inspect_python_build_outputs(
+            build_dir, prior_outputs, py_exe, env, combined_log, deadline, spec.get("verify_import"),
+        )
+        report["log"] = combined_log.render()
+        report["duration_seconds"] = round(time.monotonic() - started, 3)
+    if spec.get("profile") == "python-build":
+        report["build_command_exit"] = final_exit
+        artifacts = report.get("build_artifacts") or []
+        has_wheel = any(item["kind"] == "wheel" for item in artifacts)
+        if final_exit == 0 and not timed_out:
+            verified = bool(artifacts) and all(
+                item["artifact_valid"] and (
+                    item["kind"] == "sdist" or (
+                        item["isolated_install_ok"] and (not spec.get("verify_import") or item.get("import_ok") is True)
+                    )
+                )
+                for item in artifacts
+            )
+            report["build_verification_ok"] = verified and (has_wheel or not spec.get("verify_import"))
+            if not report["build_verification_ok"]:
+                report["exit"] = 1
+    if raw_steps:
+        report["steps"] = step_results
+        report["steps_total"] = len(step_specs)
+        report["steps_executed"] = len(step_results)
+        report["steps_passed"] = sum(1 for s in step_results if s["ok"])
     return report
+
+
+def _python_build_files(dist_dir: str) -> dict[str, tuple[int, int, int]]:
+    files = {}
+    if os.path.isdir(dist_dir) and not os.path.islink(dist_dir):
+        for name in os.listdir(dist_dir):
+            path = os.path.join(dist_dir, name)
+            if name.endswith((".whl", ".tar.gz")) and not os.path.islink(path) and os.path.isfile(path):
+                info = os.stat(path)
+                files[name] = (info.st_ino, info.st_size, info.st_mtime_ns)
+    return files
+
+
+_WHEEL_IMPORT_CHECK = """
+import importlib, pathlib, sys
+target, module, deps = sys.argv[1:]
+sys.path[:0] = [target, deps]
+loaded = importlib.import_module(module)
+origin = getattr(loaded, "__file__", None)
+paths = [origin] if origin else getattr(loaded, "__path__", ())
+if not any(pathlib.Path(p).resolve().is_relative_to(target) for p in paths):
+    raise SystemExit("Requested module did not load from the new wheel.")
+"""
+
+
+def _inspect_python_build_outputs(
+    dist_dir: str, prior_outputs: dict, py_exe: str, env: dict[str, str],
+    combined_log: _Log, deadline: float, verify_import: str | None,
+) -> list[dict]:
+    """Verify newly generated distributions and install wheels offline into empty targets."""
+    import email.parser
+    import hashlib
+    import zipfile
+
+    outputs = _python_build_files(dist_dir)
+    names = sorted(name for name, info in outputs.items() if prior_outputs.get(name) != info)
+    if not names or len(names) > 16:
+        combined_log.feed(b"Python build must produce between 1 and 16 new distribution archives.\n")
+        return []
+    artifacts: list[dict] = []
+    smoke_env = {k: env[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in env}
+    smoke_env["PIP_CONFIG_FILE"] = os.devnull
+
+    def check(argv, cwd):
+        result = subprocess.run(
+            [py_exe, "-I", *argv], cwd=cwd, env=smoke_env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=max(0.01, min(60, deadline - time.monotonic())),
+        )
+        combined_log.feed((result.stdout or b"")[-4096:])
+        return result.returncode == 0
+
+    for fname in names:
+        fpath = os.path.join(dist_dir, fname)
+        wheel = fname.endswith(".whl")
+        item: dict = {"name": fname, "kind": "wheel" if wheel else "sdist", "artifact_valid": False}
+        artifacts.append(item)
+        if wheel:
+            item.update(offline_install_ok=False, installed_metadata_ok=False, isolated_install_ok=False)
+        try:
+            with open(fpath, "rb") as fh:
+                item["sha256"] = hashlib.file_digest(fh, "sha256").hexdigest()
+            item["size_bytes"] = outputs[fname][1]
+            metadata = None
+            if wheel:
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+                    if len(meta_names) == 1 and zf.getinfo(meta_names[0]).file_size <= 1024 * 1024:
+                        metadata = zf.read(meta_names[0])
+            else:
+                with tarfile.open(fpath, "r:gz") as archive:
+                    members = [m for m in archive if re.fullmatch(r"[^/]+/PKG-INFO", m.name) and m.isfile()]
+                    if len(members) == 1 and members[0].size <= 1024 * 1024:
+                        with archive.extractfile(members[0]) as info:
+                            metadata = info.read()
+            if not metadata:
+                continue
+            parsed = email.parser.BytesParser().parsebytes(metadata)
+            name, version = parsed.get("Name"), parsed.get("Version")
+            if not name or not version:
+                continue
+            item.update(package_name=name, version=version, artifact_valid=True)
+            if not wheel:
+                continue
+            with tempfile.TemporaryDirectory(prefix="rg-wheel-smoke-") as target:
+                item["offline_install_ok"] = check(
+                    ["-m", "pip", "install", "--no-deps", "--no-index", "--target", target, fpath], target,
+                )
+                if not item["offline_install_ok"]:
+                    continue
+                from importlib.metadata import distributions
+                installed = list(distributions(path=[target]))
+                metadata_ok = len(installed) == 1 and installed[0].name == name and installed[0].version == version
+                item.update(installed_metadata_ok=metadata_ok, isolated_install_ok=metadata_ok)
+                if metadata_ok:
+                    item["installed_version"] = installed[0].version
+                    if verify_import:
+                        item["import_ok"] = check(["-c", _WHEEL_IMPORT_CHECK, target, verify_import, ENV_SITE], target)
+        except (OSError, ValueError, EOFError, RuntimeError, tarfile.TarError,
+                zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+            combined_log.feed(f"Python build verification for {fname}: {type(exc).__name__}\n".encode())
+    return artifacts
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
@@ -1076,6 +1729,7 @@ def _run_playwright_spec(spec):
     }
     if os.path.exists(ENV_SITE):
         env["PYTHONPATH"] = ENV_SITE
+    _prepend_env_site_paths(env)
 
     # Write .pth into user site packages so even if run_notes_qa.py pops PYTHONPATH,
     # child Python processes (uvicorn, openai_stub) can import from ENV_SITE and WORK

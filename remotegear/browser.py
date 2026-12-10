@@ -166,7 +166,12 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
                        timezone: str | None = None, color_scheme: str | None = None, trace: bool | None = None,
                        video: bool | None = None, app_profile: str | None = None, admitted_campaign: bool = False) -> dict[str, Any]:
     """Queue a browser run on the exact current tree of a workspace, continuing a session when one is named."""
-    from remotegear.run_tests import public_view  # local import: run_tests owns the shared result view
+    from remotegear.run_tests import (  # local import: run_tests owns the shared result view
+        _apply_repo_python_deps_from_tar,
+        _python_deps_header,
+        dependency_digest,
+        public_view,
+    )
 
     validate_repo(repo)
     policy = policies.get(repo.strip().casefold())
@@ -234,14 +239,27 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
     spool: Path | None = None
     try:
         spool = service.spool_dir(run_id)
-        taken = workspaces.snapshot(workspace_id, owner, expected_version=expected_version, destination=spool / "source.tar",
-                                    max_bytes=cfg.max_source_bytes, attach_run=run_id)
+        snap_kwargs: dict[str, Any] = {"expected_version": expected_version, "destination": spool / "source.tar",
+                                       "max_bytes": cfg.max_source_bytes, "attach_run": run_id}
+        if policy.source_exclude_prefixes:
+            snap_kwargs["exclude_prefixes"] = policy.source_exclude_prefixes
+        taken = workspaces.snapshot(workspace_id, owner, **snap_kwargs)
         ws = taken["record"]
         if session is None:
             session = sessions.create(owner=owner, repo=repo, workspace_id=workspace_id, version=ws["version"], tree=ws["tree"], base=base, service=service)
         elif session["workspace_version"] != ws["version"] or session["tree"] != ws["tree"]:
             raise ValidationError("The workspace changed since this session was opened.")
         scenario = {**combined, "replay": len(history)}
+        browser_py_fields: dict[str, Any] = {"requirements": ""}
+        if serve.get("kind") == "command":
+            py_deps = _python_deps_header(policy)
+            if py_deps is not None:
+                # Browser app launch commands do not require pytest in the dependency graph unless test profile needs it.
+                py_deps["require_pytest"] = False
+                browser_py_fields["python_deps"] = py_deps
+            if policy.requirements:
+                browser_py_fields["requirements"] = policy.requirements
+            _apply_repo_python_deps_from_tar(spool / "source.tar", browser_py_fields)
         now = service.clock()
         record: dict[str, Any] = {
             "schema": 1, "kind": "browser", "run_id": run_id, "owner": owner, "repo": repo, "pr": ws["pr"], "mode": "browser",
@@ -251,15 +269,18 @@ def submit_browser_run(repo: str, workspace_id: str, expected_version: int, step
             "trees": {"source_tree": ws["source_tree"], "effective_tree": ws["tree"]},
             "overlay": {"supplied": False, "applied": False, "sha256": None, "paths": [], "patch_status": "none", "committed": False, "pushed": False},
             "selectors": [], "test_dirs": [], "timeout_seconds": cfg.default_timeout,
-            "requirements_sha256": policy.requirements_sha256 if serve.get("kind") == "command" and policy.requirements else "",
+            "requirements_sha256": dependency_digest(policy, browser_py_fields) if serve.get("kind") == "command" else "",
+            "execution_policy_sha256": policy.execution_digest(),
             "browser": {"session_id": session["session_id"], "steps_total": len(combined["steps"]), "replay": len(history),
                         "new_steps": len(new_steps)},
             "artifact": taken["artifact"], "timestamps": {"created_at": now, "started_at": None, "finished_at": None},
             "expires_at": now + cfg.retention_hours * 3600, "result": None}
         header = {"schema": 1, "job_id": run_id, "repo": repo, "profile": BROWSER_PROFILE, "profile_version": PROFILES[BROWSER_PROFILE],
                   "timeout_seconds": cfg.default_timeout, "serve": serve, "scenario": scenario}
-        if serve.get("kind") == "command" and policy.requirements:
-            header["requirements"] = policy.requirements
+        if browser_py_fields.get("requirements"):
+            header["requirements"] = browser_py_fields["requirements"]
+        if browser_py_fields.get("python_deps"):
+            header["python_deps"] = browser_py_fields["python_deps"]
         service.enqueue(record, QueuedJob(run_id, spool, header, cfg.default_timeout, max_output=ARTIFACT_OUTPUT_BYTES))
         reserved = False
         sessions.add_pending(session, run_id, new_steps)

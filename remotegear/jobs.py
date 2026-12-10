@@ -27,7 +27,7 @@ SCHEMA = 1
 TERMINAL = frozenset({"passed", "failed", "no_tests_collected", "no_tests_executed", "setup_error",
                       "timeout", "canceled", "merge_conflict", "completed"})
 _RUN_ID = re.compile(r"test-[0-9a-f]{32}")
-_CACHE_STATUS = {"hit", "miss", "hit_after_wait"}
+_CACHE_STATUS = {"hit", "miss", "hit_after_wait", "failed"}
 _RUNNER_PASSTHROUGH = ("PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 MAX_RUNNER_OUTPUT = 4 * 1024 * 1024
 TEST_ENTRY_BUDGET = 30000
@@ -75,13 +75,30 @@ def _str(value: Any, limit: int) -> str:
     return value[:limit] if isinstance(value, str) else ""
 
 
+def _tail_str(value: Any, limit: int) -> str:
+    return value[-limit:] if isinstance(value, str) else ""
+
+
+def _tail_safe_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = safe_text(value, limit=None)
+    if len(cleaned) <= limit:
+        return cleaned
+    return "...\n" + cleaned[-(limit - 4):]
+
+
 def _log_part(value: Any, limit: int) -> str:
     return _str(value, limit)
 
 
 def _sanitize_log(raw: Any) -> dict[str, Any]:
     log = raw if isinstance(raw, dict) else {}
-    result = {"head": _log_part(log.get("head"), 4096), "tail": _log_part(log.get("tail"), 8192),
+    raw_head = log.get("head") if isinstance(log.get("head"), str) else ""
+    raw_tail = log.get("tail") if isinstance(log.get("tail"), str) else ""
+    head_clean = _log_part(safe_text(raw_head, limit=None), 4096)
+    tail_clean = _tail_safe_text(raw_tail, 8192)
+    result = {"head": head_clean, "tail": tail_clean,
               "total_bytes": _int(log.get("total_bytes"), 10**13), "truncated": log.get("truncated") is True}
     if type(log.get("retained_complete")) is bool:
         result["retained_complete"] = log["retained_complete"]
@@ -329,9 +346,21 @@ def make_subprocess_runner(command: tuple[str, ...], *, extra_wait: int = 1500, 
 
 def _sanitize_runner(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
-    return {"image": _str(raw.get("image"), 200), "image_id": _str(raw.get("image_id"), 64),
-            "image_digest": _str(raw.get("image_digest"), 80) or None, "platform": _str(raw.get("platform"), 40),
-            "python": _str(raw.get("python"), 20), "engine": _str(raw.get("engine"), 20)}
+    out: dict[str, Any] = {
+        "image": _str(raw.get("image"), 200), "image_id": _str(raw.get("image_id"), 64),
+        "image_digest": _str(raw.get("image_digest"), 80) or None, "platform": _str(raw.get("platform"), 40),
+        "python": _str(raw.get("python"), 20), "engine": _str(raw.get("engine"), 20),
+    }
+    if isinstance(raw.get("execution_contract_sha256"), str):
+        out["execution_contract_sha256"] = _str(raw["execution_contract_sha256"], 64)
+    if isinstance(raw.get("interpreter_path"), str) and raw["interpreter_path"]:
+        out["interpreter_path"] = _str(raw["interpreter_path"], 120)
+    if isinstance(raw.get("available_pythons"), list):
+        out["available_pythons"] = [
+            {"version": _str(p.get("version"), 20), "executable": _str(p.get("executable") or p.get("path"), 120)}
+            for p in raw["available_pythons"][:16] if isinstance(p, dict)
+        ]
+    return out
 
 
 def _sanitize_environment(raw: Any) -> dict[str, Any]:
@@ -348,9 +377,62 @@ def _sanitize_environment(raw: Any) -> dict[str, Any]:
         out["ecosystem"] = _str(raw["ecosystem"], 20)
     if isinstance(raw.get("manager"), str):
         out["manager"] = _str(raw["manager"], 20)
+    if isinstance(raw.get("python"), str) and raw["python"]:
+        out["python"] = _str(raw["python"], 20)
+    if isinstance(raw.get("interpreter_path"), str) and raw["interpreter_path"]:
+        out["interpreter_path"] = _str(raw["interpreter_path"], 120)
+    if isinstance(raw.get("manifest_identity"), dict):
+        mi = raw["manifest_identity"]
+        out["manifest_identity"] = {
+            k: v for k, v in mi.items()
+            if k in {
+                "source", "kind", "groups", "extras", "requires_python",
+                "only_binary", "allow_source_distributions", "allowed_sdist_packages",
+                "build_requirements_sha256", "sdist_build_requirements_sha256", "manager",
+            }
+        }
     if type(raw.get("lifecycle_scripts_allowed")) is bool:
         out["lifecycle_scripts_allowed"] = raw["lifecycle_scripts_allowed"]
+    if isinstance(raw.get("node_environment"), dict):
+        nested = {k: v for k, v in raw["node_environment"].items() if k != "node_environment"}
+        out["node_environment"] = _sanitize_environment(nested)
     return out
+
+
+def _classify_setup_error(problem: dict[str, Any], outcome: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """Extract structured, tail-preserving setup failure diagnostics without clipping the terminal error."""
+    stage = _str(problem.get("stage"), 40) or "runner"
+    message = _str(problem.get("message"), 300) or stage
+    raw_detail = problem.get("detail") if isinstance(problem.get("detail"), dict) else {}
+    if isinstance(raw_detail.get("log"), dict):
+        outcome["log"] = _sanitize_log(raw_detail["log"])
+    extra: dict[str, Any] = {}
+    exit_val = raw_detail.get("exit") if "exit" in raw_detail else raw_detail.get("exit_code")
+    if type(exit_val) is int or exit_val is None and "exit" in raw_detail:
+        extra["exit_code"] = exit_val
+    for flag in ("timed_out", "oom_killed", "resource_exhausted"):
+        if type(raw_detail.get(flag)) is bool:
+            extra[flag] = raw_detail[flag]
+    for key, lim in (("phase", 64), ("python", 24), ("interpreter_path", 120), ("manager", 24),
+                     ("cache_key", 40), ("attempted_cache_key", 40), ("requirements_sha256", 64)):
+        if isinstance(raw_detail.get(key), str) and raw_detail[key]:
+            extra[key] = _str(raw_detail[key], lim)
+    if isinstance(raw_detail.get("command"), list):
+        extra["command"] = [safe_text(str(a), 200) for a in raw_detail["command"][:32]]
+    if isinstance(raw_detail.get("manifest_identity"), dict):
+        extra["manifest_identity"] = raw_detail["manifest_identity"]
+    if isinstance(raw_detail.get("error_summary"), str) and raw_detail["error_summary"]:
+        extra["error_summary"] = _tail_safe_text(raw_detail["error_summary"], 2048)
+        if extra["error_summary"] not in message:
+            message = safe_text(f"{message} {extra['error_summary']}", 600)
+    tail_src = raw_detail.get("output_tail") or raw_detail.get("stderr") or ""
+    if isinstance(tail_src, str) and tail_src:
+        extra["output_tail"] = _tail_safe_text(tail_src, 4096)
+    compact = {k: v for k, v in raw_detail.items() if k not in {"log", "artifacts", "output_tail"}}
+    if "output_tail" in extra:
+        compact["output_tail"] = extra["output_tail"]
+    extra["detail"] = _tail_safe_text(json.dumps(compact, default=str), 4096)
+    return stage, message, extra
 
 
 def _sanitize_storage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -404,8 +486,8 @@ def classify(payload: dict[str, Any], selectors: tuple[str, ...], expected_spec_
 
     problem = payload.get("setup_error")
     if isinstance(problem, dict):
-        return end("setup_error", _str(problem.get("stage"), 40) or "runner", _str(problem.get("message"), 300),
-                   detail=safe_text(json.dumps(problem.get("detail", {}), default=str), 1200))
+        stage, message, extra = _classify_setup_error(problem, outcome)
+        return end("setup_error", stage, message, **extra)
     sandbox = payload.get("sandbox") if isinstance(payload.get("sandbox"), dict) else {}
     limits = sandbox.get("limits") if isinstance(sandbox.get("limits"), dict) else {}
     admission = payload.get("admission") if isinstance(payload.get("admission"), dict) else {}
@@ -583,8 +665,8 @@ def _common_runner_failures(payload: dict[str, Any], outcome: dict[str, Any], ex
     """Shared handling of runner errors, sandbox timeouts and absent reports; returns (status, failure-args) or None."""
     problem = payload.get("setup_error")
     if isinstance(problem, dict):
-        return "setup_error", (_str(problem.get("stage"), 40) or "runner", _str(problem.get("message"), 300),
-                               {"detail": safe_text(json.dumps(problem.get("detail", {}), default=str), 1200)})
+        stage, message, extra = _classify_setup_error(problem, outcome)
+        return "setup_error", (stage, message, extra)
     sandbox = payload.get("sandbox") if isinstance(payload.get("sandbox"), dict) else {}
     limits = sandbox.get("limits") if isinstance(sandbox.get("limits"), dict) else {}
     admission = payload.get("admission") if isinstance(payload.get("admission"), dict) else {}
@@ -687,7 +769,11 @@ def classify_browser(payload: dict[str, Any], expected_steps: int, replay: int) 
 
     early = _common_runner_failures(payload, outcome, "browser")
     if early:
-        return end(early[0], early[1][0], early[1][1], **early[1][2])
+        status, args = early
+        kind, msg, extra = args
+        if isinstance(extra.get("server_log_tail"), str) and extra["server_log_tail"]:
+            outcome["server_log"] = _tail_str(extra.pop("server_log_tail"), 8192)
+        return end(status, kind, msg, **extra)
     report = payload["report"]
     outcome.update(_sanitize_browser(report))
     steps = _sanitize_steps(report.get("steps"))
@@ -737,18 +823,33 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
 
     problem = payload.get("setup_error")
     if isinstance(problem, dict):
-        return end("setup_error", _str(problem.get("stage"), 40) or "runner", _str(problem.get("message"), 300),
-                   detail=safe_text(json.dumps(problem.get("detail", {}), default=str), 1200))
+        stage, message, extra = _classify_setup_error(problem, outcome)
+        return end("setup_error", stage, message, **extra)
 
     sandbox = payload.get("sandbox") if isinstance(payload.get("sandbox"), dict) else {}
     if sandbox.get("timed_out"):
         return end("timeout", "timeout", "The sandbox exceeded its execution deadline.")
 
+    engine_code = sandbox.get("engine_exit_code")
+    engine_stderr = _str(sandbox.get("engine_stderr_tail"), 600)
     report = payload.get("report")
     if not isinstance(report, dict) or report.get("harness") != 1:
+        if engine_code == 137 or "oom" in engine_stderr.lower() or "out of memory" in engine_stderr.lower():
+            return end("failed", "resource_exhausted",
+                       "The sandbox container was killed due to memory or resource exhaustion (OOM / SIGKILL).",
+                       oom_killed=True, engine_exit_code=engine_code, stderr=safe_text(engine_stderr, 600))
         return end("setup_error", "missing_report", "The sandbox produced no valid report.",
-                   engine_exit_code=sandbox.get("engine_exit_code"),
-                   stderr=safe_text(_str(sandbox.get("engine_stderr_tail"), 600), 600))
+                   engine_exit_code=engine_code,
+                   stderr=safe_text(engine_stderr, 600))
+
+    if isinstance(report.get("services"), dict):
+        outcome["services"] = report["services"]
+    if isinstance(report.get("service_logs"), dict):
+        outcome["service_logs"] = {
+            _str(k, 32): safe_text(_str(v, 4096), 4096)
+            for k, v in list(report["service_logs"].items())[:8]
+            if isinstance(k, str) and isinstance(v, str)
+        }
 
     if isinstance(report.get("error"), dict):
         err = report["error"]
@@ -759,6 +860,30 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
         return end("setup_error", stage, msg)
 
     outcome["log"] = _sanitize_log(report.get("log"))
+    if isinstance(report.get("stdout"), dict):
+        outcome["stdout"] = _sanitize_log(report.get("stdout"))
+    if isinstance(report.get("stderr"), dict):
+        outcome["stderr"] = _sanitize_log(report.get("stderr"))
+    if isinstance(report.get("steps"), list):
+        clean_steps = []
+        for st in report["steps"][:32]:
+            if isinstance(st, dict):
+                clean_steps.append({
+                    "index": _int(st.get("index"), 100),
+                    "name": _str(st.get("name"), 64),
+                    "argv": [_str(a, 200) for a in (st.get("argv") or [])[:40]],
+                    "cwd": _str(st.get("cwd"), 200) or ".",
+                    "exit_code": st.get("exit_code") if type(st.get("exit_code")) is int else None,
+                    "timed_out": bool(st.get("timed_out", False)),
+                    "duration_seconds": round(_num(st.get("duration_seconds"), 1e6), 3),
+                    "ok": bool(st.get("ok", False)),
+                    "stdout_tail": _str(st.get("stdout_tail"), 2048),
+                    "stderr_tail": _str(st.get("stderr_tail"), 2048),
+                })
+        outcome["steps"] = clean_steps
+        outcome["steps_total"] = _int(report.get("steps_total"), 100)
+        outcome["steps_executed"] = _int(report.get("steps_executed"), 100)
+        outcome["steps_passed"] = _int(report.get("steps_passed"), 100)
     limits = sandbox.get("limits") if isinstance(sandbox.get("limits"), dict) else {}
     outcome["execution"] = {
         "container_seconds": round(_num(sandbox.get("container_seconds"), 1e6), 3),
@@ -770,8 +895,32 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
     }
     if type(report.get("targets_checked")) is int:
         outcome["execution"]["targets_checked"] = _int(report.get("targets_checked"))
+    if isinstance(report.get("executed_env_keys"), list):
+        outcome["execution"]["executed_env_keys"] = [_str(k, 64) for k in report["executed_env_keys"][:64] if isinstance(k, str)]
     if isinstance(report.get("docs_validation"), dict):
         outcome["docs_validation"] = report["docs_validation"]
+    if isinstance(report.get("build_artifacts"), list):
+        clean_builds = []
+        for ba in report["build_artifacts"][:16]:
+            if isinstance(ba, dict) and isinstance(ba.get("name"), str):
+                row_b: dict[str, Any] = {
+                    "name": _str(ba.get("name"), 160),
+                    "kind": _str(ba.get("kind"), 24),
+                    "size_bytes": _int(ba.get("size_bytes"), 10**12),
+                    "sha256": _str(ba.get("sha256"), 64),
+                }
+                if isinstance(ba.get("package_name"), str):
+                    row_b["package_name"] = _str(ba["package_name"], 120)
+                if isinstance(ba.get("version"), str):
+                    row_b["version"] = _str(ba["version"], 64)
+                if isinstance(ba.get("installed_version"), str):
+                    row_b["installed_version"] = _str(ba["installed_version"], 64)
+                for key in ("artifact_valid", "offline_install_ok", "installed_metadata_ok", "isolated_install_ok", "import_ok"):
+                    if type(ba.get(key)) is bool:
+                        row_b[key] = ba[key]
+                clean_builds.append(row_b)
+        if clean_builds:
+            outcome["execution"]["build_artifacts"] = clean_builds
 
     diags = []
     err_count, warn_count = 0, 0
@@ -798,6 +947,12 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
 
     kind = report.get("kind", "")
     exit_code = report.get("exit")
+    if profile == "python-build":
+        outcome["execution"]["build_command_exit"] = report.get("build_command_exit")
+        outcome["execution"]["build_verification_ok"] = report.get("build_verification_ok")
+        if report.get("build_command_exit", exit_code) == 0 and report.get("build_verification_ok") is not True:
+            return end("failed", "artifact_verification_failed",
+                       "The Python build command succeeded but its distribution outputs failed verification.")
     log_sample = ((outcome["log"] or {}).get("head", "") + "\n" + (outcome["log"] or {}).get("tail", "")).lower()
 
     if kind in {"syntax", "docs_validate"}:
@@ -812,6 +967,10 @@ def classify_command(payload: dict[str, Any], profile: str) -> dict[str, Any]:
 
     if exit_code is None:
         return end("setup_error", "missing_report", f"Profile '{profile}' reported no exit status.")
+    if exit_code in {-9, 137} or "memoryerror" in log_sample or "out of memory" in log_sample or "javascript heap out of memory" in log_sample:
+        return end("failed", "resource_exhausted",
+                   f"Profile '{profile}' terminated due to resource or memory exhaustion (exit {exit_code}).",
+                   exit_code=exit_code, oom_killed=(exit_code in {-9, 137}))
     if exit_code < 0:
         return end("failed", "killed_by_signal", f"Profile '{profile}' was killed by signal {-exit_code} (possibly a resource limit).", exit_code=exit_code)
 
@@ -1124,6 +1283,11 @@ class JobService:
 
     def enqueue(self, record: dict[str, Any], job: QueuedJob) -> None:
         """Convert a held reservation into a queued job."""
+        from remotegear.capabilities import source_revision
+
+        build = source_revision()
+        if build.get("working_tree_dirty") is not True:
+            record["control_plane_revision"] = build["revision"]
         with self._cv:
             if self._stop:
                 raise QueueFullError("The test service is shutting down.")
@@ -1325,7 +1489,12 @@ class JobService:
     def _intake_artifacts(self, record: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
         """Store runner-reported artifacts after re-deriving everything about them; failures are reported, never raised."""
         report = payload.get("report") if isinstance(payload.get("report"), dict) else {}
-        items = report.get("artifacts") if isinstance(report.get("artifacts"), list) else []
+        setup_detail = (payload.get("setup_error") or {}).get("detail") if isinstance(payload.get("setup_error"), dict) else {}
+        items: list[Any] = []
+        if isinstance(report.get("artifacts"), list):
+            items.extend(report["artifacts"])
+        if isinstance(setup_detail, dict) and isinstance(setup_detail.get("artifacts"), list):
+            items.extend(setup_detail["artifacts"])
         if not items:
             return []
         stored: list[dict[str, Any]] = []
@@ -1345,10 +1514,13 @@ class JobService:
                 if len(item["b64"]) > (limits.max_artifact_bytes * 4) // 3 + 8:
                     raise ValidationError("artifact exceeds the per-artifact limit")
                 data = base64.b64decode(item["b64"], validate=True)
+                kind_clean = _str(item.get("kind"), 20)
+                if kind_clean == "log":
+                    data = safe_text(data.decode("utf-8", "replace"), limit=None).encode("utf-8")
                 total += len(data)
                 if total > limits.max_run_bytes:
                     raise ValidationError("run artifact budget exceeded")
-                meta = self.artifacts.put(owner=record["owner"], repo=record["repo"], kind=_str(item.get("kind"), 20), name=name,
+                meta = self.artifacts.put(owner=record["owner"], repo=record["repo"], kind=kind_clean, name=name,
                                           data=data, context=context)
                 stored.append(self.artifacts.public(meta))
             except (ValidationError, binascii.Error, ValueError) as exc:

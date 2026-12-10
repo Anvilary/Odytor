@@ -2,6 +2,13 @@
 
 All notable changes to RemoteGear (evolved from OdyTor and Git Plus) are recorded in this file.
 
+## [Unreleased]
+
+### Consolidation
+
+- Merged the autonomous full-stack engineering upgrade: server-side workspace clone, transfer and artifact application, incremental branch publication, repository-native `uv.lock` dependency preparation with approved source distributions and pinned build requirements, `ty`/`pyright`/`mypy` typechecking, disposable PostgreSQL and Redis, named browser application profiles and capability evidence provenance.
+- Corrected documentation to the actual 33-tool, 18-profile inventory and documented owner-wide engineering defaults. The project is in maintenance mode: fixes for security defects, reproducible bugs, compatibility regressions, data preservation and operations only.
+
 ## [0.1.0] - 2026-12-06
 
 First official release of **RemoteGear** (`Anvilary/RemoteGear`), consolidating OdyTor into an agent-oriented remote engineering platform under `AGPL-3.0-or-later`.

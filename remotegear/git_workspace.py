@@ -287,11 +287,13 @@ class GitWorkspace:
                                      'detail': safe_text(' '.join(rejected), 512)})
         return 'applied'
 
-    def export_tree(self, tree: str, destination: Path, *, max_bytes: int, max_files: int = 200000) -> dict[str, Any]:
+    def export_tree(self, tree: str, destination: Path, *, max_bytes: int, max_files: int = 200000,
+                    exclude_prefixes: tuple[str, ...] = ()) -> dict[str, Any]:
         """Write exactly the objects of a tree to a tar file, without a checkout.
 
         Unlike `git archive` this ignores .gitattributes (export-ignore would silently change
         the tested tree). Submodule entries are skipped and reported; nothing is executed.
+        Maintainer-configured `exclude_prefixes` are omitted before size enforcement and disclosed in metadata.
         """
         tree = validate_sha(tree)
         listing = self.git('ls-tree', '-r', '-l', '-z', '--full-tree', tree).split(b'\0')
@@ -300,10 +302,31 @@ class GitWorkspace:
             meta, _, path_bytes = raw.partition(b'\t')
             mode, kind, oid, size = meta.decode().split()
             entries.append((mode, kind, oid, 0 if size == '-' else int(size), path_bytes.decode('utf-8', errors='strict')))
-        regular = [e for e in entries if e[1] == 'blob']
+        clean_excludes = tuple(p.strip("/") for p in exclude_prefixes if isinstance(p, str) and p.strip("/"))
+        regular = []
+        excluded_files = 0
+        excluded_bytes = 0
+        for entry in entries:
+            if entry[1] != 'blob':
+                continue
+            path = entry[4]
+            if clean_excludes and any(path == pref or path.startswith(pref + '/') for pref in clean_excludes):
+                excluded_files += 1
+                excluded_bytes += entry[3]
+                continue
+            regular.append(entry)
         skipped = [e[4] for e in entries if e[1] == 'commit']
-        if len(regular) > max_files or sum(e[3] for e in regular) > max_bytes:
-            raise ValidationError("Repository tree exceeds the configured test artifact limits.")
+        total_uncompressed = sum(e[3] for e in regular)
+        if len(regular) > max_files or total_uncompressed > max_bytes:
+            raise ValidationError(
+                f"Repository tree exceeds the configured test artifact limits "
+                f"({len(regular)} files / {total_uncompressed // (1024 * 1024)} MiB; "
+                f"limit {max_files} files / {max_bytes // (1024 * 1024)} MiB). "
+                f"Configure source_exclude_prefixes for large non-code media or raise REMOTEGEAR_TEST_MAX_SOURCE_MIB "
+                f"and REMOTEGEAR_RUNNER_MAX_SOURCE_MIB if this repository is authorized.",
+                {"stage": "limits", "file_count": len(regular), "max_files": max_files,
+                 "tree_bytes": total_uncompressed, "max_bytes": max_bytes},
+            )
         proc = subprocess.Popen(self.command('cat-file', '--batch'), cwd=self.path, env=self.environment(),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         total = 0
@@ -335,5 +358,10 @@ class GitWorkspace:
             proc.stdin.close()
             proc.stdout.close()
             proc.wait()
-        return {'files': len(regular), 'bytes': total, 'skipped_submodules': skipped[:20],
-                'skipped_submodule_count': len(skipped)}
+        out: dict[str, Any] = {'files': len(regular), 'bytes': total, 'skipped_submodules': skipped[:20],
+                               'skipped_submodule_count': len(skipped)}
+        if clean_excludes:
+            out['excluded_prefixes'] = list(clean_excludes)
+            out['excluded_files_count'] = excluded_files
+            out['excluded_bytes'] = excluded_bytes
+        return out

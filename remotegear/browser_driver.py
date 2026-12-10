@@ -164,6 +164,19 @@ class AppPreflightError(RuntimeError):
 class Server:
     def __init__(self, serve):
         self.serve, self.proc, self.httpd, self.log = serve, None, None, bytearray()
+        self.services = None
+
+    def _work_dir(self):
+        if not os.path.isdir(WORK):
+            return None
+        rel = self.serve.get("cwd") or "."
+        target = os.path.realpath(os.path.join(WORK, rel))
+        work_real = os.path.realpath(WORK)
+        if target != work_real and not target.startswith(work_real + os.sep):
+            raise RuntimeError("serve.cwd escapes workspace root")
+        if not os.path.isdir(target):
+            raise RuntimeError(f"serve.cwd does not exist in workspace: {rel}")
+        return target
 
     def _preflight(self, env):
         argv = self.serve.get("argv") or []
@@ -177,8 +190,8 @@ class Server:
             raise AppPreflightError(
                 f"Application launch profile '{profile}' failed preflight: executable '{cmd}' not found.",
                 profile=profile, interpreter=resolved_interp, missing_module=cmd)
-        work_dir = WORK if os.path.isdir(WORK) else None
-        if cmd_base in ("python", "python3", "python3.11", "python3.12", "python3.13") or "python" in cmd_base:
+        work_dir = self._work_dir()
+        if cmd_base in ("python", "python3", "python3.11", "python3.12", "python3.13", "python3.14") or "python" in cmd_base:
             if "-m" in argv:
                 idx = argv.index("-m")
                 if idx + 1 < len(argv):
@@ -207,10 +220,19 @@ class Server:
             self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(StaticHandler, directory=root))
             threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         else:
-            env = _clean_env()
+            env = _clean_env(self.serve)
+            svcs = self.serve.get("services") or ()
+            if svcs:
+                self.services = harness._DisposableServices(svcs, env)
+                self.services.start()
+                env.update(self.services.env_overrides)
             self._preflight(env)
-            work_dir = WORK if os.path.isdir(WORK) else None
-            self.proc = subprocess.Popen(self.serve["argv"], cwd=work_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            work_dir = self._work_dir()
+            argv = list(self.serve["argv"])
+            py_exe = self.serve.get("python_executable")
+            if isinstance(py_exe, str) and py_exe and os.path.isfile(py_exe) and argv and argv[0] in {"python", "python3"}:
+                argv[0] = py_exe
+            self.proc = subprocess.Popen(argv, cwd=work_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, start_new_session=True)
             threading.Thread(target=self._pump, daemon=True).start()
         self._wait_ready()
@@ -223,12 +245,12 @@ class Server:
     def _wait_ready(self):
         deadline = time.monotonic() + self.serve["ready_timeout"]
         url_path = self.serve["ready_path"]
-        env = _clean_env()
+        env = _clean_env(self.serve)
         while time.monotonic() < deadline:
             if self.proc is not None and self.proc.poll() is not None:
                 time.sleep(0.1)
-                log_snippet = self.log.decode("latin-1", "replace").strip()[-400:] if self.log else ""
-                detail = f": {log_snippet}" if log_snippet else ""
+                log_snippet = self.log.decode("utf-8", "replace").strip()[-1200:] if self.log else ""
+                detail = f": {log_snippet[-400:]}" if log_snippet else ""
                 m = re.search(r"No module named\s+['\"]?([A-Za-z0-9_.]+)['\"]?", log_snippet)
                 if m:
                     profile = self.serve.get("profile", "app")
@@ -246,7 +268,7 @@ class Server:
             except (OSError, ValueError, IndexError):
                 pass
             time.sleep(0.25)
-        log_snippet = self.log.decode("latin-1", "replace").strip()[-400:] if self.log else ""
+        log_snippet = self.log.decode("utf-8", "replace").strip()[-400:] if self.log else ""
         detail = f": {log_snippet}" if log_snippet else ""
         raise RuntimeError(f"the application did not answer {url_path} within {self.serve['ready_timeout']}s{detail}")
 
@@ -258,15 +280,36 @@ class Server:
                 os.killpg(self.proc.pid, signal.SIGKILL)
             except OSError:
                 pass
+        if self.services is not None:
+            self.services.stop()
+            self.services = None
 
 
-def _clean_env():
+def _clean_env(serve=None):
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp/home", "TMPDIR": "/tmp", "LANG": "C.UTF-8",
-            "NODE_ENV": "test", "CI": "1", "NO_COLOR": "1"}
+            "NODE_ENV": "test", "CI": "1", "NO_COLOR": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+    site_bin = os.path.join(harness.ENV_SITE, "bin")
+    if os.path.isdir(site_bin):
+        env["PATH"] = f"{site_bin}:{env['PATH']}"
+    py_parts = []
     if os.path.exists(harness.ENV_SITE):
-        env["PYTHONPATH"] = harness.ENV_SITE
+        py_parts.append(harness.ENV_SITE)
+    if os.path.isdir(WORK):
+        src_dir = os.path.join(WORK, "src")
+        if os.path.isdir(src_dir):
+            py_parts.append(src_dir)
+        py_parts.append(WORK)
+    if py_parts:
+        env["PYTHONPATH"] = ":".join(py_parts)
     elif "PYTHONPATH" in os.environ:
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+    if isinstance(serve, dict) and isinstance(serve.get("env"), dict):
+        for k, v in serve["env"].items():
+            if isinstance(k, str) and isinstance(v, str):
+                if k == "PYTHONPATH":
+                    env["PYTHONPATH"] = f"{v}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else v
+                else:
+                    env[k] = v
     return env
 
 
@@ -465,7 +508,7 @@ def run_browser(spec, report):
     watchdog.daemon = True
     watchdog.start()
     server = Server(serve)
-    report["serve"] = {"kind": serve["kind"], "port": serve["port"], "ready_path": serve["ready_path"]}
+    report["serve"] = {"kind": serve["kind"], "port": serve["port"], "ready_path": serve["ready_path"], "profile": serve.get("profile", "default")}
     started = time.monotonic()
     deadline = started + spec["timeout"] - 5
     try:
@@ -478,10 +521,16 @@ def run_browser(spec, report):
                 "profile": exc.profile,
                 "interpreter": exc.interpreter,
                 "missing_module": exc.missing_module,
+                **({"server_log_tail": server.log.decode("utf-8", "replace")[-4096:]} if server.log else {}),
             }
             return
         except Exception as exc:
-            report["error"] = {"stage": "startup", "message": str(exc)[:300]}
+            report["error"] = {
+                "stage": "startup",
+                "message": str(exc)[:300],
+                "profile": serve.get("profile", "default"),
+                **({"server_log_tail": server.log.decode("utf-8", "replace")[-4096:]} if server.log else {}),
+            }
             return
         report["serve"]["ready_seconds"] = round(time.monotonic() - started, 3)
         with sync_playwright() as pw:

@@ -29,7 +29,7 @@ MCP client ──(authenticated)──▶ RemoteGear control plane (holds the Gi
 | Runner isolation | Verified on this host with a real rootless Podman: unprivileged user, no capabilities, no network, read-only root, and Chromium launches under exactly those restrictions. Memory and PID limits observed enforced; **the CPU controller is not delegated on this development host, so CPU limiting is NOT verified here**. `remotegear-runner check` and the capability probe report this honestly. |
 | Container privilege configuration | Reviewed: unchanged flag set for test containers; the browser job adds no mounts, no capabilities, no devices. `--no-sandbox` is Chromium's in-container default; the container is the boundary. |
 | Host and internal network isolation | Verified: a page that fetches the cloud metadata address, an external host, another local port and an external WebSocket is blocked and reported; the container has no network route at all. **Not verified:** the production runner VM's firewall and routing (outside this checkout). |
-| Dependency installation | Unchanged and still network-bearing only for the `python-pytest` preparation container, from maintainer-approved pinned requirements. The new profiles install nothing. Node/npm dependency installation is **not implemented**. |
+| Dependency installation | Network-bearing only during the dedicated dependency preparation container (`prep` for Python requirements or policy-governed `uv.lock` workflows with wheel-only default and opt-in `allow_source_distributions` / pinned `build_requirements`; `prep-node` for locked `npm ci` / `pnpm install --frozen-lockfile` with `--ignore-scripts` by default). Execution containers always run with `--network=none`. |
 | Cache integrity | Unchanged (read-only mounts, digest-keyed environments, locks). No new shared cache was added. |
 | Resource exhaustion | Verified: workspace count/size/file/checkpoint caps, artifact per-file/per-run/per-caller/global caps, report-size ceilings, step/mock/screenshot caps, queue depth, run timeouts, a driver watchdog. Reviewed only: disk-pressure behavior beyond the free-space checks. |
 | Browser navigation restrictions | Verified for fetch, XHR, WebSocket, redirects to blocked origins, service workers; downloads/popups/dialogs are refused in code (the downloads and popup paths have no dedicated test). |
@@ -58,11 +58,8 @@ MCP client ──(authenticated)──▶ RemoteGear control plane (holds the Gi
 * The application under test shares a container, a PID namespace and a UID with the driver and Chromium.
 * Replay-based sessions assume the application is deterministic; divergence is detected, not prevented.
 * CPU limiting is unverified on this host; production must pass `remotegear-runner check`.
-* Not implemented: unrestricted JS evaluation (intentionally), npm dependency installation, lint/typecheck/build
-  profiles, database migration tests, container-build validation, video.
+* Not implemented: unrestricted JS evaluation (intentionally), container-build validation (no nested container engine), video.
 
 ## Release posture
 
-Suitable for **private testing**. Before a public alpha: run the new image on the real runner VM and pass
-`remotegear-runner check`, test at least one real remote MCP client end to end (images, approvals, authentication), review
-the production deployment's endpoint protection, and complete the unverified items above.
+Suitable for **private daily use** (maintenance mode on `main`; no external security audit or public PyPI/GitHub release has been published). Before any public release: complete an external security review of the production endpoint and runner VM firewall, and verify all unverified items above.

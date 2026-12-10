@@ -100,5 +100,13 @@ lifetime; the repository allowlist is re-checked on every call.
 
 - `workspace_history(workspace_id, mode="log" | "commit" | "blame", fetch_depth=...)` inspects bounded Git history without mutating the workspace and discloses `shallow` and `history_complete`.
 - `workspace_create` and `workspace_manage(action="label")` support `label`, `purpose`, and `protected` guards (`close` requires `force=true` on protected workspaces). `workspace_list` supports filtering by `repo`, `label`, and `purpose`, and returns `quota`.
-- `workspace_manage(action="export_patch")` persists the complete canonical patch into owner-bound artifact storage.
+- `workspace_manage(action="export_patch", checkpoint=...)` persists the complete canonical patch (or a named checkpoint) into owner-bound artifact storage. Protected workspaces use `recovery_retention_hours` (default 168h / 7 days).
+- `workspace_manage(action="clone", checkpoint=...)` forks a workspace or named checkpoint server-side without moving file contents through the model.
+- `workspace_manage(action="transfer", source_workspace_id=..., checkpoint=..., from_ref=...)` and `workspace_edit(operation="apply_artifact", artifact_id=..., expected_sha256=...)` apply exact verified patches server-side with SHA-256 and redaction-integrity verification.
 - `workspace_manage(action="reconcile_preview" | "reconcile")` previews upstream drift and creates a **new** candidate workspace on the newer source revision while leaving the original workspace untouched and clearing stale run evidence.
+
+### Protected Lifecycle, Expiry Recovery, and Batch Inspection
+
+- Per-repository `[repos."...".workspace]` policy tables can tune `ttl_hours`, `max_ttl_hours`, `protected_ttl_hours` (default 168h), `protected_max_ttl_hours` (default 720h), `max_workspace_mib`, `max_file_bytes` (up to 16 MiB), `max_changed_files` (up to 5,000), `max_checkpoints` (up to 500), `max_runs` (up to 2,000), `read_max_lines`, `read_max_bytes`, `search_max_results`, and `recovery_retention_hours`.
+- When a `protected=true` workspace with unpublished changes expires, `purge()` automatically preserves its canonical patch as a 7-day recovery artifact and records a tombstone discoverable via `workspace_list(include_recovered=true)`.
+- Reduced-overhead inspection tools: `workspace_read(file_ranges=[...])`, `workspace_read(mode="stat", paths=[...])`, `workspace_read(mode="tree", include_symbols=true)`, `workspace_search(patterns=[...], offset=..., max_results=...)`, `workspace_diff(against=..., target=...)`, `workspace_status(include_diff=true, include_runs=true, include_checkpoints=true)`, and `test_result(failures_only=true)`.

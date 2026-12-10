@@ -27,7 +27,7 @@ from remotegear.pr_rebase import rebase_pr
 from remotegear.pr_triage import triage_pull_requests
 from remotegear.quick_fix import apply_quick_fix
 from remotegear.errors import ValidationError
-from remotegear.github import GitHubClient, validate_repo
+from remotegear.github import GitHubClient, validate_repo, validate_sha
 from remotegear.jobs import JobService
 from remotegear.profile import PROFILE_NAME, ProfileError, load_policies
 from remotegear.run_tests import cancel_test_run, fetch_test_result, list_test_runs, submit_test_run, submit_workspace_run
@@ -54,7 +54,7 @@ def runner_not_configured() -> dict[str, Any]:
 Number = Annotated[int, Field(ge=1)]
 SHA = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{40}$")]
 WorkspaceId = Annotated[str, Field(pattern=r"^ws-[0-9a-f]{32}$")]
-EditOperation = Literal["write", "replace", "delete", "rename", "patch", "batch", "checkpoint", "reset"]
+EditOperation = Literal["write", "replace", "delete", "rename", "patch", "batch", "checkpoint", "reset", "apply_artifact"]
 
 
 def create_server(settings: Settings | None = None, *, remote: bool = False) -> FastMCP:
@@ -192,10 +192,20 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return None
         return publication_policy(repo).get("exempt_paths", ())
 
+    def workspace_policy(repo) -> dict[str, Any]:
+        if not runs:
+            return {}
+        try:
+            policy = current_policies().get(repo.strip().casefold())
+        except Exception:
+            return {}
+        return dict(policy.extra.get("workspace", {})) if policy else {}
+
     artifact_store = (ArtifactStore(cfg.artifacts.data_dir, ArtifactLimits(
         max_artifact_bytes=cfg.artifacts.max_artifact_bytes, max_image_delivery_bytes=cfg.artifacts.max_image_delivery_bytes,
         max_owner_bytes=cfg.artifacts.max_owner_bytes, max_total_bytes=cfg.artifacts.max_total_bytes,
-        retention_hours=cfg.artifacts.retention_hours)) if cfg.artifacts else None)
+        retention_hours=cfg.artifacts.retention_hours,
+        protected_retention_hours=cfg.artifacts.protected_retention_hours)) if cfg.artifacts else None)
     service = JobService(runs, artifacts=artifact_store) if runs else None
     mcp.artifact_store = artifact_store
     mcp.test_service = service  # lets operators and tests shut the worker down deterministically
@@ -244,6 +254,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         max_events: Annotated[int, Field(ge=1, le=200)] = 50,
         max_log_bytes: Annotated[int, Field(ge=1024, le=262144)] = 65536,
         wait_mode: Literal["progress", "completion"] = "progress",
+        failures_only: bool = False,
     ) -> dict[str, Any]:
         if service is None:
             return safe_payload(runner_not_configured())
@@ -261,11 +272,11 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 return safe_payload(fetch_test_result(client, record["repo"], run_id, service=service, owner=owner, workspaces=workspaces,
                                                       wait_seconds=wait_seconds, after_event_id=after_event_id,
                                                       max_events=max_events, max_log_bytes=max_log_bytes,
-                                                      wait_mode=wait_mode), limit=262144)
+                                                      wait_mode=wait_mode, failures_only=failures_only), limit=262144)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
-    workspaces = WorkspaceService(cfg.workspaces) if cfg.workspaces else None
+    workspaces = WorkspaceService(cfg.workspaces, artifacts=artifact_store) if cfg.workspaces else None
     mcp.workspace_service = workspaces
 
     def invoke_ws(workspace_id, call, *, limit=None, source_mode: bool = False):
@@ -299,51 +310,70 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 return safe_payload(open_workspace(client, repo, service=workspaces, owner=owner, source=source, number=number,
                                                    expected_head=expected_head, expected_base=expected_base, branch=branch,
                                                    expected_sha=expected_sha, operations=operations,
-                                                   label=label, purpose=purpose, protected=protected))
+                                                   label=label, purpose=purpose, protected=protected,
+                                                   policy_limits=workspace_policy(repo)))
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Read Workspace Files", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Read a workspace without changing it. mode='tree' lists a directory (path, optional recursive). Set file_kind='playwright' to recursively discover candidate specs, configs and the configured launcher, with policy authorization per file; mode='file' returns numbered lines (start_line/end_line, at most 400 lines or 64 KiB per call; next_start_line says where to continue); mode='symbols' lists definitions in one file (exact for Python, best effort for JS/TS). Symlinks are reported, never followed; binary files are flagged, not returned. Optional paths list reads multiple files in a single turn. Always reports workspace_id, version and tree.")
-    def workspace_read(workspace_id: WorkspaceId, mode: Literal["tree", "file", "symbols"] = "tree", path: str = "",
+          description="Read a workspace without changing it. mode='tree' lists a directory (path, optional recursive, optional include_symbols=true for combined tree+symbol inspection). Set file_kind='playwright' to recursively discover candidate specs, configs and the configured launcher, with policy authorization per file; mode='file' returns numbered lines (start_line/end_line, configurable max_lines/max_bytes; next_start_line says where to continue); mode='symbols' lists definitions in one file (exact for Python, best effort for JS/TS); mode='stat' returns multi-file metadata and SHA-256 checksums for paths. Symlinks are reported, never followed; binary files are flagged, not returned. Optional paths or file_ranges (list of {path, start_line, end_line}) reads multiple files with independent line ranges in a single turn. Always reports workspace_id, version and tree.")
+    def workspace_read(workspace_id: WorkspaceId, mode: Literal["tree", "file", "symbols", "stat"] = "tree", path: str = "",
                        start_line: Annotated[int, Field(ge=1)] = 1, end_line: Annotated[int | None, Field(ge=1)] = None,
                        recursive: bool = False, paths: list[str] | None = None,
+                       file_ranges: list[dict[str, Any]] | None = None,
+                       include_symbols: bool = False,
+                       max_lines: Annotated[int | None, Field(ge=1, le=2000)] = None,
+                       max_bytes: Annotated[int | None, Field(ge=256, le=262144)] = None,
                        file_kind: Literal["playwright"] | None = None) -> dict[str, Any]:
         def call(owner):
             if file_kind is not None:
-                if mode != "tree" or paths is not None:
+                if mode != "tree" or paths is not None or file_ranges is not None:
                     raise ValidationError("file_kind='playwright' requires mode='tree' and accepts an optional directory path.")
                 return workspaces.tree(workspace_id, owner, path=path, playwright=True, policies=current_policies())
+            if mode == "stat":
+                target_paths = paths if paths else ([path] if path else None)
+                if not target_paths:
+                    raise ValidationError("mode='stat' requires paths (or path).")
+                return workspaces.stat_files(workspace_id, owner, paths=target_paths)
+            if file_ranges:
+                return workspaces.batch_read(workspace_id, owner, file_ranges=file_ranges, max_lines=max_lines, max_bytes=max_bytes)
             if paths:
-                return workspaces.batch_read(workspace_id, owner, paths=paths)
+                return workspaces.batch_read(workspace_id, owner, paths=paths, max_lines=max_lines, max_bytes=max_bytes)
             if mode == "tree":
-                return workspaces.tree(workspace_id, owner, path=path, recursive=recursive)
+                return workspaces.tree(workspace_id, owner, path=path, recursive=recursive, include_symbols=include_symbols)
             if not path:
                 raise ValidationError("path is required for mode='file' and mode='symbols'.")
             if mode == "file":
-                return workspaces.read(workspace_id, owner, path=path, start_line=start_line, end_line=end_line)
+                return workspaces.read(workspace_id, owner, path=path, start_line=start_line, end_line=end_line,
+                                       max_lines=max_lines, max_bytes=max_bytes)
             return workspaces.symbols(workspace_id, owner, path=path)
         return invoke_ws(workspace_id, call, limit=262144, source_mode=True)
 
     @tool(annotations={"title": "Search Workspace Text", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Search workspace text with git grep over the exact tree. fixed=true (default) matches the literal string; fixed=false uses an extended regular expression. path limits the search to a directory or file. Returns at most 100 matches with file, line and a clipped line of text, and says whether the result is complete.")
-    def workspace_search(workspace_id: WorkspaceId, pattern: str, path: str = "", fixed: bool = True, ignore_case: bool = False,
-                         max_results: Annotated[int, Field(ge=1, le=100)] = 100) -> dict[str, Any]:
-        return invoke_ws(workspace_id, lambda owner: workspaces.search(workspace_id, owner, pattern=pattern, path=path, fixed=fixed,
-                                                                     ignore_case=ignore_case, max_results=max_results))
+          description="Search workspace text with git grep over the exact tree. Supports a single pattern or multi-pattern search via patterns (up to 10 patterns). fixed=true (default) matches literal strings; fixed=false uses extended regex. path limits the search to a directory or file. Supports pagination via offset/next_offset and configurable max_results (up to workspace policy cap, max 500).")
+    def workspace_search(workspace_id: WorkspaceId, pattern: str = "", path: str = "", fixed: bool = True, ignore_case: bool = False,
+                         max_results: Annotated[int | None, Field(ge=1, le=500)] = None,
+                         patterns: list[str] | None = None,
+                         offset: Annotated[int, Field(ge=0)] = 0) -> dict[str, Any]:
+        return invoke_ws(workspace_id, lambda owner: workspaces.search(
+            workspace_id, owner, pattern=pattern, patterns=patterns, path=path, fixed=fixed,
+            ignore_case=ignore_case, max_results=max_results, offset=offset,
+        ))
 
     @tool(annotations={"title": "Edit Workspace Files", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-          description="Modify the disposable workspace only; GitHub is never touched. Every call must pass expected_version (from the last workspace result); a stale version changes nothing and returns the current version. operation: write (path, content; rejects accidental redaction/truncation markers unless allow_lossy_markers=true), replace (path, old, new, expected_occurrences=1), delete (path, recursive), rename (path, destination, overwrite), patch (a strict unified diff), batch (atomic ordered list of heterogeneous operations: write/replace/delete/rename/patch; zero partial changes on failure), checkpoint (name), reset (to='source' or a checkpoint name). Regular text files only: no binary content, symlinks, submodules or paths inside .git.")
+          description="Modify the disposable workspace only; GitHub is never touched. Every call must pass expected_version (from the last workspace result); a stale version changes nothing and returns the current version. operation: write (path, content; rejects accidental redaction/truncation markers unless allow_lossy_markers=true), replace (path, old, new, expected_occurrences=1), delete (path, recursive), rename (path, destination, overwrite), patch (a strict unified diff), apply_artifact (lossless server-side application of a verified patch artifact by artifact_id and optional expected_sha256), batch (atomic ordered list of heterogeneous operations: write/replace/delete/rename/patch; zero partial changes on failure), checkpoint (name), reset (to='source' or a checkpoint name). Regular text files only: no binary content, symlinks, submodules or paths inside .git.")
     def workspace_edit(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], operation: EditOperation,
                        path: str | None = None, content: str | None = None, old: str | None = None, new: str | None = None,
                        expected_occurrences: Annotated[int, Field(ge=1, le=1000)] = 1, destination: str | None = None,
                        recursive: bool = False, overwrite: bool = False, create: bool = True, patch: str | None = None,
                        operations: list[dict[str, Any]] | None = None, allow_lossy_markers: bool = False,
-                       name: str | None = None, to: str = "source") -> dict[str, Any]:
+                       name: str | None = None, to: str = "source",
+                       artifact_id: Annotated[str | None, Field(pattern=r"^ar-[0-9a-f]{32}$")] = None,
+                       expected_sha256: str | None = None) -> dict[str, Any]:
         needs = {"write": ("path", "content"), "replace": ("path", "old", "new"), "delete": ("path",), "rename": ("path", "destination"),
-                 "patch": ("patch",), "batch": ("operations",), "checkpoint": ("name",), "reset": ()}[operation]
+                 "patch": ("patch",), "apply_artifact": ("artifact_id",), "batch": ("operations",), "checkpoint": ("name",), "reset": ()}[operation]
         values = {"path": path, "content": content, "old": old, "new": new, "destination": destination, "patch": patch,
-                  "operations": operations, "name": name}
+                  "operations": operations, "name": name, "artifact_id": artifact_id}
 
         def call(owner):
             missing = [n for n in needs if values[n] is None]
@@ -363,6 +393,9 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             if operation == "patch":
                 return workspaces.apply_patch(workspace_id, owner, expected_version=v, patch=patch,
                                               allow_lossy_markers=allow_lossy_markers)
+            if operation == "apply_artifact":
+                return workspaces.apply_patch_artifact(workspace_id, owner, expected_version=v, artifact_id=artifact_id,
+                                                       artifacts=artifact_store, expected_sha256=expected_sha256)
             if operation == "batch":
                 return workspaces.batch_edit(workspace_id, owner, expected_version=v, operations=operations,
                                              allow_lossy_markers=allow_lossy_markers)
@@ -404,16 +437,16 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Diff Workspace Changes", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Show the workspace's complete effective change against its source revision (against='source') or a checkpoint: per-file status and line counts, the patch in pageable windows (diff_offset via offset, max_lines), and patch_sha256 / patch_bytes covering the whole patch. The result names the base tree and current tree, so the exact change is identified.")
-    def workspace_diff(workspace_id: WorkspaceId, against: str = "source", path: str = "",
+          description="Show the workspace's complete effective change between two revisions: against='source' or a checkpoint, to target='current' or another checkpoint. Returns per-file status and line counts, the patch in pageable windows (offset, max_lines), and patch_sha256 / patch_bytes covering the whole patch.")
+    def workspace_diff(workspace_id: WorkspaceId, against: str = "source", target: str = "current", path: str = "",
                        max_lines: Annotated[int, Field(ge=1, le=5000)] = 400, offset: Annotated[int, Field(ge=0)] = 0) -> dict[str, Any]:
         # The patch window is bounded by max_lines and the response budget, so it gets a string limit to match
         # (the default 8 KiB per string would cut it mid-hunk).
-        return invoke_ws(workspace_id, lambda owner: workspaces.diff(workspace_id, owner, against=against, path=path, max_lines=max_lines, offset=offset),
+        return invoke_ws(workspace_id, lambda owner: workspaces.diff(workspace_id, owner, against=against, target=target, path=path, max_lines=max_lines, offset=offset),
                          limit=262144, source_mode=True)
 
     @tool(annotations={"title": "Run Workspace Execution", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Execute an isolated test, analysis, docs validation, maintainer-defined task (profile='repo-task', task='...'), or policy-enabled reproducer command/script (profile='sandbox-exec', command=[...] or script='...') on the exact current tree of a workspace (expected_version must match). Use profile='playwright-spec' with one spec path and optional literal test_title, or omit selectors for a configured default. Discover files using workspace_read(file_kind='playwright'). Use browser_run for browser steps. The tree is snapshotted at submission so later edits never change a running job. Runs in a rootless, network-isolated container with no credentials. Optional wait_seconds (0-45s, wait_mode='completion' or 'progress') returns fast results immediately while longer runs return a durable run_id. Optional idempotency_key prevents duplicate runs on retries. Requires a configured runner and maintainer execution policy.")
+          description="Execute an isolated test, analysis, docs validation, maintainer-defined task (profile='repo-task', task='...'), or policy-enabled bounded command/script/multi-step workflow (profile='sandbox-exec', command=[...], script='...', or steps=[...], with optional env and disposable services=['postgres', 'redis']) on the exact current tree of a workspace (expected_version must match). Supports workspace-scoped build caching (use_build_cache=true, reset_build_cache=false) and simultaneous Python+Node cached dependency environments. Optional wait_seconds (0-60s, wait_mode='completion' or 'progress') returns fast results synchronously while longer runs return a durable run_id. Optional idempotency_key prevents duplicate runs on retries. Requires a configured runner and maintainer execution policy.")
     def workspace_run(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], profile: str = PROFILE_NAME,
                       selectors: list[str] | None = None,
                       test_title: str | None = None,
@@ -423,8 +456,14 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                       cwd: str | None = None,
                       script: str | None = None,
                       script_language: Literal["python", "node"] | None = None,
-                      timeout_seconds: Annotated[int | None, Field(ge=1, le=600)] = None,
-                      wait_seconds: Annotated[float, Field(ge=0.0, le=45.0)] = 0.0,
+                      env: dict[str, str] | None = None,
+                      services: list[str] | None = None,
+                      steps: list[dict[str, Any]] | None = None,
+                      use_build_cache: bool = True,
+                      reset_build_cache: bool = False,
+                      reset_dep_cache: bool = False,
+                      timeout_seconds: Annotated[int | None, Field(ge=1, le=3600)] = None,
+                      wait_seconds: Annotated[float, Field(ge=0.0, le=60.0)] = 0.0,
                       wait_mode: Literal["completion", "progress"] = "completion",
                       idempotency_key: Annotated[str | None, Field(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")] = None) -> dict[str, Any]:
         if service is None:
@@ -433,38 +472,58 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             workspaces.peek(workspace_id, owner)["repo"], workspace_id, expected_version, workspaces=workspaces, service=service,
             policies=current_policies(), owner=owner, cfg=runs, profile=profile, selectors=selectors, test_title=test_title,
             task=task, extra_args=extra_args, command=command, cwd=cwd, script=script, script_language=script_language,
+            env=env, services=services, steps=steps, use_build_cache=use_build_cache, reset_build_cache=reset_build_cache,
+            reset_dep_cache=reset_dep_cache,
             timeout_seconds=timeout_seconds, wait_seconds=wait_seconds, wait_mode=wait_mode,
             idempotency_key=idempotency_key), limit=262144)
 
     @tool(annotations={"title": "List Open Workspaces", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="List your open workspaces with their IDs, repositories, labels, purposes, versions, trees, expiration countdowns, and quota usage. Optional repo, label, and purpose filters help manage multi-repository work. Read-only; requires no write confirmation.")
-    def workspace_list(repo: str | None = None, label: str | None = None, purpose: str | None = None) -> dict[str, Any]:
+          description="List your open workspaces with their IDs, repositories, labels, purposes, versions, trees, expiration countdowns, and quota usage. Optional repo, label, and purpose filters help manage multi-repository work. Set include_recovered=true to also list expired protected workspaces whose unpublished patches were automatically preserved as recovery artifacts. Read-only; requires no write confirmation.")
+    def workspace_list(repo: str | None = None, label: str | None = None, purpose: str | None = None,
+                       include_recovered: bool = False) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
         try:
             owner = caller_principal(cfg, remote)
             items = [workspaces.summary(r) for r in workspaces.list_for(owner, repo=repo, label=label, purpose=purpose)
                      if cfg.is_repo_allowed(r["repo"])]
-            return safe_payload({"workspaces": items, "count": len(items), "quota": workspaces.owner_quota(owner)})
+            out: dict[str, Any] = {"workspaces": items, "count": len(items), "quota": workspaces.owner_quota(owner)}
+            if include_recovered:
+                recovered = [r for r in workspaces.list_recovered(owner, repo=repo) if cfg.is_repo_allowed(r["repo"])]
+                out["recovered_workspaces"] = recovered
+                out["recovered_count"] = len(recovered)
+            return safe_payload(out)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Get Workspace Status", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Retrieve detailed status and metadata for a workspace you own: version, tree, source revision, expiry, checkpoints, labels, and whether uncommitted changes exist. Read-only; requires no write confirmation.")
-    def workspace_status(workspace_id: WorkspaceId) -> dict[str, Any]:
+          description="Retrieve detailed status and metadata for a workspace you own: version, tree, source revision, expiry policy, checkpoints, labels, and whether uncommitted changes exist. Optional include_diff, include_runs, and include_checkpoints return combined status, changed-file inventory, checkpoint trees, and recent validation summaries in one call. Read-only; requires no write confirmation.")
+    def workspace_status(workspace_id: WorkspaceId, include_diff: bool = False, include_runs: bool = False,
+                         include_checkpoints: bool = False) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
-        return invoke_ws(workspace_id, lambda owner: workspaces.summary(workspaces.get(workspace_id, owner, operation="manage")))
+        return invoke_ws(workspace_id, lambda owner: workspaces.detailed_status(
+            workspace_id, owner, jobs=service, include_diff=include_diff,
+            include_runs=include_runs, include_checkpoints=include_checkpoints,
+        ))
 
     @tool(annotations={"title": "Manage Workspace Lifecycle", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
-          description="Manage workspaces: action='extend' (hours), 'close' (deletes workspace; pass force=true for protected workspaces), 'label' (update label/purpose/protected), 'export_patch' (persist recoverable patch artifact), 'reconcile_preview' (check if source branch/PR advanced and preview 3-way merge conflicts), 'reconcile' (create a NEW candidate workspace on the newer source revision while preserving the original workspace untouched and invalidating stale runs). For read-only inspection, prefer workspace_list and workspace_status.")
-    def workspace_manage(action: Literal["list", "status", "extend", "close", "label", "export_patch", "reconcile_preview", "reconcile"],
+          description="Manage workspaces: action='extend' (hours), 'close' (deletes workspace; pass force=true for protected workspaces), 'label' (update label/purpose/protected), 'export_patch' (persist recoverable patch artifact, optionally from a named checkpoint), 'clone' (server-side fork of a workspace or named checkpoint without transferring files through the model), 'transfer' (lossless server-side patch transfer from source_workspace_id or its checkpoint into workspace_id), 'apply_artifact' (lossless server-side application of a verified patch artifact), 'reconcile_preview' (check if source branch/PR advanced and preview 3-way merge conflicts), 'reconcile' (create a NEW candidate workspace on the newer source revision while preserving the original workspace untouched and invalidating stale runs). For read-only inspection, prefer workspace_list and workspace_status.")
+    def workspace_manage(action: Literal["list", "status", "extend", "close", "label", "export_patch", "clone", "transfer", "apply_artifact", "reconcile_preview", "reconcile"],
                          workspace_id: WorkspaceId | None = None,
                          hours: Annotated[float, Field(gt=0)] = 24.0,
                          label: str | None = None,
                          purpose: str | None = None,
                          protected: bool | None = None,
-                         force: bool = False) -> dict[str, Any]:
+                         force: bool = False,
+                         checkpoint: str | None = None,
+                         source_workspace_id: WorkspaceId | None = None,
+                         from_ref: str = "source",
+                         expected_version: Annotated[int | None, Field(ge=0)] = None,
+                         artifact_id: Annotated[str | None, Field(pattern=r"^ar-[0-9a-f]{32}$")] = None,
+                         expected_sha256: str | None = None,
+                         include_checkpoints: bool = False,
+                         operations: list[str] | None = None) -> dict[str, Any]:
         if workspaces is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server (REMOTEGEAR_WORKSPACES=off).").to_dict())
         if action == "list":
@@ -490,6 +549,23 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                     ))
             except GitPlusError as err:
                 return safe_payload(err.to_dict())
+
+        def _do_transfer(owner):
+            if source_workspace_id is None or expected_version is None:
+                raise ValidationError("action='transfer' requires source_workspace_id and expected_version.")
+            return workspaces.transfer(
+                workspace_id, owner, expected_version=expected_version,
+                source_workspace_id=source_workspace_id, checkpoint=checkpoint, from_ref=from_ref,
+            )
+
+        def _do_apply_artifact(owner):
+            if artifact_id is None or expected_version is None:
+                raise ValidationError("action='apply_artifact' requires artifact_id and expected_version.")
+            return workspaces.apply_patch_artifact(
+                workspace_id, owner, expected_version=expected_version, artifact_id=artifact_id,
+                artifacts=artifact_store, expected_sha256=expected_sha256,
+            )
+
         handlers = {
             "status": lambda owner: workspaces.summary(workspaces.get(workspace_id, owner, operation="manage")),
             "extend": lambda owner: workspaces.summary(workspaces.extend(workspace_id, owner, hours)),
@@ -500,7 +576,14 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 purpose=... if purpose is None else purpose,
                 protected=protected,
             )),
-            "export_patch": lambda owner: workspaces.export_patch_artifact(workspace_id, owner, artifacts=artifact_store),
+            "export_patch": lambda owner: workspaces.export_patch_artifact(workspace_id, owner, artifacts=artifact_store, checkpoint=checkpoint),
+            "clone": lambda owner: workspaces.clone(
+                workspace_id, owner, checkpoint=checkpoint, label=label, purpose=purpose,
+                protected=bool(protected), operations=tuple(operations) if operations else None,
+                include_checkpoints=include_checkpoints,
+            ),
+            "transfer": _do_transfer,
+            "apply_artifact": _do_apply_artifact,
         }
         return invoke_ws(workspace_id, handlers[action])
 
@@ -528,13 +611,14 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                  if cfg.workspaces else None)
     plans = PlanStore(Path(cfg.workspaces.data_dir) / "plans") if cfg.workspaces else None
 
-    def as_result(payload: dict[str, Any], images: list[tuple[str, bytes]] | None = None, *, limit: int | None = None) -> ToolResult:
+    def as_result(payload: dict[str, Any], images: list[tuple[str, bytes]] | None = None, *, limit: int | None = None,
+                  source_mode: bool = False) -> ToolResult:
         """Structured evidence plus native MCP image content; images never travel as base64 inside JSON.
 
         `limit` is the per-string bound; windows such as a 64 KiB text page or a base64 chunk must not be clipped
         by the default 8 KiB, which would hand the caller silently corrupted data.
         """
-        payload = safe_payload(payload, **({"limit": limit} if limit else {}))
+        payload = safe_payload(payload, **({"limit": limit} if limit else {}), source_mode=source_mode)
         content: list[Any] = [TextContent(type="text", text=json.dumps(payload, separators=(",", ":")))]
         for mime, data in images or []:
             content.append(Image(data=data, format=mime.split("/", 1)[1]).to_image_content())
@@ -544,6 +628,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
           description="Drive Chromium against the application in a workspace, inside the isolated sandbox with no network. The exact current workspace tree is served (expected_version must match); steps are typed and bounded: goto (a path like /index.html), click, fill, type, press, select, check, uncheck, hover, wait_for, wait_ms, screenshot (name), snapshot (accessibility tree and text), assert_visible, assert_hidden, assert_text, assert_count, assert_requests (count requests to an exact path), reset_network_counts. There is no arbitrary JavaScript and no external navigation. mocks fake API responses ({path, json|body, status}). The first call opens a session (session_id in the result); pass session_id to continue: earlier accepted steps are replayed in a fresh sandbox and only steps that succeed join the history. Returns step results, console and page errors, network summary (requests per path), snapshots and screenshots as native image content. Status 'passed' needs every step ok and at least one assertion; 'completed' means exploration without assertions and is not a validation result. Requires a configured runner whose image has Chromium and a maintainer policy enabling browser-playwright for the repository.")
     def browser_run(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], steps: list[dict[str, Any]],
                     session_id: Annotated[str | None, Field(pattern=r"^bs-[0-9a-f]{32}$")] = None,
+                    app_profile: str | None = None,
                     mocks: list[dict[str, Any]] | None = None, viewport: dict[str, int] | None = None, locale: str | None = None,
                     timezone: str | None = None, color_scheme: Literal["light", "dark"] | None = None, trace: bool | None = None,
                     video: bool | None = None,
@@ -561,7 +646,8 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             if not cfg.is_repo_allowed(record["repo"]):
                 raise SecurityError("This workspace's repository is no longer permitted by RemoteGear configuration.")
             submitted = submit_browser_run(record["repo"], workspace_id, expected_version, steps, workspaces=workspaces, sessions=sessions,
-                                           service=service, policies=current_policies(), owner=owner, cfg=runs, session_id=session_id, mocks=mocks,
+                                           service=service, policies=current_policies(), owner=owner, cfg=runs, session_id=session_id,
+                                           app_profile=app_profile, mocks=mocks,
                                            viewport=viewport, locale=locale, timezone=timezone, color_scheme=color_scheme, trace=trace,
                                            video=video)
             final = wait_for_run(service, submitted["run_id"], wait_seconds)
@@ -575,7 +661,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                 delivered = artifact_store.content(meta["artifact_id"], owner) if artifact_store else {}
                 if "image" in delivered:
                     images.append(delivered["image"])
-            return as_result({**view, "session": session}, images, limit=16000)
+            return as_result({**view, "session": session}, images, limit=65536)
         except GitPlusError as err:
             return as_result(err.to_dict())
 
@@ -756,7 +842,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Retrieve Evidence Artifact", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
-          description="Retrieve an evidence artifact you produced (screenshot, log, trace) by artifact_id. mode='auto' delivers images as native image content and text as a window; 'text' pages text (offset, length, up to 64 KiB); 'base64' pages any artifact in bounded chunks (use this if your client cannot show images, or for traces); 'metadata' returns the record only. Active content such as HTML or SVG is returned only as inert, labelled-untrusted text. Artifacts record the run, workspace version and exact tested tree, carry a SHA-256, and expire.")
+          description="Retrieve an evidence artifact you produced (screenshot, log, trace, patch) by artifact_id. mode='auto' delivers images as native image content and text as a window; 'text' pages text (offset, length, up to 64 KiB); 'base64' pages any artifact in bounded chunks (use this if your client cannot show images, or for traces); 'metadata' returns the record only. Active content such as HTML or SVG is returned only as inert, labelled-untrusted text. For patch artifacts, prefer workspace_edit(operation='apply_artifact') for lossless server-side transfer between workspaces.")
     def artifact_get(artifact_id: Annotated[str, Field(pattern=r"^ar-[0-9a-f]{32}$")], mode: Literal["auto", "metadata", "text", "base64"] = "auto",
                      offset: Annotated[int, Field(ge=0)] = 0, length: Annotated[int | None, Field(ge=1)] = None) -> ToolResult:
         if artifact_store is None:
@@ -766,12 +852,29 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
         except GitPlusError as err:
             return as_result(err.to_dict())
         image = delivered.pop("image", None)
-        return as_result(delivered, [image] if image else None, limit=70000)
+        is_patch = (delivered.get("meta") or {}).get("kind") == "patch"
+        if is_patch and isinstance(delivered.get("text"), str):
+            from remotegear.diagnostics import redact_source_text
+            clean_txt, hits = redact_source_text(delivered["text"])
+            delivered["text"] = clean_txt
+            delivered["redacted"] = hits > 0
+            delivered["redaction_count"] = hits
+            win = delivered.get("window") or {}
+            full_window = win.get("offset") == 0 and win.get("returned") == win.get("total")
+            delivered["lossless"] = full_window and hits == 0
+            if hits > 0:
+                delivered["transfer_hint"] = (
+                    "This patch view was redacted for display. Use workspace_edit(operation='apply_artifact', artifact_id=...) "
+                    "for lossless verified server-side application."
+                )
+        return as_result(delivered, [image] if image else None, limit=70000, source_mode=is_patch)
 
     @tool(annotations={"title": "Plan Workspace Publication", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
-          description="Prepare, without performing, the publication of a workspace's changes. For source='pr_head', plans ONE additive commit on the PR head branch. For source='branch', requires a brand-new target_branch (never overwrites existing or default branches) and optionally create_draft_pr=true with pr_title/pr_body to open a draft PR. Requires 'publish' in the workspace scope. Binds exact workspace version, tree, complete patch digest, target branch/PR metadata, validation evidence, and limitations. Nothing is written to GitHub until publish_apply succeeds with explicit approval.")
+          description="Prepare, without performing, the publication of a workspace's changes (or a named checkpoint without resetting active work). For source='pr_head', plans ONE additive commit on the PR head branch. For source='branch', branch_mode='new' creates a brand-new target_branch (optionally with create_draft_pr=true), while branch_mode='append' plans an additive commit onto an existing authorized non-protected feature branch (exact head verified, never force-pushed). Pass advance_workspace=true (default for checkpoint/append publication) to advance the workspace baseline after publish_apply while preserving remaining unpublished work and checkpoints. Nothing is written to GitHub until publish_apply succeeds with explicit approval.")
     def publish_plan(workspace_id: WorkspaceId, expected_version: Annotated[int, Field(ge=0)], commit_message: str,
-                     target_branch: str | None = None, create_draft_pr: bool = False,
+                     target_branch: str | None = None, branch_mode: Literal["new", "append"] = "new",
+                     checkpoint: str | None = None, advance_workspace: bool | None = None,
+                     create_draft_pr: bool = False,
                      pr_title: str | None = None, pr_body: str | None = None) -> dict[str, Any]:
         if workspaces is None or plans is None:
             return safe_payload(ValidationError("Workspaces are disabled on this server.").to_dict())
@@ -792,11 +895,16 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
                     max_patch_bytes=pub_pol.get("max_patch_bytes", cfg.publish_max_patch_bytes),
                     path_exemptions=publication_exemptions(record["repo"]),
                     allowed_categories=pub_pol.get("allow_sensitive_categories", ()),
-                    target_branch=target_branch, create_draft_pr=create_draft_pr,
+                    target_branch=target_branch, branch_mode=branch_mode, checkpoint=checkpoint,
+                    advance_workspace=advance_workspace, create_draft_pr=create_draft_pr,
                     pr_title=pr_title, pr_body=pr_body,
                     allow_new_branch_publish=pub_pol.get("allow_new_branch_publish", True),
+                    allow_existing_branch_publish=pub_pol.get("allow_existing_branch_publish", False),
+                    allowed_branch_prefixes=pub_pol.get("allowed_branch_prefixes", ()),
+                    protected_branches=pub_pol.get("protected_branches", ()),
+                    require_green_validation=pub_pol.get("require_green_validation", False),
                     allow_draft_pr=pub_pol.get("allow_draft_pr", True),
-                ), limit=70000)
+                ), limit=70000, source_mode=True)
         except GitPlusError as err:
             return safe_payload(err.to_dict())
 
@@ -858,13 +966,20 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             return safe_payload(err.to_dict())
 
     @tool(annotations={"title": "Inspect Server Capabilities", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
-              description="Report what this RemoteGear deployment can actually do: version and source revision, runner protocol, execution profiles, resource limits and which operations exist. Each capability separates implemented, configured, installed, operational (observed), authorized-for-you and qualified; nothing is claimed that was not observed. Pass repo to see whether that repository is permitted and has an execution policy. probe_runner=true contacts the runner (executes no repository code) to observe it live; without it operational is null, never assumed.")
-    def remotegear_capabilities(repo: str | None = None, probe_runner: bool = False, detailed: bool = False) -> dict[str, Any]:
+              description="Report this deployment's revision, runner availability, permitted profiles and workflow evidence. Pass repo to inspect its policy. For current workflow verification, pass the exact Git tree ID as source_tree and set probe_runner=true. Without those inputs, past runs are historical evidence. The probe executes no repository code.")
+    def remotegear_capabilities(repo: str | None = None, probe_runner: bool = False, detailed: bool = False,
+                               source_tree: str | None = None) -> dict[str, Any]:
         try:
             principal = caller_principal(cfg, remote)
             if repo is not None:
                 validate_repo(repo)
-            facts = service.probe_runner() if (probe_runner and service is not None) else None
+            if source_tree is not None:
+                if repo is None:
+                    raise ValidationError("source_tree requires repo.")
+                source_tree = validate_sha(source_tree, "source_tree").lower()
+            facts = None
+            if probe_runner and service is not None:
+                facts = service.probe_runner(max_age=0) if source_tree else service.probe_runner()
             try:
                 policies = current_policies()
                 policy_status = {"state": "loaded" if runs else "not_configured"}
@@ -874,7 +989,7 @@ def create_server(settings: Settings | None = None, *, remote: bool = False) -> 
             capabilities = describe_capabilities(cfg, policies=policies, service=service, remote=remote, principal=principal,
                                                  repo=repo, probe=probe_runner, runner_facts=facts,
                                                  operations=tuple(registered), workspaces_enabled=workspaces is not None,
-                                                 detailed=detailed)
+                                                 detailed=detailed, source_tree=source_tree)
             capabilities["policy_reload"] = policy_status
             return safe_payload(capabilities)
         except GitPlusError as err:

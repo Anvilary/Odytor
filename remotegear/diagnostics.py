@@ -61,7 +61,7 @@ _SENSITIVE_QUERY_KEYS = frozenset({
 _SECRET_RE = re.compile(
     r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|credential|api[_-]?key))"
     r"((?:[\w-]+)[\"']?\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s&;,]+)"
+    r"(\"[^\"]*\"|'[^']*'|(?:\[\]|{}|[^\s&;,\}\]]+))"
 )
 _SOURCE_SECRET_ASSIGN_RE = re.compile(
     r"(?i)(?<![\w-])(?=[\w-]*(?:token|secret|password|passwd|credential|api[_-]?key))"
@@ -97,7 +97,7 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 _DATA_URI_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$")
 _CONFIRM_PHRASE_RE = re.compile(
-    r"^(?:publish pp-[0-9a-f]{32}(?: branch [^\s]+)? tree [0-9a-f]{12} patch [0-9a-f]{12}(?: draft-pr)?|"
+    r"^(?:publish pp-[0-9a-f]{32}(?: (?:branch|append) [^\s]+)? tree [0-9a-f]{12} patch [0-9a-f]{12}(?: draft-pr)?|"
     r"pr-body [^\s]+ [^\s]+ [^\s]+)$"
 )
 
@@ -206,7 +206,13 @@ def redact_text(value: str) -> str:
     text = _TOKEN_RE.sub("[REDACTED]", text)
     text = _URL_USER_RE.sub(r"\1[REDACTED]@", text)
     text = _URL_WITH_QUERY_RE.sub(lambda m: _redact_url_query(m.group(0), source_mode=False)[0], text)
-    text = _SECRET_RE.sub(r"\1[REDACTED]", text)
+    def _sub_secret_text(match: re.Match[str]) -> str:
+        val = match.group(2).strip()
+        if val in {"[]", "{}", "true", "false", "null", "None", "True", "False", '""', "''"}:
+            return match.group(0)
+        return f"{match.group(1)}[REDACTED]"
+
+    text = _SECRET_RE.sub(_sub_secret_text, text)
     return text
 
 
@@ -549,7 +555,8 @@ def _safe_payload_track(
                     all_truncated.append(key_path or "<root>")
 
             if all_truncated:
-                result_dict["truncated"] = True
+                if key_path != "files":
+                    result_dict["truncated"] = True
                 if key_path != "log" or "retained_complete" not in result_dict:
                     _mark_response_incomplete(result_dict, all_truncated)
 

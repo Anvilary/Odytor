@@ -1,0 +1,43 @@
+# RemoteGear full-stack runner image: Python 3.12, Node 22, npm, pnpm, Playwright/Chromium,
+# PostgreSQL 16 + pgvector, Redis, poppler-utils, and C/C++ build tooling for disposable isolated testing.
+#
+# Build, load on the runner host, then pin the resulting image by digest in REMOTEGEAR_RUNNER_IMAGE:
+#   podman build -t remotegear-runner:fullstack -f deploy/runner/image/Containerfile.fullstack deploy/runner/image
+#   podman image inspect remotegear-runner:fullstack --format '{{.Id}}'
+#
+# All test containers run rootless (UID 65534), read-only root, --cap-drop=ALL, --network=none.
+# PostgreSQL and Redis are started ephemerally inside /tmp inside the isolated container per job
+# and never touch host sockets or production databases.
+FROM mcr.microsoft.com/playwright/python:v1.63.0-noble@sha256:72bd171a9ffc2b4b59532aaa6210e21014d07093120dc25528870c0b840da1f0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    clang \
+    curl \
+    poppler-utils \
+    postgresql-16 \
+    postgresql-server-dev-16 \
+    redis-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://github.com/pgvector/pgvector/archive/refs/tags/v0.8.7.tar.gz -o /tmp/pgvector.tar.gz \
+    && mkdir -p /tmp/pgvector-src \
+    && tar -xzf /tmp/pgvector.tar.gz -C /tmp/pgvector-src --strip-components=1 \
+    && make -C /tmp/pgvector-src OPTFLAGS="" PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config \
+    && make -C /tmp/pgvector-src OPTFLAGS="" PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config install \
+    && rm -rf /tmp/pgvector.tar.gz /tmp/pgvector-src
+
+RUN pip install --no-cache-dir --break-system-packages "playwright==1.63.0" "ruff" "mypy" "ty" "build" "uv" "setuptools" "wheel" && \
+    python -c "from importlib.metadata import version; print('playwright', version('playwright'))"
+
+COPY --from=docker.io/library/node:22-bookworm-slim@sha256:47725aca53d3295ec2d3be8f62726599b3033cc262edc2c7e429909b3ac599fc /usr/local/bin/node /usr/local/bin/node
+COPY --from=docker.io/library/node:22-bookworm-slim@sha256:47725aca53d3295ec2d3be8f62726599b3033cc262edc2c7e429909b3ac599fc /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+    ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
+    npm install -g --force @playwright/test@1.63.0 pnpm@9.15.4 && \
+    echo "/opt/env/site" > /usr/local/lib/python3.12/dist-packages/opt_env.pth
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    NODE_PATH=/usr/local/lib/node_modules \
+    PATH="/usr/lib/postgresql/16/bin:${PATH}" \
+    PYTHONDONTWRITEBYTECODE=1

@@ -9,8 +9,8 @@ unprivileged user, resource limits, and a source tree that arrives as a credenti
 
 1. The exact current workspace tree is exported and sent to the runner (`expected_version` must match).
 2. In a fresh container the driver serves the tree on `127.0.0.1` (a static directory, or an operator-approved
-   command), waits for readiness, and launches Chromium with a fresh context: fixed viewport, locale, timezone and
-   color scheme, service workers blocked, downloads refused, no permissions.
+   command selected via optional `app_profile`, supporting `cwd`, `env`, disposable `postgres`/`redis` `services`, and prepared Python/Node dependency environments), waits for readiness, and launches Chromium with a fresh context: fixed viewport, locale, timezone and
+   color scheme, service workers blocked, downloads refused, no permissions. On command startup failures, sanitized `server_log` tails are returned alongside `failure`.
 3. The typed steps run in order. A failing step stops the run; the driver still captures a failure screenshot and a
    final snapshot.
 4. Evidence is reported back; screenshots and the optional trace become artifacts.
@@ -73,8 +73,7 @@ Screenshots (`png`/`jpeg`), an optional Playwright trace (`trace: true`) and the
 
 ## Configuration
 
-* **Image.** Build `deploy/runner/image/Containerfile` (Python harness, Node 22, Playwright 1.63 with Chromium on an
-  Ubuntu base pinned by digest), load it on the runner host and pin it by digest in `REMOTEGEAR_RUNNER_IMAGE`. The runner
+* **Image.** Build `deploy/runner/image/Containerfile` (or `deploy/runner/image/Containerfile.fullstack` for full-stack Python/Node/pgvector workflows), load it on the runner host and pin it by digest in `REMOTEGEAR_RUNNER_IMAGE`. The runner
   *observes* what the image contains (Python, Node, Playwright, Chromium); a profile whose tools are missing is reported
   `installed: false` and refused with `profile_unavailable`.
 * **Policy.** Browser runs exist only for repositories whose maintainer policy enables them:
@@ -95,6 +94,6 @@ Screenshots (`png`/`jpeg`), an optional Playwright trace (`trace: true`) and the
 
 * Chromium only; no Firefox/WebKit, mobile emulation, video, or HAR.
 * Replay-based sessions cost time proportional to history.
-* Applications that need real backend services must provide them inside the sandbox via an approved `command`, or be
+* Applications that need real backend services must provide them inside the sandbox via an approved `command` (optionally with disposable `postgres` / `redis` `services`), or be
   exercised with `mocks`.
 * Visual evidence is evidence, not proof: the page under test can render anything it likes.

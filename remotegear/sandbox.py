@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from remotegear import dep_cache
@@ -126,6 +126,7 @@ class ImageInfo:
     digest: str | None
     platform: str
     python: str
+    available_pythons: tuple[dict[str, str], ...] = ()
 
 
 def load_config_file(path: str) -> dict[str, str]:
@@ -174,6 +175,31 @@ def _engine(cfg: RunnerConfig, *args: str, timeout: float = 60, max_stdout: int 
     return run_bounded([cfg.engine, *args], env=env, timeout=timeout, max_stdout=max_stdout)
 
 
+_DISCOVER_PYTHONS_SCRIPT = (
+    "import glob,json,os,platform,shutil,subprocess\n"
+    "seen={}\n"
+    "cands=[shutil.which('python'),shutil.which('python3')]\n"
+    "for p in sorted(glob.glob('/usr/bin/python3.*')+glob.glob('/usr/local/bin/python3.*')+glob.glob('/opt/python/*/bin/python3*')):\n"
+    "    cands.append(p)\n"
+    "out=[]\n"
+    "for c in cands:\n"
+    "    if not c or not os.path.isfile(c) or not os.access(c,os.X_OK):\n"
+    "        continue\n"
+    "    rp=os.path.realpath(c)\n"
+    "    if rp in seen:\n"
+    "        continue\n"
+    "    try:\n"
+    "        r=subprocess.run([c,'-c','import platform;print(platform.python_version())'],capture_output=True,text=True,timeout=5)\n"
+    "        v=r.stdout.strip()\n"
+    "        if r.returncode==0 and v.startswith('3.'):\n"
+    "            seen[rp]=v\n"
+    "            out.append({'version':v,'path':c,'realpath':rp})\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "print(json.dumps({'default':platform.python_version(),'pythons':out}))\n"
+)
+
+
 def resolve_image(cfg: RunnerConfig) -> ImageInfo:
     result = _engine(cfg, "image", "inspect", "--format",
                      "{{.Id}}|{{.Digest}}|{{.Architecture}}|{{.Os}}|{{json .RepoDigests}}", cfg.image)
@@ -189,19 +215,69 @@ def resolve_image(cfg: RunnerConfig) -> ImageInfo:
     elif _PIN_ID.fullmatch(cfg.image)[1] != image_id.removeprefix("sha256:"):
         raise SetupError("image", "The local image does not match the pinned image ID.")
     image_id = image_id.removeprefix("sha256:")
-    cache = cfg.root / f"image-{image_id}.json"
+    cache = cfg.root / f"image-{image_id}-v2.json"
     try:
-        python = json.loads(cache.read_text())["python"]
+        cached = json.loads(cache.read_text())
+        python = cached["python"]
+        pythons = tuple(cached.get("pythons") or ())
     except (OSError, ValueError, KeyError):
         probe = _engine(cfg, "run", "--rm", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
                         "--security-opt=no-new-privileges", "--user", "65534:65534", "--entrypoint", "python", image_id,
-                        "-c", "import platform;print(platform.python_version())", timeout=60)
-        python = probe.stdout.decode().strip()
+                        "-c", _DISCOVER_PYTHONS_SCRIPT, timeout=60)
+        raw_out = probe.stdout.decode().strip()
+        try:
+            parsed = json.loads(raw_out.splitlines()[-1]) if raw_out else {}
+        except ValueError:
+            parsed = {}
+        python = str(parsed.get("default") or "")
+        pythons = tuple(
+            {"version": str(p["version"]), "path": str(p["path"])}
+            for p in (parsed.get("pythons") or [])
+            if isinstance(p, dict) and re.fullmatch(r"3\.\d+\.\d+", str(p.get("version") or "")) and isinstance(p.get("path"), str)
+        )
         if probe.returncode != 0 or not re.fullmatch(r"3\.\d+\.\d+", python):
             raise SetupError("image", "The runner image has no usable Python interpreter.")
         cfg.root.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps({"python": python}))
-    return ImageInfo(cfg.image, image_id, digest or None, f"{os_name}/{arch}", python)
+        cache.write_text(json.dumps({"python": python, "pythons": list(pythons)}))
+    return ImageInfo(cfg.image, image_id, digest or None, f"{os_name}/{arch}", python, pythons)
+
+
+def _select_python(image: ImageInfo, *, required_python: str = "", requested_python: str = "") -> tuple[str, str]:
+    """Select an approved preinstalled Python interpreter matching repository/policy requirements."""
+    from remotegear.profile import python_version_matches
+
+    candidates = list(image.available_pythons) or [{"version": image.python, "path": "python"}]
+
+    def _matches(ver: str) -> bool:
+        if required_python and not python_version_matches(ver, required_python):
+            return False
+        if requested_python:
+            req = requested_python.strip()
+            if req and req != "auto":
+                spec = f"=={req}.*" if re.fullmatch(r"3\.\d+", req) else (f"=={req}" if re.fullmatch(r"3\.\d+\.\d+", req) else req)
+                if not python_version_matches(ver, spec):
+                    return False
+        return True
+
+    matching = [c for c in candidates if _matches(c["version"])]
+    if not matching:
+        available = [c["version"] for c in candidates]
+        raise SetupError(
+            "runtime_incompatible",
+            f"No preinstalled Python interpreter satisfies required='{required_python or 'any'}' "
+            f"requested='{requested_python or 'default'}' (available: {', '.join(available)}).",
+            {
+                "required_python": required_python or None,
+                "requested_python": requested_python or None,
+                "available_pythons": candidates,
+            },
+        )
+    # Prefer the image default when it matches; otherwise pick the highest matching preinstalled version.
+    for c in matching:
+        if c["version"] == image.python:
+            return c["version"], c["path"]
+    best = max(matching, key=lambda c: tuple(int(x) for x in c["version"].split(".")[:3]))
+    return best["version"], best["path"]
 
 
 def _write(path: Path, data: bytes | str, mode: int = 0o644) -> None:
@@ -457,15 +533,46 @@ def _run_container(cfg: RunnerConfig, name: str, args: list[str], timeout: float
     return result, round(time.monotonic() - started, 3)
 
 
-def _prepare(cfg: RunnerConfig, job_id: str, image: ImageInfo, requirements: str, job_dir: Path):
+def _oom_from_outcome(result) -> bool:
+    stderr = result.stderr_tail.decode("utf-8", "replace").lower() if getattr(result, "stderr_tail", None) else ""
+    return getattr(result, "returncode", None) in (137, -9) or "oom" in stderr or "out of memory" in stderr
+
+
+def _prepare(
+    cfg: RunnerConfig,
+    job_id: str,
+    image: ImageInfo,
+    requirements: str,
+    job_dir: Path,
+    *,
+    python_exe: str = "python",
+    python_ver: str = "",
+    only_binary: bool = True,
+    allowed_sdist_packages: tuple[str, ...] | list[str] = (),
+    sdist_build_requirements: str = "",
+    manager: str = "auto",
+    require_pytest: bool = True,
+    cache_key: str = "",
+    spec_sha: str = "",
+    manifest_identity: dict | None = None,
+):
     def build(tmp: Path) -> dict:
-        sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "preparing_dependencies", "message": "Preparing dependency environment"}) + "\n")
+        sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "preparing_dependencies", "message": "Preparing Python dependency environment"}) + "\n")
         sys.stderr.flush()
         prep = job_dir / "prep"
         prep.mkdir(mode=0o755)
         os.chmod(prep, 0o755)
         _write(prep / "requirements.txt", requirements)
-        _write(prep / "job.json", json.dumps({"timeout": cfg.prep_timeout}))
+        if sdist_build_requirements:
+            _write(prep / "sdist-build-requirements.txt", sdist_build_requirements)
+        _write(prep / "job.json", json.dumps({
+            "timeout": cfg.prep_timeout,
+            "python_executable": python_exe,
+            "only_binary": bool(only_binary),
+            "allowed_sdist_packages": list(allowed_sdist_packages),
+            "manager": manager,
+            "require_pytest": bool(require_pytest),
+        }))
         _write(prep / "harness.py", Path(__file__).with_name("harness.py").read_bytes())
         env = {"PIP_INDEX_URL": cfg.pip_index_url} if cfg.pip_index_url else {}
         allowed_hosts = {"pypi.org", "files.pythonhosted.org"}
@@ -484,18 +591,50 @@ def _prepare(cfg: RunnerConfig, job_id: str, image: ImageInfo, requirements: str
                                    tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
                                    command=[f"{INPUT_DIR}/harness.py", "prep"])
             with _EgressAllowlistProxy(proxy_dir / "egress.sock", frozenset(allowed_hosts)):
-                result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
+                result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90, max_stdout=MAX_ARTIFACT_REPORT_BYTES)
         report = _parse_report(result.stdout)
         if result.timed_out or report is None or report.get("exit") != 0:
-            raise dep_cache.EnvPreparationError(
-                "Dependency preparation failed.",
-                {"exit": (report or {}).get("exit"), "timed_out": bool(result.timed_out or (report or {}).get("timed_out")),
-                 "output_tail": str((report or {}).get("output_tail", result.stderr_tail.decode("utf-8", "replace")))[-2048:]})
-        return {"python": report.get("python"), "machine": report.get("machine")}
+            oom_killed = _oom_from_outcome(result)
+            eng_err = result.stderr_tail.decode("utf-8", "replace")
+            rep_tail = str((report or {}).get("output_tail") or "")
+            raw_tail = rep_tail or eng_err
+            log_obj = (report or {}).get("log")
+            if not isinstance(log_obj, dict) and raw_tail:
+                log_obj = {"head": raw_tail[:4096], "tail": raw_tail[-8192:], "total_bytes": len(raw_tail.encode("utf-8", "replace")), "truncated": False}
+            detail = {
+                "exit": (report or {}).get("exit", result.returncode),
+                "timed_out": bool(result.timed_out or (report or {}).get("timed_out")),
+                "oom_killed": oom_killed,
+                "resource_exhausted": bool(oom_killed or "no space left on device" in (raw_tail + eng_err).lower()),
+                "phase": (report or {}).get("phase") or "preparing_python_dependencies",
+                "command": (report or {}).get("command") or [],
+                "python": (report or {}).get("python") or python_ver or image.python,
+                "interpreter_path": (report or {}).get("interpreter_path") or python_exe,
+                "manager": (report or {}).get("manager") or manager,
+                "cache_key": cache_key,
+                "requirements_sha256": spec_sha,
+                "manifest_identity": manifest_identity or {},
+                "error_summary": (report or {}).get("error_summary") or "",
+                "output_tail": raw_tail[-4096:],
+                **({"log": log_obj} if isinstance(log_obj, dict) else {}),
+                **({"artifacts": report["artifacts"]} if isinstance((report or {}).get("artifacts"), list) else {}),
+            }
+            msg = "Dependency preparation timed out." if detail["timed_out"] else (
+                "Dependency preparation exceeded memory/resource limits." if detail["resource_exhausted"]
+                else "Dependency preparation failed."
+            )
+            raise dep_cache.EnvPreparationError(msg, detail)
+        return {
+            "python": report.get("python"),
+            "interpreter_path": report.get("interpreter_path") or python_exe,
+            "manager": report.get("manager") or manager,
+            "machine": report.get("machine"),
+        }
     return build
 
 
-def _prepare_node(cfg: RunnerConfig, job_id: str, image: ImageInfo, node_deps: dict, job_dir: Path):
+def _prepare_node(cfg: RunnerConfig, job_id: str, image: ImageInfo, node_deps: dict, job_dir: Path,
+                  *, cache_key: str = "", spec_sha: str = ""):
     def build(tmp: Path) -> dict:
         sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "preparing_dependencies", "message": f"Preparing {node_deps['manager']} dependency environment"}) + "\n")
         sys.stderr.flush()
@@ -523,13 +662,34 @@ def _prepare_node(cfg: RunnerConfig, job_id: str, image: ImageInfo, node_deps: d
                                    tmpfs=[f"/tmp:rw,nosuid,nodev,exec,size={cfg.tmp_mib * 2}m"],
                                    command=[f"{INPUT_DIR}/harness.py", "prep-node"])
             with _EgressAllowlistProxy(proxy_dir / "egress.sock", frozenset(allowed_hosts)):
-                result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90)
+                result, _ = _run_container(cfg, name, args, cfg.prep_timeout + 90, max_stdout=MAX_ARTIFACT_REPORT_BYTES)
         report = _parse_report(result.stdout)
         if result.timed_out or report is None or report.get("exit") != 0:
+            oom_killed = _oom_from_outcome(result)
+            eng_err = result.stderr_tail.decode("utf-8", "replace")
+            rep_tail = str((report or {}).get("output_tail") or "")
+            raw_tail = rep_tail or eng_err
+            log_obj = (report or {}).get("log")
+            if not isinstance(log_obj, dict) and raw_tail:
+                log_obj = {"head": raw_tail[:4096], "tail": raw_tail[-8192:], "total_bytes": len(raw_tail.encode("utf-8", "replace")), "truncated": False}
+            detail = {
+                "exit": (report or {}).get("exit", result.returncode),
+                "timed_out": bool(result.timed_out or (report or {}).get("timed_out")),
+                "oom_killed": oom_killed,
+                "resource_exhausted": bool(oom_killed or "no space left on device" in (raw_tail + eng_err).lower()),
+                "phase": (report or {}).get("phase") or "preparing_node_dependencies",
+                "command": (report or {}).get("command") or [],
+                "manager": node_deps["manager"],
+                "cache_key": cache_key,
+                "requirements_sha256": spec_sha,
+                "error_summary": (report or {}).get("error_summary") or "",
+                "output_tail": raw_tail[-4096:],
+                **({"log": log_obj} if isinstance(log_obj, dict) else {}),
+                **({"artifacts": report["artifacts"]} if isinstance((report or {}).get("artifacts"), list) else {}),
+            }
             raise dep_cache.EnvPreparationError(
                 f"Node ({node_deps['manager']}) dependency preparation failed.",
-                {"exit": (report or {}).get("exit"), "timed_out": bool(result.timed_out or (report or {}).get("timed_out")),
-                 "output_tail": str((report or {}).get("output_tail", result.stderr_tail.decode("utf-8", "replace")))[-2048:]})
+                detail)
         return {"node": report.get("node"), "manager": node_deps["manager"], "machine": report.get("machine")}
     return build
 
@@ -586,20 +746,152 @@ def read_job(stream, cfg: RunnerConfig, source: Path) -> dict:
 def _validate_node_deps_header(raw: object) -> dict | None:
     if raw is None:
         return None
-    from remotegear.profile import validate_node_deps_spec
+    from remotegear.profile import validate_node_deps_spec, validate_repo_path
     if not isinstance(raw, dict):
         raise ProfileError("Invalid node_deps specification.")
-    return validate_node_deps_spec(
+    spec = validate_node_deps_spec(
         raw.get("manager", ""),
         raw.get("package_json", ""),
         raw.get("lockfile", ""),
         registry_url=raw.get("registry_url"),
         allow_lifecycle_scripts=bool(raw.get("allow_lifecycle_scripts", False)),
     )
+    subdir = raw.get("subdir")
+    if subdir not in (None, "", "."):
+        spec["subdir"] = validate_repo_path(subdir)
+    return spec
+
+
+def _validate_python_deps_header(raw: object) -> dict | None:
+    from remotegear.profile import validate_sdist_package_list
+
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ProfileError("Invalid python_deps specification.")
+    source = raw.get("source", "policy")
+    if source not in {"policy", "repo"}:
+        raise ProfileError("python_deps.source must be 'policy' or 'repo'.")
+    manager = raw.get("manager", "auto")
+    if manager not in {"auto", "pip", "uv"}:
+        raise ProfileError("python_deps.manager must be 'auto', 'pip', or 'uv'.")
+    groups = raw.get("groups") or []
+    extras = raw.get("extras") or []
+    if not isinstance(groups, list) or any(not isinstance(g, str) or not g.strip() for g in groups):
+        raise ProfileError("Invalid python_deps.groups.")
+    if not isinstance(extras, list) or any(not isinstance(e, str) or not e.strip() for e in extras):
+        raise ProfileError("Invalid python_deps.extras.")
+    allow_sdist = bool(raw.get("allow_source_distributions", False))
+    sdist_pkgs = validate_sdist_package_list(raw.get("allowed_sdist_packages"))
+    if sdist_pkgs and not allow_sdist:
+        raise ProfileError("python_deps.allowed_sdist_packages requires allow_source_distributions=true.")
+    if "only_binary" in raw:
+        only_bin = bool(raw["only_binary"])
+        if not only_bin and not allow_sdist:
+            raise ProfileError("python_deps.only_binary=false requires allow_source_distributions=true.")
+    else:
+        only_bin = not allow_sdist
+    py_ver = raw.get("python_version")
+    if py_ver is not None and (not isinstance(py_ver, str) or len(py_ver) > 40):
+        raise ProfileError("Invalid python_deps.python_version.")
+    req_py = raw.get("requires_python")
+    if req_py is not None and (not isinstance(req_py, str) or len(req_py) > 64):
+        raise ProfileError("Invalid python_deps.requires_python.")
+    build_req_sha = str(raw.get("build_requirements_sha256") or "")
+    sdist_reqs = ""
+    if not only_bin:
+        sdist_reqs = validate_requirements(
+            raw.get("sdist_build_requirements"), require_pytest=False, require_hashes=True,
+        )
+    return {
+        "source": source,
+        "kind": str(raw.get("kind") or ("uv_lock" if source == "repo" else "requirements")),
+        "groups": [g.strip() for g in groups],
+        "extras": [e.strip() for e in extras],
+        "only_binary": only_bin,
+        "allow_source_distributions": allow_sdist,
+        "allowed_sdist_packages": list(sdist_pkgs),
+        "manager": manager,
+        "python_version": py_ver.strip() if isinstance(py_ver, str) and py_ver.strip() else None,
+        "requires_python": req_py.strip() if isinstance(req_py, str) and req_py.strip() else "",
+        "require_pytest": bool(raw.get("require_pytest", True)),
+        "build_requirements_sha256": build_req_sha,
+        "sdist_build_requirements": sdist_reqs,
+        "sha256": str(raw.get("sha256") or ""),
+    }
+
+
+def _extract_repo_uv_lock_deps(source_tar: Path, pd_cfg: dict, *, pip_index_url: str | None = None) -> dict:
+    """Safely extract ONLY pyproject.toml and uv.lock from source.tar (regular files, bounded) and validate."""
+    import tarfile
+    from remotegear.profile import MAX_PYTHON_LOCKFILE_BYTES, MAX_REQUIREMENT_BYTES, validate_uv_lock_spec
+
+    wanted = {"pyproject.toml": MAX_REQUIREMENT_BYTES, "uv.lock": MAX_PYTHON_LOCKFILE_BYTES}
+    found: dict[str, str] = {}
+    with tarfile.open(source_tar, "r:*") as tf:
+        for member in tf:
+            norm = member.name.lstrip("./")
+            if norm not in wanted:
+                continue
+            if not member.isreg() or member.issym() or member.islnk():
+                raise SetupError("validation", f"'{norm}' in source archive must be a regular file.")
+            if member.size > wanted[norm]:
+                raise SetupError("validation", f"'{norm}' exceeds the size limit.")
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            raw_bytes = fh.read(wanted[norm] + 1)
+            if len(raw_bytes) > wanted[norm]:
+                raise SetupError("validation", f"'{norm}' exceeds the size limit.")
+            try:
+                found[norm] = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise SetupError("validation", f"'{norm}' is not valid UTF-8.") from exc
+            if len(found) == 2:
+                break
+    if "pyproject.toml" not in found or "uv.lock" not in found:
+        raise SetupError("validation", "Repository python-deps source='repo' requires both pyproject.toml and uv.lock in the workspace tree.")
+    try:
+        return validate_uv_lock_spec(
+            found["pyproject.toml"],
+            found["uv.lock"],
+            groups=tuple(pd_cfg.get("groups") or ()),
+            extras=tuple(pd_cfg.get("extras") or ()),
+            only_binary=pd_cfg.get("only_binary"),
+            allow_source_distributions=bool(pd_cfg.get("allow_source_distributions", False)),
+            allowed_sdist_packages=tuple(pd_cfg.get("allowed_sdist_packages") or ()),
+            manager=pd_cfg.get("manager", "auto"),
+            python_version=pd_cfg.get("python_version"),
+            pip_index_url=pip_index_url,
+            require_pytest=bool(pd_cfg.get("require_pytest", True)),
+        )
+    except ProfileError as exc:
+        raise SetupError("validation", str(exc)) from exc
+
+
+_BUILD_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{32,64}$")
+
+
+def _validate_build_cache_fields(header: dict, job: dict) -> None:
+    bck = header.get("build_cache_key")
+    if bck is not None:
+        if not isinstance(bck, str) or not _BUILD_CACHE_KEY_RE.fullmatch(bck):
+            raise ProfileError("Invalid build_cache_key.")
+        job["build_cache_key"] = bck
+        job["reset_build_cache"] = bool(header.get("reset_build_cache", False))
 
 
 def validate_header(cfg: RunnerConfig, header: object) -> dict:
     """Re-validate a job from scratch: the runner never trusts that the control plane already did."""
+    from remotegear.profile import (
+        MAX_EXEC_STEPS,
+        validate_argv_list,
+        validate_env_vars,
+        validate_pytest_extra_args,
+        validate_repo_path,
+        validate_service_env_aliases,
+        validate_services,
+    )
     try:
         if not isinstance(header, dict) or header.get("schema") != SCHEMA:
             raise ProfileError("Unsupported job schema.")
@@ -612,6 +904,22 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
         if type(timeout) is not int or not 1 <= timeout <= cfg.max_timeout:
             raise ProfileError("Timeout is outside the runner limit.")
         job = {"job_id": header["job_id"], "repo": header["repo"], "timeout": timeout, "profile": spec.name, "kind": spec.kind}
+        _validate_build_cache_fields(header, job)
+        job["reset_dep_cache"] = bool(header.get("reset_dep_cache", False))
+        job["python_deps"] = _validate_python_deps_header(header.get("python_deps"))
+        raw_pcfg = header.get("profile_cfg")
+        if isinstance(raw_pcfg, dict):
+            cleaned_pcfg: dict = {}
+            if isinstance(raw_pcfg.get("tool"), str) and raw_pcfg["tool"] in {"mypy", "ty", "pyright", "ruff"}:
+                cleaned_pcfg["tool"] = raw_pcfg["tool"]
+            if "argv" in raw_pcfg and raw_pcfg["argv"]:
+                cleaned_pcfg["argv"] = list(validate_argv_list(raw_pcfg["argv"]))
+            if "needs_env" in raw_pcfg:
+                cleaned_pcfg["needs_env"] = bool(raw_pcfg["needs_env"])
+            if spec.kind == "builder" and "verify_import" in raw_pcfg:
+                from remotegear.profile import validate_build_import
+                cleaned_pcfg["verify_import"] = validate_build_import(raw_pcfg["verify_import"])
+            job["profile_cfg"] = cleaned_pcfg
         if spec.kind == "browser":
             try:
                 job["serve"] = browser_spec.validate_serve(header.get("serve"))
@@ -620,7 +928,7 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                 raise ProfileError(str(exc)) from exc
             req = header.get("requirements")
             if req:
-                job["requirements"] = validate_requirements(req)
+                job["requirements"] = validate_requirements(req, require_pytest=False)
             return job
         dirs = header.get("test_dirs")
         if not isinstance(dirs, list) or not dirs or not all(isinstance(d, str) for d in dirs):
@@ -629,9 +937,11 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
             job["selectors"] = validate_node_selectors(header.get("selectors"), tuple(dirs))
             job["requirements"], job["overlay_paths"] = "", ()
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
+            cwd = header.get("cwd", ".")
+            job["cwd"] = "." if cwd in (None, "", ".") else validate_repo_path(cwd)
             return job
         if spec.kind == "playwright_spec":
-            from remotegear.profile import PLAYWRIGHT_CONFIG_NAMES, validate_playwright_spec_selectors, validate_repo_path
+            from remotegear.profile import PLAYWRIGHT_CONFIG_NAMES, validate_playwright_spec_selectors
             pw_cfg = header.get("playwright_spec") if isinstance(header.get("playwright_spec"), dict) else {}
             selected, parsed = validate_playwright_spec_selectors(
                 header.get("selectors"),
@@ -649,24 +959,49 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                 "parsed_selectors": parsed,
             }
             req = header.get("requirements")
-            job["requirements"] = validate_requirements(req) if req else ""
+            job["requirements"] = validate_requirements(req, require_pytest=False) if req else ""
+            job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
             job["overlay_paths"] = ()
             return job
         if spec.kind in ("linter", "typechecker", "builder", "c_test", "syntax", "docs_validate"):
             from remotegear.profile import validate_path_selectors
             job["selectors"] = validate_path_selectors(header.get("selectors"))
             req = header.get("requirements")
-            job["requirements"] = validate_requirements(req) if req else ""
+            job["requirements"] = validate_requirements(req, require_pytest=False) if req else ""
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
-            if job["requirements"] and job["node_deps"]:
-                raise ProfileError("A single run cannot mount both Python requirements and Node dependencies simultaneously.")
+            cwd = header.get("cwd", ".")
+            job["cwd"] = "." if cwd in (None, "", ".") else validate_repo_path(cwd)
+            job["env"] = validate_env_vars(header.get("env"), allow_unlisted=True)
             job["overlay_paths"] = ()
             return job
         if spec.kind in ("repo_task", "sandbox_exec"):
-            from remotegear.profile import MAX_INLINE_SCRIPT_BYTES, validate_argv_list, validate_repo_path
+            from remotegear.profile import MAX_INLINE_SCRIPT_BYTES
             job["argv"] = list(validate_argv_list(header.get("argv")))
             cwd = header.get("cwd", ".")
-            job["cwd"] = "." if cwd in {"", "."} else validate_repo_path(cwd)
+            job["cwd"] = "." if cwd in (None, "", ".") else validate_repo_path(cwd)
+            job["env"] = validate_env_vars(header.get("env"), allow_unlisted=True)
+            job["services"] = list(validate_services(header.get("services")))
+            job["service_env_aliases"] = validate_service_env_aliases(header.get("service_env_aliases"))
+            raw_steps = header.get("steps")
+            if raw_steps is not None:
+                if not isinstance(raw_steps, list) or len(raw_steps) > MAX_EXEC_STEPS:
+                    raise ProfileError(f"steps must be a list of at most {MAX_EXEC_STEPS} entries.")
+                cleaned_steps = []
+                for idx, st in enumerate(raw_steps):
+                    if not isinstance(st, dict):
+                        raise ProfileError(f"steps[{idx}] must be an object.")
+                    st_argv = list(validate_argv_list(st.get("argv")))
+                    st_cwd = st.get("cwd", job["cwd"])
+                    st_cwd_clean = "." if st_cwd in (None, "", ".") else validate_repo_path(st_cwd)
+                    st_env = validate_env_vars(st.get("env"), allow_unlisted=True)
+                    cleaned_steps.append({
+                        "name": str(st.get("name") or f"step-{idx + 1}")[:64],
+                        "argv": st_argv,
+                        "cwd": st_cwd_clean,
+                        "env": st_env,
+                        "continue_on_error": bool(st.get("continue_on_error", False)),
+                    })
+                job["steps"] = cleaned_steps
             if spec.kind == "repo_task":
                 tname = header.get("task_name")
                 if not isinstance(tname, str) or not tname:
@@ -686,15 +1021,20 @@ def validate_header(cfg: RunnerConfig, header: object) -> dict:
                         raise ProfileError("Invalid inline script in sandbox-exec header.")
                     job["script"] = script
             req = header.get("requirements")
-            job["requirements"] = validate_requirements(req) if req else ""
+            job["requirements"] = validate_requirements(req, require_pytest=False) if req else ""
             job["node_deps"] = _validate_node_deps_header(header.get("node_deps"))
-            if job["requirements"] and job["node_deps"]:
-                raise ProfileError("A single run cannot mount both Python requirements and Node dependencies simultaneously.")
             job["selectors"] = ()
             job["overlay_paths"] = ()
             return job
         selectors = validate_selectors(header.get("selectors"), tuple(dirs))
-        requirements = validate_requirements(header.get("requirements"))
+        extra_args = validate_pytest_extra_args(header.get("extra_args"))
+        job["extra_args"] = list(extra_args)
+        job["env"] = validate_env_vars(header.get("env"), allow_unlisted=True) if header.get("env") else {}
+        req_raw = header.get("requirements")
+        if job["python_deps"] and job["python_deps"].get("source") == "repo" and not req_raw:
+            requirements = ""
+        else:
+            requirements = validate_requirements(req_raw)
         overlay = header.get("overlay_paths", [])
         if not isinstance(overlay, list) or len(overlay) > 20:
             raise ProfileError("Invalid overlay path list.")
@@ -711,10 +1051,14 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
     os.chmod(run, 0o755)
     os.replace(source, run / "source.tar")
     os.chmod(run / "source.tar", 0o644)
-    argv = build_argv(job["selectors"])
-    _write(run / "job.json", json.dumps({"argv": argv, "selectors": list(job["selectors"]), "overlay_paths": list(job["overlay_paths"]),
-                                         "timeout": job["timeout"],
-                                         "limits": {"files": 200000, "bytes": cfg.work_mib * _MIB}}))
+    argv = build_argv(job["selectors"], extra_args=tuple(job.get("extra_args") or ()))
+    job_spec = {
+        "argv": argv, "selectors": list(job["selectors"]), "overlay_paths": list(job["overlay_paths"]),
+        "timeout": job["timeout"], "limits": {"files": 200000, "bytes": cfg.work_mib * _MIB},
+        **({"python_executable": job["python_executable"]} if job.get("python_executable") else {}),
+        **({"env": dict(job["env"])} if job.get("env") else {}),
+    }
+    _write(run / "job.json", json.dumps(job_spec))
     for name in ("harness.py", "pytest_report.py"):
         _write(run / name, Path(__file__).with_name(name).read_bytes())
     eff = _effective_limits(cfg, job)
@@ -736,12 +1080,13 @@ def _run_job(cfg: RunnerConfig, job: dict, image: ImageInfo, env: dep_cache.EnvH
     result["report"] = _parse_report(outcome.stdout)
 
 
-_TOOLS_PROBE_VERSION = 2
+_TOOLS_PROBE_VERSION = 4
 _KNOWN_TOOL_KEYS = frozenset({
-    "python", "ruff", "mypy", "python-build",
+    "python", "ruff", "mypy", "ty", "pyright", "uv", "python-build",
     "node", "npm", "npx", "pnpm", "eslint", "tsc",
     "playwright", "playwright-test", "chromium",
     "cmake", "make", "ctest", "compiler", "clang",
+    "postgres", "pgvector", "redis", "poppler",
 })
 
 _TOOLS_SCRIPT = (
@@ -749,6 +1094,9 @@ _TOOLS_SCRIPT = (
     "out={'python':True}\n"
     "out['ruff']=bool(shutil.which('ruff') or importlib.util.find_spec('ruff'))\n"
     "out['mypy']=bool(shutil.which('mypy') or importlib.util.find_spec('mypy'))\n"
+    "out['ty']=bool(shutil.which('ty') or importlib.util.find_spec('ty'))\n"
+    "out['pyright']=bool(shutil.which('pyright') or importlib.util.find_spec('pyright'))\n"
+    "out['uv']=bool(shutil.which('uv'))\n"
     "out['python-build']=bool(importlib.util.find_spec('build'))\n"
     "out['node']=bool(shutil.which('node'))\n"
     "out['npm']=bool(shutil.which('npm'))\n"
@@ -764,6 +1112,10 @@ _TOOLS_SCRIPT = (
     "out['ctest']=bool(shutil.which('ctest'))\n"
     "out['compiler']=bool(shutil.which('gcc') or shutil.which('clang') or shutil.which('cc'))\n"
     "out['clang']=bool(shutil.which('clang'))\n"
+    "out['postgres']=bool(shutil.which('initdb') or glob.glob('/usr/lib/postgresql/*/bin/initdb'))\n"
+    "out['pgvector']=bool(glob.glob('/usr/share/postgresql/*/extension/vector.control'))\n"
+    "out['redis']=bool(shutil.which('redis-server'))\n"
+    "out['poppler']=bool(shutil.which('pdftoppm') or shutil.which('pdftotext'))\n"
     "print(json.dumps(out))\n")
 
 
@@ -807,25 +1159,124 @@ def profile_availability(tools: dict) -> dict:
     return result
 
 
+_BUILD_CACHE_MAX_ENTRY_BYTES = 512 * _MIB
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root_dir, _dirs, files in os.walk(path, followlinks=False):
+        for fname in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root_dir, fname)).st_size
+    return total
+
+
+def _rmtree_cache_dir(cfg: RunnerConfig, target: Path) -> None:
+    """Remove a build-cache directory, including files owned by rootless container subuids."""
+    if not target.exists() and not target.is_symlink():
+        return
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return
+    shutil.rmtree(target, ignore_errors=True)
+    if target.exists():
+        with contextlib.suppress(Exception):
+            _engine(cfg, "unshare", "rm", "-rf", str(target), timeout=30)
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def _prepare_build_cache_dir(cfg: RunnerConfig, job: dict) -> Path | None:
+    key = job.get("build_cache_key")
+    if not key:
+        return None
+    _sweep_build_caches(cfg, keep=frozenset({key}))
+    cache_root = cfg.root / "work-caches"
+    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(cache_root, 0o700)
+    target = cache_root / key
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+    if job.get("reset_build_cache") and target.exists():
+        _rmtree_cache_dir(cfg, target)
+    target.mkdir(parents=True, exist_ok=True, mode=0o777)
+    with contextlib.suppress(OSError):
+        os.chmod(target, 0o777)
+        os.utime(target)
+    return target
+
+
+def _prune_oversized_build_cache(cfg: RunnerConfig, target: Path | None) -> None:
+    if target is None or not target.is_dir():
+        return
+    with contextlib.suppress(OSError):
+        if _dir_size_bytes(target) > _BUILD_CACHE_MAX_ENTRY_BYTES:
+            _rmtree_cache_dir(cfg, target)
+
+
+def _sweep_build_caches(cfg: RunnerConfig, *, keep: frozenset[str] = frozenset()) -> int:
+    cache_root = cfg.root / "work-caches"
+    if not cache_root.is_dir():
+        return 0
+    now = time.time()
+    ttl = cfg.env_ttl_days * 86400
+    budget_bytes = min(2 * 1024 * _MIB, max(256 * _MIB, cfg.env_budget_bytes // 2))
+    removed = 0
+    survivors: list[tuple[float, int, Path]] = []
+    for entry in list(cache_root.iterdir()):
+        if entry.is_symlink():
+            entry.unlink(missing_ok=True)
+            removed += 1
+            continue
+        if not entry.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            mtime = entry.stat().st_mtime
+            if entry.name not in keep and now - mtime > ttl:
+                _rmtree_cache_dir(cfg, entry)
+                removed += 1
+                continue
+            survivors.append((mtime, _dir_size_bytes(entry), entry))
+    total = sum(sz for _, sz, _ in survivors)
+    if total > budget_bytes:
+        for _mtime, sz, entry in sorted(survivors, key=lambda item: item[0]):
+            if total <= budget_bytes:
+                break
+            if entry.name in keep:
+                continue
+            _rmtree_cache_dir(cfg, entry)
+            total -= sz
+            removed += 1
+    return removed
+
+
 def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job_dir: Path, result: dict,
-               env: dep_cache.EnvHandle | None = None) -> None:
-    """Node and browser jobs: no network, only the validated invocation over the source tar (with optional env mount)."""
+               env: dep_cache.EnvHandle | None = None, node_env: dep_cache.EnvHandle | None = None) -> None:
+    """Node, browser, task, and command jobs: no network, only the validated invocation over the source tar."""
     run = job_dir / "run"
     run.mkdir(mode=0o755)
     os.chmod(run, 0o755)
     os.replace(source, run / "source.tar")
     os.chmod(run / "source.tar", 0o644)
     limits = {"files": 200000, "bytes": cfg.work_mib * _MIB}
+    node_subdir = (job.get("node_deps") or {}).get("subdir") if isinstance(job.get("node_deps"), dict) else None
+    py_exe = job.get("python_executable")
     if job["kind"] == "browser":
-        spec = {"kind": "browser", "timeout": job["timeout"], "limits": limits, "serve": job["serve"], "scenario": job["scenario"]}
+        serve = dict(job["serve"])
+        if py_exe:
+            serve["python_executable"] = py_exe
+        spec = {"kind": "browser", "timeout": job["timeout"], "limits": limits, "serve": serve, "scenario": job["scenario"]}
         scripts, command, ceiling = ("harness.py", "browser_driver.py", "browser_spec.py"), [f"{INPUT_DIR}/browser_driver.py"], MAX_ARTIFACT_REPORT_BYTES
     elif job["kind"] == "node_test":
         spec = {"kind": "node_test", "argv": build_node_argv(job["selectors"]), "selectors": list(job["selectors"]), "timeout": job["timeout"],
-                "limits": limits}
+                "cwd": job.get("cwd", "."), "node_deps_subdir": node_subdir, "limits": limits}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     elif job["kind"] == "playwright_spec":
         spec = {"kind": "playwright_spec", "profile": job["profile"], "timeout": job["timeout"], "limits": limits,
-                "selectors": list(job.get("selectors") or ()), "playwright_spec": job.get("playwright_spec", {})}
+                "selectors": list(job.get("selectors") or ()), "playwright_spec": job.get("playwright_spec", {}),
+                "node_deps_subdir": node_subdir,
+                **({"python_executable": py_exe} if py_exe else {})}
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     elif job["kind"] == "syntax":
         spec = {"kind": "syntax", "profile": job["profile"], "selectors": list(job.get("selectors") or ()),
@@ -837,7 +1288,12 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
         scripts, command, ceiling = ("harness.py", "docs_validate.py"), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     elif job["kind"] in {"repo_task", "sandbox_exec"}:
         spec = {"kind": job["kind"], "profile": job["profile"], "argv": list(job["argv"]), "cwd": job.get("cwd", "."),
-                "timeout": job["timeout"], "limits": limits}
+                "env": dict(job.get("env") or {}), "services": list(job.get("services") or ()),
+                "service_env_aliases": dict(job.get("service_env_aliases") or {}),
+                "node_deps_subdir": node_subdir, "timeout": job["timeout"], "limits": limits,
+                **({"python_executable": py_exe} if py_exe else {})}
+        if job.get("steps"):
+            spec["steps"] = list(job["steps"])
         if job.get("task_name"):
             spec["task_name"] = job["task_name"]
         if job.get("script"):
@@ -846,9 +1302,15 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     else:
         from remotegear.profile import build_profile_argv
-        argv = build_profile_argv(job["profile"], tuple(job.get("selectors") or ()))
+        argv = build_profile_argv(job["profile"], tuple(job.get("selectors") or ()), prof_cfg=job.get("profile_cfg"))
         spec = {"kind": job["kind"], "profile": job["profile"], "argv": argv, "selectors": list(job.get("selectors") or ()),
-                "timeout": job["timeout"], "limits": limits}
+                "cwd": job.get("cwd", "."), "env": dict(job.get("env") or {}),
+                "node_deps_subdir": node_subdir, "timeout": job["timeout"], "limits": limits,
+                **({"python_executable": py_exe} if py_exe else {})}
+        if job["kind"] == "builder":
+            profile_cfg = job.get("profile_cfg") or {}
+            spec["verify_import"] = profile_cfg.get("verify_import")
+            spec["default_build_command"] = not profile_cfg.get("argv")
         scripts, command, ceiling = ("harness.py",), [f"{INPUT_DIR}/harness.py", "test"], MAX_REPORT_BYTES
     _write(run / "job.json", json.dumps(spec))
     for name in scripts:
@@ -858,6 +1320,12 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
     mounts = [f"{run}:{INPUT_DIR}:ro"]
     if env is not None:
         mounts.append(f"{env.path}:{ENV_DIR}:ro")
+    if node_env is not None:
+        node_mount = "/opt/node_env" if env is not None else ENV_DIR
+        mounts.append(f"{node_env.path}:{node_mount}:ro")
+    build_cache_dir = _prepare_build_cache_dir(cfg, job)
+    if build_cache_dir is not None:
+        mounts.append(f"{build_cache_dir}:/tmp/build-cache:rw,nosuid,nodev,noexec")
     args = _container_args(
         cfg, name, image, test=True, workspace=job_dir.name, mounts=mounts, timeout=job["timeout"] + 60,
         memory_mib=eff["memory_mib"], cpus=eff["cpus"], pids=eff["pids"], env={},
@@ -865,7 +1333,10 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
                f"{WORK_DIR}:rw,nosuid,nodev,exec,size={eff['work_mib']}m"], command=command)
     sys.stderr.write(PROGRESS_PREFIX + json.dumps({"type": "phase", "phase": "provisioning", "message": "Provisioning sandbox container"}) + "\n")
     sys.stderr.flush()
-    outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
+    try:
+        outcome, seconds = _run_container(cfg, name, args, job["timeout"] + 90, max_stdout=ceiling)
+    finally:
+        _prune_oversized_build_cache(cfg, build_cache_dir)
     result["sandbox"] = {
         "engine_exit_code": outcome.returncode, "timed_out": outcome.timed_out, "output_overflow": outcome.overflowed,
         "container_seconds": seconds, "engine_stderr_tail": outcome.stderr_tail.decode("utf-8", "replace")[-1024:],
@@ -875,75 +1346,212 @@ def _run_plain(cfg: RunnerConfig, job: dict, image: ImageInfo, source: Path, job
     result["report"] = _parse_report(outcome.stdout)
 
 
+def _execution_contract_digest(cfg: RunnerConfig) -> str:
+    digest = hashlib.sha256(json.dumps(asdict(cfg), sort_keys=True, default=str).encode())
+    for name in ("sandbox.py", "harness.py", "profile.py", "dep_cache.py", "browser_driver.py", "browser_spec.py"):
+        digest.update(hashlib.sha256(Path(__file__).with_name(name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def execute(cfg: RunnerConfig, job: dict, source: Path, job_dir: Path) -> dict:
     image = resolve_image(cfg)
     reap_orphan_containers(cfg)
     _sweep_active(cfg)
     tools = image_tools(cfg, image)
+    prof_cfg = job.get("profile_cfg") or {}
     needed = REGISTRY[job["profile"]].tools
     if job.get("node_deps") and job["profile"] in {"node-lint", "node-typecheck"}:
         # When locked node_deps are prepared, eslint/tsc can be supplied from /opt/env/node_modules/.bin.
         needed = tuple(t for t in needed if t not in {"eslint", "tsc"})
+    if job["profile"] == "python-typecheck":
+        tool = prof_cfg.get("tool", "mypy")
+        if prof_cfg.get("needs_env") and (job.get("requirements") or job.get("python_deps")):
+            needed = ("python",)
+        elif tool in {"ty", "pyright", "mypy"}:
+            needed = ("python", tool)
+    elif job["profile"] == "python-lint" and prof_cfg.get("needs_env") and (job.get("requirements") or job.get("python_deps")):
+        needed = ("python",)
     if not all(tools.get(t) for t in needed):
         raise SetupError("profile_unavailable", f"The runner image lacks the tools profile '{job['profile']}' needs.",
                          {"missing_tools": [t for t in needed if not tools.get(t)]})
+    req_services = list(job.get("services") or ())
+    if job["kind"] == "browser" and isinstance(job.get("serve"), dict):
+        req_services.extend(job["serve"].get("services") or ())
+    missing_svcs = [s for s in dict.fromkeys(req_services) if not tools.get(s)]
+    if missing_svcs:
+        raise SetupError("service_unavailable", f"The runner image lacks requested disposable service(s): {', '.join(missing_svcs)}.",
+                         {"missing_tools": missing_svcs, "requested_services": list(dict.fromkeys(req_services))})
+
+    py_deps = dict(job.get("python_deps") or {})
+    if py_deps.get("source") == "repo" and not job.get("requirements"):
+        uv_spec = _extract_repo_uv_lock_deps(source, py_deps, pip_index_url=cfg.pip_index_url)
+        job["requirements"] = uv_spec["exported_requirements"]
+        py_deps["requires_python"] = uv_spec.get("requires_python", "")
+        py_deps["sha256"] = uv_spec["sha256"]
+
+    req_py_spec = py_deps.get("requires_python") or ""
+    req_py_ver = py_deps.get("python_version") or ""
+    selected_py_ver, selected_py_path = _select_python(image, required_python=req_py_spec, requested_python=req_py_ver)
+    job["python_executable"] = selected_py_path
+
     result: dict = {"schema": SCHEMA, "job_id": job["job_id"],
                     "runner": {"image": image.ref, "image_id": image.image_id, "image_digest": image.digest,
-                               "platform": image.platform, "python": image.python, "engine": cfg.engine}}
+                               "execution_contract_sha256": _execution_contract_digest(cfg),
+                               "platform": image.platform, "python": selected_py_ver,
+                               "interpreter_path": selected_py_path,
+                               "available_pythons": list(image.available_pythons),
+                               "engine": cfg.engine}}
     node_deps = job.get("node_deps")
-    if node_deps and not job.get("requirements"):
+    has_py = bool(job.get("requirements"))
+    has_node = bool(node_deps)
+
+    if not has_py and not has_node:
+        _run_plain(cfg, job, image, source, job_dir, result)
+        return result
+
+    keep_keys: set[str] = set()
+    py_identity = None
+    py_spec_sha = ""
+    allow_sdist = bool(py_deps.get("allow_source_distributions", False))
+    allowed_sdist = list(py_deps.get("allowed_sdist_packages") or ())
+    only_binary = bool(py_deps.get("only_binary", not allow_sdist))
+    py_manager = py_deps.get("manager", "auto")
+    if py_manager == "auto":
+        effective_py_mgr = "uv" if tools.get("uv") else "pip"
+    else:
+        effective_py_mgr = py_manager
+    manifest_identity = {
+        "source": py_deps.get("source", "policy"),
+        "kind": py_deps.get("kind", "requirements"),
+        "groups": list(py_deps.get("groups") or ()),
+        "extras": list(py_deps.get("extras") or ()),
+        "requires_python": req_py_spec or None,
+        "only_binary": only_binary,
+        "allow_source_distributions": allow_sdist,
+        "allowed_sdist_packages": allowed_sdist,
+        "manager": effective_py_mgr,
+    }
+    if py_deps.get("build_requirements_sha256"):
+        manifest_identity["build_requirements_sha256"] = py_deps["build_requirements_sha256"]
+    if has_py:
+        sdist_reqs = py_deps.get("sdist_build_requirements", "")
+        if not only_binary:
+            try:
+                validate_requirements(job["requirements"], require_pytest=False, require_hashes=True)
+            except ProfileError as exc:
+                raise SetupError("dependency_resolution", str(exc)) from exc
+            manifest_identity["sdist_build_requirements_sha256"] = requirements_digest(sdist_reqs)
+        py_spec_sha = py_deps.get("sha256") or requirements_digest(job["requirements"])
+        contract_mat = json.dumps({
+            "only_binary": only_binary,
+            "allow_source_distributions": allow_sdist,
+            "allowed_sdist_packages": allowed_sdist,
+            "build_requirements_sha256": py_deps.get("build_requirements_sha256") or "",
+            **({"sdist_build_requirements_sha256": manifest_identity["sdist_build_requirements_sha256"]}
+               if not only_binary else {}),
+            "manager": effective_py_mgr,
+            "pip_index_url": cfg.pip_index_url or "",
+            "groups": manifest_identity["groups"],
+            "extras": manifest_identity["extras"],
+        }, sort_keys=True, separators=(",", ":"))
+        contract_sha = hashlib.sha256(contract_mat.encode("utf-8")).hexdigest()
+        py_identity = dep_cache.EnvIdentity(
+            job["repo"], py_spec_sha, selected_py_ver, image.image_id, PROFILE_VERSION, image.platform,
+            interpreter_path="" if selected_py_path == "python" and not image.available_pythons else selected_py_path,
+            contract_sha256=contract_sha,
+        )
+        keep_keys.add(py_identity.key())
+
+    node_identity = None
+    node_spec_sha = ""
+    if has_node:
         mgr = node_deps["manager"]
         if not tools.get(mgr):
             raise SetupError("profile_unavailable", f"The runner image lacks '{mgr}' for Node dependency preparation.",
                              {"missing_tools": [mgr]})
-        spec_sha = node_deps["sha256"]
-        identity = dep_cache.EnvIdentity(job["repo"], spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform,
-                                         ecosystem="node", manager=mgr)
-        try:
-            result["storage"] = dep_cache.collect(cfg.root, ttl_seconds=cfg.env_ttl_days * 86400,
-                                                  budget_bytes=cfg.env_budget_bytes, min_free_bytes=cfg.min_free_bytes,
-                                                  keep=frozenset({identity.key()}))
-        except dep_cache.ResourceUnavailable as exc:
-            raise SetupError("resources", exc.args[0], exc.detail) from exc
-        try:
-            with dep_cache.acquire(cfg.root, identity, _prepare_node(cfg, job["job_id"], image, node_deps, job_dir)) as env:
-                stats = dep_cache.bump_stats(cfg.root, **{"misses" if env.cache_status == "miss" else "hits": 1})
-                result["environment"] = {"cache_key": env.key, "cache_status": env.cache_status,
-                                         "requirements_sha256": spec_sha, "ecosystem": "node", "manager": mgr,
-                                         "lifecycle_scripts_allowed": bool(node_deps.get("allow_lifecycle_scripts", False)),
-                                         "prepare_seconds": env.prepare_seconds, "prepared_at": env.prepared_at,
-                                         "size_bytes": env.size_bytes}
-                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
-                _run_plain(cfg, job, image, source, job_dir, result, env=env)
-        except dep_cache.EnvPreparationError as exc:
-            dep_cache.bump_stats(cfg.root, prepare_failures=1)
-            raise SetupError("prepare", exc.args[0], exc.detail) from exc
-        return result
-    if not job.get("requirements"):
-        _run_plain(cfg, job, image, source, job_dir, result)
-        return result
-    spec_sha = requirements_digest(job["requirements"])
-    identity = dep_cache.EnvIdentity(job["repo"], spec_sha, image.python, image.image_id, PROFILE_VERSION, image.platform)
+        node_spec_sha = node_deps["sha256"]
+        node_identity = dep_cache.EnvIdentity(job["repo"], node_spec_sha, selected_py_ver, image.image_id, PROFILE_VERSION, image.platform,
+                                              ecosystem="node", manager=mgr)
+        keep_keys.add(node_identity.key())
+
     try:
         result["storage"] = dep_cache.collect(cfg.root, ttl_seconds=cfg.env_ttl_days * 86400,
                                               budget_bytes=cfg.env_budget_bytes, min_free_bytes=cfg.min_free_bytes,
-                                              keep=frozenset({identity.key()}))
+                                              keep=frozenset(keep_keys))
     except dep_cache.ResourceUnavailable as exc:
         raise SetupError("resources", exc.args[0], exc.detail) from exc
+
+    force_rebuild = bool(job.get("reset_dep_cache", False))
     try:
-        with dep_cache.acquire(cfg.root, identity, _prepare(cfg, job["job_id"], image, job["requirements"], job_dir)) as env:
-            stats = dep_cache.bump_stats(cfg.root, **{"misses" if env.cache_status == "miss" else "hits": 1})
-            result["environment"] = {"cache_key": env.key, "cache_status": env.cache_status, "requirements_sha256": spec_sha,
-                                     "prepare_seconds": env.prepare_seconds, "prepared_at": env.prepared_at,
-                                     "size_bytes": env.size_bytes}
-            result["cache_totals"] = {k: int(v) for k, v in stats.items()}
-            if job["kind"] == "pytest":
-                _run_job(cfg, job, image, env, source, job_dir, result)
+        with contextlib.ExitStack() as stack:
+            py_env = None
+            node_env = None
+            if py_identity is not None:
+                py_env = stack.enter_context(
+                    dep_cache.acquire(
+                        cfg.root, py_identity,
+                        _prepare(
+                            cfg, job["job_id"], image, job["requirements"], job_dir,
+                            python_exe=selected_py_path, python_ver=selected_py_ver,
+                            only_binary=only_binary, allowed_sdist_packages=allowed_sdist,
+                            sdist_build_requirements=sdist_reqs,
+                            manager=effective_py_mgr,
+                            require_pytest=(job["kind"] == "pytest" and bool(py_deps.get("require_pytest", True))),
+                            cache_key=py_identity.key(), spec_sha=py_spec_sha,
+                            manifest_identity=manifest_identity,
+                        ),
+                        force_rebuild=force_rebuild,
+                    )
+                )
+                stats = dep_cache.bump_stats(cfg.root, **{"misses" if py_env.cache_status == "miss" else "hits": 1})
+                result["environment"] = {
+                    "cache_key": py_env.key, "cache_status": py_env.cache_status, "requirements_sha256": py_spec_sha,
+                    "ecosystem": "python", "manager": effective_py_mgr, "python": selected_py_ver,
+                    "interpreter_path": selected_py_path, "manifest_identity": manifest_identity,
+                    "prepare_seconds": py_env.prepare_seconds, "prepared_at": py_env.prepared_at,
+                    "size_bytes": py_env.size_bytes,
+                }
+                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
+            if node_identity is not None:
+                node_env = stack.enter_context(
+                    dep_cache.acquire(
+                        cfg.root, node_identity,
+                        _prepare_node(cfg, job["job_id"], image, node_deps, job_dir,
+                                      cache_key=node_identity.key(), spec_sha=node_spec_sha),
+                        force_rebuild=force_rebuild,
+                    )
+                )
+                stats = dep_cache.bump_stats(cfg.root, **{"misses" if node_env.cache_status == "miss" else "hits": 1})
+                node_env_info = {
+                    "cache_key": node_env.key, "cache_status": node_env.cache_status, "requirements_sha256": node_spec_sha,
+                    "ecosystem": "node", "manager": node_deps["manager"],
+                    "lifecycle_scripts_allowed": bool(node_deps.get("allow_lifecycle_scripts", False)),
+                    "prepare_seconds": node_env.prepare_seconds, "prepared_at": node_env.prepared_at,
+                    "size_bytes": node_env.size_bytes,
+                }
+                if "environment" in result:
+                    result["environment"]["node_environment"] = node_env_info
+                else:
+                    result["environment"] = node_env_info
+                result["cache_totals"] = {k: int(v) for k, v in stats.items()}
+
+            if job["kind"] == "pytest" and py_env is not None:
+                _run_job(cfg, job, image, py_env, source, job_dir, result)
             else:
-                _run_plain(cfg, job, image, source, job_dir, result, env=env)
+                _run_plain(cfg, job, image, source, job_dir, result, env=py_env, node_env=node_env)
     except dep_cache.EnvPreparationError as exc:
         dep_cache.bump_stats(cfg.root, prepare_failures=1)
-        raise SetupError("prepare", exc.args[0], exc.detail) from exc
+        detail = dict(exc.detail)
+        detail["_runner"] = result["runner"]
+        detail["_storage"] = result.get("storage") or {}
+        if py_identity is not None and "environment" not in result:
+            detail["attempted_cache_key"] = py_identity.key()
+            detail["_environment"] = {
+                "cache_key": "", "cache_status": "failed", "requirements_sha256": py_spec_sha,
+                "ecosystem": "python", "manager": effective_py_mgr, "python": selected_py_ver,
+                "interpreter_path": selected_py_path, "manifest_identity": manifest_identity,
+            }
+        raise SetupError("prepare", exc.args[0], detail) from exc
     return result
 
 
@@ -1085,7 +1693,11 @@ def probe(cfg: RunnerConfig) -> dict:
     facts["cgroup_limits_delegated"] = {"cpu", "memory", "pids"} <= controllers
     try:
         image = resolve_image(cfg)
-        facts["image"] = {"ok": True, "id": image.image_id[:12], "platform": image.platform, "python": image.python}
+        facts["image"] = {
+            "ok": True, "id": image.image_id[:12], "full_id": image.image_id, "platform": image.platform,
+            "python": image.python,
+            "pythons": [{"version": p["version"], "executable": p["path"]} for p in image.available_pythons],
+        }
         tools = image_tools(cfg, image)
         facts["image"]["tools"] = tools
         facts["profiles"] = profile_availability(tools)
@@ -1094,11 +1706,13 @@ def probe(cfg: RunnerConfig) -> dict:
     try:
         cfg.root.mkdir(parents=True, exist_ok=True)
         facts["storage_ok"] = shutil.disk_usage(cfg.root).free >= cfg.min_free_bytes
+        facts["cache"] = {"ready_keys": [e["key"] for e in dep_cache.inventory(cfg.root)][:200]}
     except OSError:
         facts["storage_ok"] = False
     facts["limits"] = {"cpus": cfg.cpus, "memory_mib": cfg.memory_mib, "pids": cfg.pids, "work_mib": cfg.work_mib,
                        "tmp_mib": cfg.tmp_mib, "max_timeout_seconds": cfg.max_timeout,
                        "max_source_mib": cfg.max_source_bytes // _MIB, "max_queued": cfg.max_queued}
+    facts["execution_contract_sha256"] = _execution_contract_digest(cfg)
     facts["operational"] = bool(facts["engine_ok"] and facts["rootless"] and facts["cgroup_limits_delegated"]
                                 and facts["image"]["ok"] and facts["storage_ok"])
     return facts
@@ -1149,7 +1763,8 @@ def gc(cfg: RunnerConfig) -> dict:
                                    min_free_bytes=cfg.min_free_bytes)
     except dep_cache.ResourceUnavailable as exc:
         report = {"error": exc.args[0], **exc.detail}
-    return {"orphan_containers_removed": reaped, "storage": report}
+    caches_removed = _sweep_build_caches(cfg)
+    return {"orphan_containers_removed": reaped, "build_caches_removed": caches_removed, "storage": report}
 
 
 def remove_workspace(job_dir: Path) -> dict:
@@ -1225,7 +1840,17 @@ def main() -> int:
                 result = execute(cfg, job, source, job_dir)
                 result["admission"] = admission
         except SetupError as exc:
-            result = {"schema": SCHEMA, "setup_error": {"stage": exc.stage, "message": exc.message, "detail": exc.detail}}
+            detail = dict(exc.detail)
+            runner_ctx = detail.pop("_runner", None)
+            env_ctx = detail.pop("_environment", None)
+            storage_ctx = detail.pop("_storage", None)
+            result = {"schema": SCHEMA, "setup_error": {"stage": exc.stage, "message": exc.message, "detail": detail}}
+            if isinstance(runner_ctx, dict):
+                result["runner"] = runner_ctx
+            if isinstance(env_ctx, dict):
+                result["environment"] = env_ctx
+            if isinstance(storage_ctx, dict):
+                result["storage"] = storage_ctx
         armed.clear()
         result["cleanup"] = remove_workspace(job_dir) if job_dir else {}
         _emit(result)

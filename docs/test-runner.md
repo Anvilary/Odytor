@@ -100,11 +100,13 @@ test_dirs = ["tests"]
 requirements = "owner-repo.requirements.txt"   # approved pins only
 ```
 
-The approved requirements are the only dependency source. They must pin `pytest` and otherwise contain only
-`name==version` lines (optional `--hash`, optional environment marker). URLs, paths, editable installs, `-r`,
-index options and unpinned requirements are rejected. Contributor manifests are never used; pin the
-transitive closure (with hashes, if desired) so rebuilds are reproducible. Packages install with
-`pip --only-binary=:all:`, so no sdist build code runs.
+The approved dependency source can be configured either via a traditional pinned `requirements` file or via `[repos."owner/repo".python-deps]` (using policy-pinned `lockfile` + `pyproject`, `source = "repo"` with repository `pyproject.toml` + `uv.lock`, `groups`, `extras`, `allow_source_distributions`, `allowed_sdist_packages`, `manager`, and `python_version`). Requirements files must pin `pytest` (when `python-pytest` is enabled) and contain only `name==version` lines (optional `--hash`, optional environment marker); URLs, paths, editable installs, `-r`, index options, and unpinned requirements are rejected. Wheel-only installation (`--only-binary=:all:` / `--only-binary :all:`) is the conservative default; source distributions require explicit `allow_source_distributions = true` in trusted policy (and can be scoped to `allowed_sdist_packages = [...]` while keeping all other packages wheel-only). Approved PEP 517 build tools for `python-build` can be pinned separately via `[repos."owner/repo".python-build].build_requirements`. Failed dependency preparations preserve full sanitized logs in the retrievable `prep.log` artifact and retain the terminal installer error in `error_summary` / `output_tail`.
+
+When policy enables dependency source distributions, set `sdist_build_requirements` to an operator-managed file beside the policy. Pin every build dependency and its transitive dependencies by version and SHA-256. The runner installs these pins as wheels into a fresh Python environment and disables installer-managed build isolation when it prepares the runtime dependencies. The runtime dependency list also requires hashes in this mode. The approved build requirements digest participates in the dependency cache key. For BasicMemory, scope the source allowance to `pybars3` and `pymeta3`.
+
+The `python-build` profile builds offline and reports the command exit, archive metadata, offline wheel installation, and installed distribution metadata separately. Set `verify_import = "basic_memory"` in the BasicMemory build profile to require the import to come from the newly installed wheel. For an sdist-only project, configure the build command to produce a source archive and leave `verify_import` unset. BasicMemory Git archives omit the Git metadata used for version derivation. The qualified development distribution reports version `0.0.0`, while the module declares `1.0.0`. Treat the archive build as development verification.
+
+To check current workflow evidence with `remotegear_capabilities`, pass the exact `source_tree` (for example, from `workspace_status`) and `probe_runner=true`. Current evidence binds the tree, execution policy, control-plane revision, runner image and runner execution contract. Detailed responses include run identifiers and dependency digests. Earlier results, including records from deployments that did not record provenance, remain available as historical evidence.
 
 Runner (`remotegear-runner`, environment of the runner account):
 
@@ -120,6 +122,12 @@ Runner (`remotegear-runner`, environment of the runner account):
 | `..ENV_TTL_DAYS` `..ENV_BUDGET_MIB` `..MIN_FREE_MIB` | 7, 10240, 2048 |
 | `..PIP_INDEX_URL` | optional private index/mirror |
 
+## Owner-wide engineering defaults
+
+Policy resolution is: global limits and the repository allowlist, then the exact `[repos."owner/repo"]` entry, then the owner entry `[repos."owner/*"]`. An exact entry never inherits execution profiles from its owner entry implicitly; instead, both exact and owner entries select a shared `[templates.<name>]` with `template = "<name>"`. A template is merged as a shallow default: any key or table the entry defines replaces the template's value, everything else comes from the template. An owner entry that enables execution must also set `allow_owner_wildcard_execution = true`. Only the trusted policy file can grant execution authority; repository contents never can.
+
+A maintainer-style `engineering-default` template typically enables every supported profile (Python, Node, C/C++, docs, `sandbox-exec` with the `python`, `node`, `build` and `db` command families, disposable PostgreSQL and Redis, `browser-playwright` with a default static launcher, `playwright-spec`), together with workspace limits and guarded branch publication that never allows protected branches. Repository-specific dependency preparation (`requirements`, `python-deps`, `node-deps`), application launchers, repository tasks and explicit restrictions stay in the exact entry. A repository without a dependency contract still reports a precise configuration requirement instead of claiming readiness, and a default static launcher does not prove that an arbitrary application can start.
+
 ## Dependency cache
 
 Key = SHA-256 of (repository, approved requirements digest, Python version, image ID, profile version,
@@ -133,7 +141,7 @@ size and cumulative hit/miss counters.
 
 ### Approved dependency policies (`deploy/policies/`)
 
-`deploy/policies/` contains example maintainer policy configuration (`policy.toml`) and approved requirement files (`example-webapp.requirements.txt`, `smoke-test.requirements.txt`). They are the only dependency source for `python-pytest`: a PR cannot add, change, or remove dependencies through its own manifest files. For production use, generate a full transitive closure pinned with `name==version` and `--hash=sha256:...` for your target runner platform so pip enforces hash-checking mode with `--only-binary=:all:`. To update a repository's approved dependencies, regenerate its requirements file from a reviewed base branch, inspect the diff, and replace it; the new digest produces a new cache key and the old environment ages out.
+`deploy/policies/` contains example maintainer policy configuration (`policy.toml`) and approved requirement files (`example-webapp.requirements.txt`, `smoke-test.requirements.txt`). They are the only dependency source for `python-pytest`: a PR cannot add, change, or remove dependencies through its own manifest files. For production use, generate a full transitive closure pinned with `name==version` and `--hash=sha256:...` (either via a pinned requirements file or `[repos."owner/repo".python-deps]` referencing `pyproject.toml` + `uv.lock`) for your target runner platform so pip or uv enforces hash-checking mode. To update a repository's approved dependencies, regenerate its requirements or lockfile from a reviewed base branch, inspect the diff, and replace it (or authorize `source = "repo"` with `[python-deps]` against hashed `uv.lock`); the new digest produces a new cache key and the old environment ages out.
 
 ## Cleanup and storage
 
@@ -196,7 +204,7 @@ On the RemoteGear host (not the runner): create a dedicated key (`ssh-keygen -t 
 `REMOTEGEAR_TEST_RUNNER_COMMAND` as above, `REMOTEGEAR_TEST_POLICIES` and `REMOTEGEAR_TEST_DATA_DIR`, and review every
 policy requirements file. Do not put the SSH key material in the command line or logs; the command names files.
 
-Dependency preparation (the only step with network) runs `pip --only-binary=:all:` for pins from the maintainer
+Dependency preparation (the only step with network) installs pins from the maintainer policy or validated hashed `uv.lock` using strict wheel-only mode by default (or per-package `--no-binary` / `--prefer-binary` only when explicitly authorized by `allow_source_distributions = true`), validates interpreter compatibility against `requires-python` / `python_version`, and preserves complete sanitized `prep.log` diagnostics on failure.
 policy, never from a contributor branch. It runs as container root, which is the unprivileged `gp-runner` user
 through the user namespace, so the environment files belong to the runner account and are mounted read-only
 into test jobs. Prefer hash-pinned requirements and a package mirror (`REMOTEGEAR_RUNNER_PIP_INDEX_URL`) in production.
@@ -230,7 +238,7 @@ timeout + 60 s.
 
 * Test feature only: unset `REMOTEGEAR_TEST_RUNNER_COMMAND` and restart. Execution-backed tools then answer that test
   execution is not configured; nothing else changes (OAuth storage, the classic PAT, and the non-runner tools are
-  untouched). All 31 tools remain registered unconditionally, so no separate un-registration is needed.
+  untouched). All 33 tools remain registered unconditionally, so no separate un-registration is needed.
 * Application image: redeploy a previous release image. Persistent OAuth
   storage is a separate volume; never run `docker compose down -v`.
 * Runner configuration: restore the previous `/etc/git-plus-runner/runner.env` and re-run `provision.sh` with the

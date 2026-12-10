@@ -88,6 +88,10 @@ class WorkspaceSettings:
     data_dir: str
     ttl_hours: float = 24.0
     max_ttl_hours: float = 72.0
+    protected_ttl_hours: float = 168.0
+    protected_max_ttl_hours: float = 720.0
+    max_protected_per_owner: int = 10
+    recovery_retention_hours: float = 168.0
     max_per_owner: int = 5
     max_workspace_bytes: int = 512 * _MIB
     max_total_bytes: int = 4096 * _MIB
@@ -95,6 +99,9 @@ class WorkspaceSettings:
     max_changed_files: int = 300
     max_checkpoints: int = 20
     max_runs: int = 40
+    read_max_lines: int = 400
+    read_max_bytes: int = 65536
+    search_max_results: int = 100
     min_free_bytes: int = 1024 * _MIB
     allow_publish_apply: bool = False
 
@@ -117,17 +124,25 @@ class WorkspaceSettings:
 
         state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
         max_ttl = number("MAX_TTL_HOURS", 72.0, 0.1, 720.0, float)
+        protected_max_ttl = number("PROTECTED_MAX_TTL_HOURS", max(720.0, max_ttl), max_ttl, 720.0, float)
         allow_publish_apply = (_env("WORKSPACE_ALLOW_PUBLISH_APPLY") or "off").strip().lower() in {"on", "1", "true", "yes"}
         return cls(
             data_dir=_env("WORKSPACE_DIR") or default_state_dir(state, "remotegear", ("odytor", "git-plus"), "workspaces"),
             ttl_hours=number("TTL_HOURS", 24.0, 0.1, max_ttl, float), max_ttl_hours=max_ttl,
+            protected_ttl_hours=number("PROTECTED_TTL_HOURS", min(168.0, protected_max_ttl), 0.1, protected_max_ttl, float),
+            protected_max_ttl_hours=protected_max_ttl,
+            max_protected_per_owner=number("MAX_PROTECTED_PER_OWNER", 10, 1, 100),
+            recovery_retention_hours=number("RECOVERY_RETENTION_HOURS", 168.0, 1.0, 720.0, float),
             max_per_owner=number("MAX_PER_OWNER", 5, 1, 50),
             max_workspace_bytes=number("MAX_MIB", 512, 8, 16384) * _MIB,
             max_total_bytes=number("MAX_TOTAL_MIB", 4096, 8, 1048576) * _MIB,
-            max_file_bytes=number("MAX_FILE_BYTES", 1048576, 1024, 8 * _MIB),
+            max_file_bytes=number("MAX_FILE_BYTES", 1048576, 1024, 16 * _MIB),
             max_changed_files=number("MAX_CHANGED_FILES", 300, 1, 5000),
-            max_checkpoints=number("MAX_CHECKPOINTS", 20, 1, 100),
-            max_runs=number("MAX_RUNS", 40, 1, 1000),
+            max_checkpoints=number("MAX_CHECKPOINTS", 20, 1, 500),
+            max_runs=number("MAX_RUNS", 40, 1, 2000),
+            read_max_lines=number("READ_MAX_LINES", 400, 50, 2000),
+            read_max_bytes=number("READ_MAX_BYTES", 65536, 4096, 262144),
+            search_max_results=number("SEARCH_MAX_RESULTS", 100, 10, 500),
             min_free_bytes=number("MIN_FREE_MIB", 1024, 64, 1048576) * _MIB,
             allow_publish_apply=allow_publish_apply)
 
@@ -138,6 +153,7 @@ class ArtifactSettings:
 
     data_dir: str
     retention_hours: float = 24.0
+    protected_retention_hours: float = 168.0
     max_artifact_bytes: int = 16 * _MIB
     max_image_delivery_bytes: int = 2 * _MIB
     max_owner_bytes: int = 512 * _MIB
@@ -164,6 +180,7 @@ class ArtifactSettings:
         return cls(
             data_dir=_env("ARTIFACT_DIR") or default_state_dir(state, "remotegear", ("odytor", "git-plus"), "artifacts"),
             retention_hours=number("RETENTION_HOURS", 24.0, 0.1, 720.0, float),
+            protected_retention_hours=number("PROTECTED_RETENTION_HOURS", 168.0, 1.0, 720.0, float),
             max_artifact_bytes=number("MAX_MIB", 16, 1, 256) * _MIB,
             max_image_delivery_bytes=number("MAX_IMAGE_BYTES", 2 * _MIB, 4096, 16 * _MIB),
             max_owner_bytes=number("MAX_OWNER_MIB", 512, 8, 65536) * _MIB,
@@ -301,9 +318,9 @@ class Settings:
 
         publish_limits = []
         for name, default, ceiling in (
-            ("PUBLISH_MAX_FILES", 30, 200),
-            ("PUBLISH_MAX_CHANGED_LINES", 3000, 20000),
-            ("PUBLISH_MAX_PATCH_BYTES", 1048576, 4 * 1024 * 1024),
+            ("PUBLISH_MAX_FILES", 30, 500),
+            ("PUBLISH_MAX_CHANGED_LINES", 3000, 100000),
+            ("PUBLISH_MAX_PATCH_BYTES", 1048576, 16 * 1024 * 1024),
         ):
             raw = (_env(name) or "").strip()
             try:
