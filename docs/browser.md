@@ -73,8 +73,7 @@ Screenshots (`png`/`jpeg`), an optional Playwright trace (`trace: true`) and the
 
 ## Configuration
 
-* **Image.** Build `deploy/runner/image/Containerfile` (Python harness, Node 22, Playwright 1.63 with Chromium on an
-  Ubuntu base pinned by digest), load it on the runner host and pin it by digest in `REMOTEGEAR_RUNNER_IMAGE`. The runner
+* **Image.** Build `deploy/runner/image/Containerfile` (or `deploy/runner/image/Containerfile.fullstack` for full-stack Python/Node/pgvector workflows), load it on the runner host and pin it by digest in `REMOTEGEAR_RUNNER_IMAGE`. The runner
   *observes* what the image contains (Python, Node, Playwright, Chromium); a profile whose tools are missing is reported
   `installed: false` and refused with `profile_unavailable`.
 * **Policy.** Browser runs exist only for repositories whose maintainer policy enables them:
@@ -95,6 +94,6 @@ Screenshots (`png`/`jpeg`), an optional Playwright trace (`trace: true`) and the
 
 * Chromium only; no Firefox/WebKit, mobile emulation, video, or HAR.
 * Replay-based sessions cost time proportional to history.
-* Applications that need real backend services must provide them inside the sandbox via an approved `command`, or be
+* Applications that need real backend services must provide them inside the sandbox via an approved `command` (optionally with disposable `postgres` / `redis` `services`), or be
   exercised with `mocks`.
 * Visual evidence is evidence, not proof: the page under test can render anything it likes.
